@@ -800,6 +800,8 @@ the file. Anyone who may write connections (`OutboundConnection:Write`) can poin
 in this folder by its name, but cannot read it. A write that names a key tells its writer only whether the
 name works with the certificate they gave. Even so, a writer can make a connection use any key in the folder,
 so treat the right to write connections as the right to use every key there, and give each vendor its own key.
+On a connection with the scheme `none` the certificate is the only proof of who we are, so a writer can
+create such a connection, copy it or change its host without entering a secret.
 
 **What is and is not bound to the credential.** The sealed credential is not bound to the client certificate
 or the key name: they decide what the connection shows to the vendor, not who receives the credential, so a
