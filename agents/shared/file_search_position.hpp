@@ -69,7 +69,9 @@ enum class GapCause {
     hash_timed_out,
     hash_busy,
     // a file whose name matched and that is the agent's own secret: never read
-    reserved
+    reserved,
+    // matches of a file whose names were left when the slice deadline or stop hook cut the answer
+    slice_cut
 };
 
 [[nodiscard]] constexpr const char* to_token(GapCause c) noexcept {
@@ -110,6 +112,8 @@ enum class GapCause {
         return "hash_busy";
     case GapCause::reserved:
         return "reserved";
+    case GapCause::slice_cut:
+        return "slice_cut";
     }
     return "unknown";
 }

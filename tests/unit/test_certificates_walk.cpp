@@ -3462,3 +3462,7 @@ TEST_CASE("walk disk unit: the certificates of a provisioning profile and the ke
     CHECK(walked.gaps.empty());
     CHECK(walked.items.size() == 2);
 }
+
+TEST_CASE("walk disk: a slice cut by its deadline or a stop reads walk_budget", "[certificates_walk]") {
+    CHECK(cd::detail::gap_reason(yuzu::shared::file_search::GapCause::slice_cut) == "walk_budget");
+}

@@ -1276,7 +1276,8 @@ namespace detail {
     case fsr::GapCause::name_too_long: return "name_too_long";
     case fsr::GapCause::depth:
     case fsr::GapCause::dir_truncated:
-    case fsr::GapCause::memory_cap: return "walk_budget";
+    case fsr::GapCause::memory_cap:
+    case fsr::GapCause::slice_cut: return "walk_budget";
     default: return "unreadable_directory";
     }
 }

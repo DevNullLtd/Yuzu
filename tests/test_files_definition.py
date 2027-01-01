@@ -361,7 +361,7 @@ class FindByHashDefinition(unittest.TestCase):
         self.assertIn(f"within {limit.group(1)} seconds", text)
         causes = doc["spec"]["result"]["columns"][2]["description"]
         tokens = (SHARED / "file_search_position.hpp").read_text(encoding="utf-8")
-        for token in ("hash_unreadable", "hash_too_large", "hash_timed_out", "hash_busy", "reserved"):
+        for token in ("hash_unreadable", "hash_too_large", "hash_timed_out", "hash_busy", "reserved", "slice_cut"):
             with self.subTest(token=token):
                 self.assertIn(f'return "{token}";', tokens)
                 self.assertIn(token, causes)

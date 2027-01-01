@@ -207,7 +207,8 @@ struct GapRule {
     case Cause::hash_too_large:
     case Cause::hash_timed_out:
     case Cause::hash_busy:
-    case Cause::reserved: return {Where::directory, Stop::dir_unreadable};
+    case Cause::reserved:
+    case Cause::slice_cut: return {Where::directory, Stop::dir_unreadable};
     }
     return {Where::directory, Stop::dir_unreadable}; // unreachable for a valid enumerator
 }

@@ -277,6 +277,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {GapCause::hash_timed_out, "hash_timed_out"},
         {GapCause::hash_busy, "hash_busy"},
         {GapCause::reserved, "reserved"},
+        {GapCause::slice_cut, "slice_cut"},
     };
     std::set<std::string> gaps;
     for (const auto& [c, token] : causes) {
