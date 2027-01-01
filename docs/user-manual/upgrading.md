@@ -11,7 +11,23 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: on macOS `certificates.discover` and `walk` read no login keychain; `certificates.login_keychain` does
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** On macOS, `certificates.discover` and `certificates.walk` report `mac:login` as `not_attempted` with `needs_user_session` and give no row from a login keychain. The new action `certificates.login_keychain` reads it, in the signed-in user's own session, in the user-session helper, as that user; the agent daemon runs no `launchctl asuser` or `sudo` for it. It gives `discover`'s rows, filters and cursor for that one keychain.
+- **Who can run it.** Anyone with `Security:Read`, with no approval gate, as `discover`. Its stored rows are in the Forensics read tier, so reading a result needs a global `Forensics:Read`.
+- **Policy checks.** A policy check that runs it is dispatched and scored, not `blocked`. The evaluator reads only the first row of the answer. When a signed-in account was targeted that row is `user|<account>`, whether or not the keychain was read; otherwise it is a `status` row.
+- **It ships on.** The server seeds no kill switch. To turn it off, `PUT /api/v1/plugin-config/certificates/kill-switch?action=login_keychain {"enabled":false}` (`PluginConfig:Write`).
+- **Whose keychain.** With no `session_user`, the console user's. With `session_user`, that signed-in account's. The user-session bridge's rule also reaches a named account whose session is not on the console; that read is not measured on a real Mac.
+- **When it answers `status|not_reachable`.** Nobody signed in, the helper not installed, or an agent built without a signing identity; the reason is in the agent's log.
+- **Large keychains.** One answer is one slice: continue with the cursor, naming the same `session_user`, within 60 seconds, before the idle helper exits.
+- **Audit.** The dispatch audit rows do not name `session_user`. An instruction execution keeps its parameters, `session_user` included.
+- **What you need to do.** A saved instruction or chart that reads login keychain certificates from a `discover` or `walk` result must run `certificates.login_keychain` for them. A policy check reads only the first row of the answer, so it cannot evaluate login keychain certificates, from `discover`, `walk` or `login_keychain`.
+
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
+
+**In short.** Affected: an administrator who reads the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line) or another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)). A database whose tables only this store's migration made passes the start check.
 
 This describes the build on a fresh database.
 
@@ -23,7 +39,12 @@ This describes the build on a fresh database.
   tables and its triggers, as for the other stores.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
-  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  a statement fails, or a shipped pack cannot be recorded or read back. The check refuses a guard
+  trigger that is limited to some columns, a trigger of the foreign key from `definition` to `pack` that is missing or
+  switched off, a `pack.id` that is not an identity column, a `recorded_at` that has lost its default, and a
+  default or identity on any other column. A database whose tables were left in one of those states by hand
+  needs the repair that [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) gives for the
+  log line, before the server starts. The log line begins
   `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
   `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
   the log lines with their causes and repairs.
@@ -34,8 +55,18 @@ This describes the build on a fresh database.
   pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
   the requests of that pack finish before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
-- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
-  version cannot be changed or removed through the server.
+- **What reads the store.** Nothing sends from it. An account with `OutboundPack:Read` (a securable
+  type seeded to `Administrator` only, in the topology floor) reads it: `GET /api/v1/outbound/packs`,
+  `GET /api/v1/outbound/packs/{id}` and, for the exact bytes, `GET /api/v1/outbound/packs/{id}/content`, and the MCP
+  tools `list_outbound_packs` and `get_outbound_pack`. A role that is not `Administrator` needs the grant
+  that [RBAC](rbac.md) describes, a direct database write. `Administrator` holds all five operations of the
+  type, so its effective permission count in an access review export is 218. This is how to look up the pack
+  name and the definition ids that a connection's allowed list takes. A successful read writes no audit row on REST
+  and the usual `mcp.<tool>` row on MCP. A stored version cannot be changed or removed through the server, and
+  there is no screen. A read answers `damaged` (`500`) when the rows of a version do not agree; the runbook says
+  [what that means and what no read check shows](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
+- **OpenAPI.** The document has the operations `getOutboundPacks`, `getOutboundPacksById` and
+  `getOutboundPacksByIdContent`, typed.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
   does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
 - **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
@@ -944,7 +975,7 @@ item becomes an ordinary request with its own result. The batch has no flag or c
 
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
-`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+`OutboundRequestAll` is a securable type (43 in all). Only its `Read` operation is used, and the
 Administrator role holds it, so the default is administrator-only. See
 [outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
 
@@ -1437,7 +1468,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What changed.**
 
-- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
+- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover`, `protocols` and `login_keychain`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
 - `policy_status.check_result` for such a check is the fixed token `{"reason":"restricted_answer"}`. No row, value or excerpt of the answer is stored, shown on the compliance pages (REST, MCP and the dashboard), audited or logged. The answer itself stays in the response store at the Forensics read tier.
 - A check on a gated action is refused and shows `blocked`.
 - Storing a policy fragment whose check, fix or post-fix check runs an action of a Forensics-tier plugin (`POST /api/policy-fragments` and its re-approve route), and creating a policy that uses such a fragment (`POST /api/policies` and a product pack install), need the global `Forensics:Read` permission. A caller without it receives `403`; if the grant cannot be read the answer is a retryable `503`.
@@ -4757,7 +4788,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 345 of its 347 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 111 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 111 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 348 of its 350 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 114 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 114 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

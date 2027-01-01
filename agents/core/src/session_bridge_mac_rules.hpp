@@ -100,7 +100,8 @@ inline constexpr std::size_t kMaxMacUserBytes = 256;
     }
     out.state = ListingState::usable;
     out.targets = std::move(targets);
-    out.background = std::move(kept);
+    for (auto& b : kept)
+        out.background.add(std::move(b));
     return out;
 }
 

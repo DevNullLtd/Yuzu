@@ -33,9 +33,9 @@
  * reconnect-time getaddrinfo; every plugin `.so`/`.dylib` carries its own,
  * separate copy. A sustained black hole in one consumer can therefore starve
  * the others IN THE SAME IMAGE, which degrade to their own Rejected/nullopt
- * rather than a wrong answer. Note a wedged securityd now costs up to TWO
- * agent-core slots per certificates action: this seam's own keychain read,
- * plus the console-user passwd resolution the plugin performs alongside it.
+ * rather than a wrong answer. A certificates login_keychain call draws on the
+ * same ceiling twice: the passwd resolution that finds the account's home
+ * directory, then this seam's keychain read.
  * passwd_lookup.hpp:126-137 makes the same overclaim about this ceiling's
  * reach; that predates this observation and is corrected separately.
  *

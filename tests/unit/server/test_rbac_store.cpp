@@ -334,8 +334,9 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     // +RevocationSource (ADR-0070 R1, slice 2b-1a) = 39,
     // +OutboundConnection (outbound connection administration, PR 1.4) = 40,
     // +OutboundRequest (outbound request submit and read, PR 1.8) = 41,
-    // +OutboundRequestAll (reads every submitter's outbound requests) = 42.
-    REQUIRE(types.size() == 42);
+    // +OutboundRequestAll (reads every submitter's outbound requests) = 42,
+    // +OutboundPack (the stored request packs) = 43.
+    REQUIRE(types.size() == 43);
 
     auto has = [&](const std::string& t) {
         return std::find(types.begin(), types.end(), t) != types.end();
@@ -374,6 +375,7 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     CHECK(has("OutboundConnection")); // outbound connections (egress targets)
     CHECK(has("OutboundRequest"));    // outbound requests (submit and read)
     CHECK(has("OutboundRequestAll")); // outbound requests of every submitter (read)
+    CHECK(has("OutboundPack")); // the stored outbound request packs (read)
     CHECK(has("Directory"));   // #4031 prerequisite fix — AD/Entra directory-sync
     CHECK(has("Enrollment"));  // #4031: auto-approve rules + pending-agent visibility
     CHECK(has("OidcConfig"));  // #4031: OIDC SSO config read (deliberately not "Directory")
@@ -487,6 +489,64 @@ TEST_CASE("RbacStore: the seed adds a missing OutboundRequestAll and its Adminis
     CHECK(reopened.get_principal_roles("user", "pre-existing").size() == 1);
 }
 
+// OutboundPack:Read lists and opens the stored request packs. Seeded to Administrator only; a custom
+// role may be granted it. Read is the only operation any route or tool asks for.
+TEST_CASE("RbacStore: OutboundPack is seeded to Administrator only", "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    for (const char* op : {"Read", "Write", "Execute", "Delete"})
+        CHECK(role_grants(store, "Administrator", "OutboundPack", op));
+    for (const auto& role : store.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        for (const char* op : {"Read", "Write", "Execute", "Delete", "Approve", "Push", "Attest"}) {
+            INFO("role=" << role.name << " op=" << op);
+            CHECK(role_denies(store, role.name, "OutboundPack", op));
+        }
+    }
+}
+
+// The seed runs at every start, against the database as it is: a missing type row and its
+// Administrator grants are added, and every other row is left alone.
+TEST_CASE("RbacStore: the seed adds a missing OutboundPack and its Administrator grants and "
+          "leaves other rows alone",
+          "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    REQUIRE(store.assign_role({"user", "pre-existing", "Operator"}).has_value());
+    const auto before = store.get_role_permissions("Administrator").size();
+    {
+        auto lease = rbac_pool_fx_.acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DELETE FROM rbac_store.role_permissions WHERE securable_type = "
+                                "'OutboundPack'",
+                                std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DELETE FROM rbac_store.securable_types WHERE name = 'OutboundPack'",
+                                std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto types_without = store.list_securable_types();
+    REQUIRE(std::find(types_without.begin(), types_without.end(), "OutboundPack") ==
+            types_without.end());
+    REQUIRE(role_denies(store, "Administrator", "OutboundPack", "Read"));
+    REQUIRE(store.get_role_permissions("Administrator").size() == before - 5);
+
+    RbacStore reopened{rbac_pool_fx_};
+    REQUIRE(reopened.is_open());
+    const auto types = reopened.list_securable_types();
+    CHECK(std::find(types.begin(), types.end(), "OutboundPack") != types.end());
+    CHECK(role_grants(reopened, "Administrator", "OutboundPack", "Read"));
+    CHECK(reopened.get_role_permissions("Administrator").size() == before);
+    for (const auto& role : reopened.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        INFO("role=" << role.name);
+        CHECK(role_denies(reopened, role.name, "OutboundPack", "Read"));
+    }
+    CHECK(reopened.get_principal_roles("user", "pre-existing").size() == 1);
+}
+
 TEST_CASE("RbacStore: seed data — operations", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto ops = store.list_operations();
@@ -519,12 +579,13 @@ TEST_CASE("RbacStore: seeded catalogues match the MCP C8 validator mirrors",
 TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto perms = store.get_role_permissions("Administrator");
-    // 42 types * 5 CRUD ops = 210 permissions, plus a single targeted Push
-    // grant on GuaranteedState (= 211), plus a single AccessReview:Attest grant
-    // (Periodic Access Reviews, CC6.2, = 212), plus a single ApiToken:Rotate
-    // grant (P2 #11, SOC 2 CC6.3) = 213 permissions total. Push, Attest, and
+    // 43 types * 5 CRUD ops = 215 permissions, plus a single targeted Push
+    // grant on GuaranteedState (= 216), plus a single AccessReview:Attest grant
+    // (Periodic Access Reviews, CC6.2, = 217), plus a single ApiToken:Rotate
+    // grant (P2 #11, SOC 2 CC6.3) = 218 permissions total. Push, Attest, and
     // Rotate are deliberately NOT cross-seeded on other securables — see the
-    // rationale in rbac_store.cpp seed_defaults(). (42nd: OutboundRequestAll;
+    // rationale in rbac_store.cpp seed_defaults(). (43rd: OutboundPack;
+    // 42nd: OutboundRequestAll;
     // 41st: OutboundRequest, PR 1.8; 40th:
     // OutboundConnection; 39th: RevocationSource, ADR-0070 R1, slice 2b-1a; 38th: Decommission,
     // Wave 7 PR7.2; 37th: Forensics, Wave 7 forensics class; 36th-34th: Directory/
@@ -536,7 +597,7 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // PluginConfig, PR1.9a peer finding PLAN-001; 23rd: EnginePrincipal,
     // #2376; 22nd: AccessReview, SOC 2 CC6.2; 21st: SoftwareLicensing,
     // ADR-3018.)
-    constexpr std::size_t kSecurableTypes = 42;
+    constexpr std::size_t kSecurableTypes = 43;
     constexpr std::size_t kCrudOps = 5;
     // GuaranteedState:Push, AccessReview:Attest and ApiToken:Rotate.
     constexpr std::size_t kTargetedGrants = 3;

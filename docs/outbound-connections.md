@@ -24,7 +24,7 @@ held for an operator.
 | OAuth settings | `oauth2_client_credentials` only, and required for it: the token endpoint (host, port, path), the client authentication style, an optional scope and optional extra form fields; see [OAuth 2.0 client credentials](#oauth-20-client-credentials) |
 | TLS settings | optional `tls` object: a CA bundle that is the only trust for this connection, key pins, a TLS version floor, and a client certificate with the name of its key file; see [TLS trust settings](#tls-trust-settings) |
 | staged credential | optional, write-only, never returned: a second sealed credential that waits for a promote (see [Credential rotation](#credential-rotation)); the connection read shows only `has_next_credential`, `next_staged_at` and `next_revision` |
-| allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
+| allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing. `GET /api/v1/outbound/packs/{id}` lists the definition ids of a stored pack version (see [Reading the stored copies](outbound-pack-format.md#reading-the-stored-copies)) |
 | quota group | empty (the default), or `[a-z][a-z0-9_]{0,63}`; connections with the same non-empty group share one request budget and one throttle pause |
 | paused | a pause flag (stored). While it is set the sender sends nothing for the connection |
 
