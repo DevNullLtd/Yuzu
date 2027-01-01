@@ -1436,6 +1436,58 @@ TEST_CASE("ResultSetStore: inventory parent access is rechecked in the paging sn
     }
 }
 
+TEST_CASE("ResultSetStore: parent verification caps statement time only inside the snapshot",
+          "[pg][result_set][pagination]") {
+    const int operator_ms = GENERATE(0, 60000, 1500);
+    CAPTURE(operator_ms);
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ResultSetStore store(pool);
+    const auto parent = store.create_materialized(req("alice"), {"device"});
+    REQUIRE(parent);
+
+    int backend = 0;
+    std::string original;
+    {
+        auto lease = pool.try_acquire_for(std::chrono::seconds(1));
+        REQUIRE(lease);
+        backend = PQbackendPID(lease.get());
+        const auto configured = pg::exec_params(
+            lease.get(), "SELECT pg_catalog.set_config('statement_timeout', $1, false)",
+            std::vector<std::string>{std::to_string(operator_ms)});
+        REQUIRE(configured.status() == PGRES_TUPLES_OK);
+        original = PQgetvalue(configured.get(), 0, 0);
+    }
+
+    SECTION("the indexed page and the independent check both see the tighter bound") {
+        // Observe the actual deadline in milliseconds on each read without racing a timer.
+        exec_sql(db.dsn(), std::format(R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT * FROM result_set_store.source_members
+            WHERE (SELECT setting::integer FROM pg_catalog.pg_settings
+                   WHERE name = 'statement_timeout') = {}
+        )sql", operator_ms == 1500 ? 1500 : 30000));
+        const auto result = store.matching_parent_members(parent->id, "alice", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("a failed verification rolls back the transaction-local deadline") {
+        yuzu::test::fail_on_second_result_page(db.dsn());
+        const auto result = store.matching_parent_members(parent->id, "alice", {"device"});
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == ResultSetError::DbError);
+    }
+
+    auto lease = pool.try_acquire_for(std::chrono::seconds(1));
+    REQUIRE(lease);
+    CHECK(PQbackendPID(lease.get()) == backend);
+    CHECK(PQtransactionStatus(lease.get()) == PQTRANS_IDLE);
+    PgResult restored{PQexec(lease.get(), "SHOW statement_timeout")};
+    REQUIRE(restored.status() == PGRES_TUPLES_OK);
+    CHECK(original == PQgetvalue(restored.get(), 0, 0));
+}
+
 TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
           "[pg][result_set][pagination]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
