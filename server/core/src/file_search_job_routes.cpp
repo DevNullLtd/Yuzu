@@ -329,8 +329,9 @@ resolve_selector(const Ports& p, const auth::Session& session, const software_sy
     const std::optional<bool> fleet_admin = p.fleet_admin(session);
     if (!unfiltered || !fleet_admin)
         return std::unexpected("unavailable");
-    // A visibility read that fails after the first answer reads as "sees no device", so a refusal
-    // of all devices, or an empty set, is believed only while the same question answers the same.
+    // A failed visibility read is never "sees no device": `caller_unfiltered` then has no answer
+    // and the resolver aborts. The second ask guards an answer that changed between two reads, so
+    // a refusal of all devices, or an empty set, is believed only while it stays the same.
     const auto visibility_held = [&] { return p.caller_unfiltered(session) == unfiltered; };
     // Who may name all devices is software sync's rule, decided before the fleet is read.
     if (software_sync::fleet_wide_denied(sel.arm, *unfiltered, *fleet_admin))

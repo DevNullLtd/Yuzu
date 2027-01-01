@@ -28,10 +28,10 @@ Required statements (each is one requirement id below):
     the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
     shared with the administrator check, answered through the shared creator-admin helper;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
-  * the file search job routes' three selector reads are bound (the visibility probe before
-    derive_exec_visible, the fleet-admin grant, the confined resolve), a grant read that could not
-    be made answers unknown, and only the scope ladder's typed permanent reasons set
-    `abort_permanent`;
+  * the file search job routes' three selector reads are bound (the visibility answer and the
+    resolve each taken from one gathering with its failed-read report, the fleet-admin grant), a
+    grant read that could not be made answers unknown, and only the scope ladder's typed permanent
+    reasons set `abort_permanent`;
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
   * the dashboard results fragment's audit sink (set_persist_audit_fn) is wired before its
@@ -212,17 +212,26 @@ REQUIRED: list[tuple[str, str, str]] = [
     # answers under them. Not Forensics wiring: this gate holds the route's server.cpp rows.
     ("file-search-selector-unfiltered",
      r"file_search_job_ports\.caller_unfiltered=\[this\]\(const auth::Session&sess\)->std::optional<bool>\{"
-     r"(?P<k>if\(!exec_visible_reads_available\(sess\)\)return std::nullopt;)"
-     r"return!derive_exec_visible\(sess\)\.has_value\(\);\};",
-     "unreadable visibility must be probed before derive_exec_visible, which answers it as deny-all"),
+     r"bool unreadable=false;const auto visible=yuzu::server::authz::gather_exec_visible\("
+     r"sess,exec_visible_sources\(\),&unreadable\);"
+     r"(?P<k>if\(unreadable\)return std::nullopt;)"
+     r"return!visible\.has_value\(\);\};",
+     "the visibility answer and its failed-read report must come from one gathering: a failed read "
+     "narrows the set to deny-all, which is not an answer"),
     ("file-search-selector-fleet-admin",
      r"(?P<k>file_search_job_ports\.fleet_admin=\[this\]\(const auth::Session&sess\)\{"
      r"return fleet_admin_grant\(sess\);\};)",
      "the all-devices rule must ask the fleet-admin grant, which can answer `unknown`"),
     ("file-search-selector-resolve",
      r"(?P<k>file_search_job_ports\.resolve=\[this\]\(const auth::Session&sess,const yuzu::server::"
-     r"software_sync::Selector&sel\)\{return software_sync_resolve\(sess,sel,\"file-search-scope-\"\);\};)",
-     "a selector is resolved by the confined sync resolver, under the session asking"),
+     r"software_sync::Selector&sel\)\{return software_sync_resolve\(sess,sel,\"file-search-scope-\",true\);\};)",
+     "a selector is resolved by the confined sync resolver, under the session asking, and refused "
+     "when the session's visibility cannot be read"),
+    ("file-search-selector-resolve-report",
+     r"bool unreadable=false;const auto visible=yuzu::server::authz::gather_exec_visible\("
+     r"sess,exec_visible_sources\(\),&unreadable\);(?P<k>auto resolved=software_sync::resolve_targets\("
+     r"sel,visible,ex,refuse_unreadable_visibility&&unreadable\);)",
+     "the resolver must get the failed-read report of the very gathering it intersects with"),
     ("fleet-admin-unread-answer",
      r"(?P<k>if\(!admin&&unreadable\)return std::nullopt;)",
      "a grant read the answer needed and could not make is unknown, never `not an administrator`"),

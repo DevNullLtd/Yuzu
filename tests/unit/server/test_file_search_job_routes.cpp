@@ -2087,3 +2087,24 @@ TEST_CASE("file search job routes: a refusal of all devices and an empty set are
         }
     }
 }
+
+TEST_CASE("file search job routes: a visibility read that fails inside the resolution is "
+          "unavailable for a confined caller and never an empty set",
+          "[file_search_job][routes]") {
+    // The caller's visibility answers `confined` both times it is asked; the read the resolver
+    // intersects with failed. The resolver's own answer to that goes to the route.
+    Rig rig;
+    rig.unfiltered_answer = false;
+    rig.fleet_admin_answer = false;
+    software_sync::Expansion ex;
+    ex.group_members = [](const std::string&) {
+        return std::optional<std::vector<std::string>>{{"a1"}};
+    };
+    rig.resolved_answer = software_sync::resolve_targets({DispatchArm::Group, "group:g1"},
+                                                         authz::deny_all(), ex, true);
+    const auto res = rig.post(selector_body("scope", "group:g1"));
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "unavailable");
+    CHECK(rig.calls == std::vector<std::string>{"caller_unfiltered", "fleet_admin", "resolve"});
+    CHECK(rig.audit.empty()); // no denied row: the fault is the server's
+}

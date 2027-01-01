@@ -57,7 +57,8 @@ def main() -> int:
             "file-search-job-read", "file-search-job-kill-switch"} <= {r[0] for r in g.REQUIRED},
            "the file search job tick's admin read and read bindings must stay required")
     expect({"file-search-selector-unfiltered", "file-search-selector-fleet-admin",
-            "file-search-selector-resolve", "fleet-admin-unread-answer",
+            "file-search-selector-resolve", "file-search-selector-resolve-report",
+            "fleet-admin-unread-answer",
             "scope-abort-permanent"} <= {r[0] for r in g.REQUIRED}
            and "fleet-admin-unreadable-reads" in {r[0] for r in g.COUNTED},
            "the file search job selector reads and their fail-closed answers must stay required")

@@ -16466,10 +16466,13 @@ private:
     /// Selector -> the caller's candidate ids, for a "Sync now" fleet run and a file search job.
     /// Only the store reads live here; the confinement and every fail-closed branch are
     /// software_sync::resolve_targets. `ref_prefix` names the surface on the audit rows of a scope
-    /// expression that could not be evaluated.
+    /// expression that could not be evaluated. With `refuse_unreadable_visibility` a visibility
+    /// that rests on a failed read is `Aborted`; without it that visibility is deny-all.
     [[nodiscard]] yuzu::server::software_sync::Resolved
-    software_sync_resolve(const auth::Session& sess, const yuzu::server::software_sync::Selector& sel,
-                          std::string_view ref_prefix = "__sync__-scope-") {
+    software_sync_resolve(const auth::Session& sess,
+                          const yuzu::server::software_sync::Selector& sel,
+                          std::string_view ref_prefix = "__sync__-scope-",
+                          bool refuse_unreadable_visibility = false) {
         namespace software_sync = yuzu::server::software_sync;
         software_sync::Expansion ex;
         bool partial = false; // #2673: set by the same read that lists the fleet
@@ -16526,7 +16529,11 @@ private:
                 ladder.abort_reason == yuzu::server::ScopeAbortReason::ResultSetUnusablePermanent;
             return out;
         };
-        auto resolved = software_sync::resolve_targets(sel, derive_exec_visible(sess), ex);
+        bool unreadable = false;
+        const auto visible =
+            yuzu::server::authz::gather_exec_visible(sess, exec_visible_sources(), &unreadable);
+        auto resolved = software_sync::resolve_targets(sel, visible, ex,
+                                                       refuse_unreadable_visibility && unreadable);
         resolved.partial_list = partial;
         return resolved;
     }
@@ -27784,17 +27791,20 @@ private:
         // page's sync.
         file_search_job_ports.caller_unfiltered =
             [this](const auth::Session& sess) -> std::optional<bool> {
-            if (!exec_visible_reads_available(sess))
+            bool unreadable = false;
+            const auto visible =
+                yuzu::server::authz::gather_exec_visible(sess, exec_visible_sources(), &unreadable);
+            if (unreadable)
                 return std::nullopt;
-            return !derive_exec_visible(sess).has_value();
+            return !visible.has_value();
         };
         file_search_job_ports.fleet_admin = [this](const auth::Session& sess) {
             return fleet_admin_grant(sess);
         };
-        file_search_job_ports.resolve =
-            [this](const auth::Session& sess, const yuzu::server::software_sync::Selector& sel) {
-                return software_sync_resolve(sess, sel, "file-search-scope-");
-            };
+        file_search_job_ports.resolve = [this](const auth::Session& sess,
+                                               const yuzu::server::software_sync::Selector& sel) {
+            return software_sync_resolve(sess, sel, "file-search-scope-", true);
+        };
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(

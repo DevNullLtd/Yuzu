@@ -744,7 +744,7 @@ routes::Ports ports_for(Stack& fx, FileSearchJobRunner& runner) {
             out.matched = std::move(ladder.matched);
             return out;
         };
-        return software_sync::resolve_targets(selector, fx.visible, ex);
+        return software_sync::resolve_targets(selector, fx.visible, ex, !fx.visibility_readable);
     };
     return ports;
 }
