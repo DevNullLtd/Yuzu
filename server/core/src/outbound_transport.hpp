@@ -46,6 +46,7 @@
 /// concurrent `send` calls share them.
 
 #include "bounded_resolver.hpp"
+#include "outbound_client_identity.hpp"
 #include "outbound_close_guard.hpp"
 #include "outbound_destination_guard.hpp"
 #include "outbound_send_outcome.hpp"
@@ -77,6 +78,7 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 ///  - `url`: `http://` or `https://` with a host (`url_delivery_parts`); anything else is refused
 ///    (httplib would otherwise fall back to plain HTTP on port 80, A-NN4).
 ///  - `method`: GET, POST, PUT, PATCH, DELETE or HEAD, exactly (A-NN6).
+///  - `tls`, `client_identity`: for `https://`, both name a client certificate or neither does.
 ///  - `headers`: no Expect, Accept-Encoding, Host, Content-Length, Transfer-Encoding or
 ///    Connection, compared case-insensitively; no CR, LF or NUL in a name or a value; no
 ///    Content-Type when `content_type` is set (A-NN7).
@@ -93,6 +95,13 @@ struct PreparedRequest {
     /// system's trust store, any key, TLS 1.2 and up). Settings that cannot be applied end the call
     /// NotSent: they are never dropped. Not used for an `http://` URL.
     std::optional<TlsSettings> tls{};
+    /// Our certificate and key for this request, loaded by the caller for this attempt. Held
+    /// exactly when `tls` names a client certificate (`client_identity_present`): an https request
+    /// where one is there and the other is not ends NotSent `InvalidRequest`, before any lookup.
+    /// An identity that cannot be put on the connection ends the call NotSent. One that is put on
+    /// it is shown to the vendor only when the vendor asks for a certificate and accepts the key's
+    /// signature type; otherwise the request is sent without it, and nothing here reports that.
+    std::shared_ptr<const ClientIdentity> client_identity{};
 };
 
 /// The total deadline of one call: an absolute point on the steady clock.

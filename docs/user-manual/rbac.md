@@ -386,7 +386,7 @@ Recommended order for a fresh install:
 
 ## The authorization topology floor (#2376)
 
-Altogether 15 reads are treated as **authorization topology or audit evidence**
+Altogether 16 reads are treated as **authorization topology or audit evidence**
 rather than ordinary operational data. Wherever the legacy RBAC-off fallback is the branch in
 effect, they require the `admin` session role — the generic “any Read is
 allowed” rule does not reach them. (With RBAC **enabled** they are ordinary
@@ -410,17 +410,18 @@ admitted; the floor never overrides a live RBAC grant.)
 | `OutboundRequest:Read` | The outbound request queue, `GET /api/v1/outbound/requests*` and the MCP tools `list_outbound_requests` and `get_outbound_request`: states, references and what an administrator's external account is doing (never the variables). A holder reads the requests they submitted. The account name stored at submit decides ownership, and another submitter's id answers as an unknown id (`404`). Reading every submitter's requests also needs `OutboundRequestAll:Read`. The one permission that cancel, resolve and replay check is `OutboundRequest:Write`; a role that resolves or replays another submitter's request also needs this `Read` and `OutboundRequestAll:Read` to read the attempt number both calls take |
 | `OutboundRequestAll:Read` | Every submitter's outbound requests, for a holder of `OutboundRequest:Read`: the list and get reads above, and the health read (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health` and the **Outbound connections** panel of the Integrations page), whose queue counts and held requests cover every submitter's requests. Those three need `OutboundConnection:Read` and this read. It also decides whether a holder of `OutboundRequest:Write` can preview another submitter's request. The check of this permission by a list, a get or a preview writes no audit row. |
 | `OutboundConnection:Read` | The outbound connections, `GET /api/v1/outbound/connections*` and the MCP tools `list_outbound_connections` and `get_outbound_connection`: the list names the hosts the server may send to. The health read (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the **Outbound connections** panel of the Integrations page need this read and `OutboundRequestAll:Read` |
+| `OutboundPack:Read` | The stored outbound request packs, `GET /api/v1/outbound/packs*` and the MCP tools `list_outbound_packs` and `get_outbound_pack`: every stored pack version with its digest, the build and time with which this database first recorded it, and the definitions it holds. A definition's request path, a version's source reference and the account that recorded it are text a person outside this server may have written, so MCP leaves them out. The bytes of a version are read over REST only (`GET /api/v1/outbound/packs/{id}/content`). See [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack). |
 
 **Why this exists.** With RBAC **disabled**, the legacy fallback described
 above allows any authenticated non-engine session to perform every `Read` —
-that includes these 15. On a default install (RBAC ships disabled) that
+that includes these 16. On a default install (RBAC ships disabled) that
 handed a plain `user` session read access to the authorization topology
 itself: who holds what role, and the complete access-review grant
 population that is supposed to *be* SOC 2 CC6.2 evidence of controlled
 access — and, until #5771, the full audit trail (who did what, to which
 target, with what outcome, plus the free-text detail and, on the legacy
 `GET /api/audit` route, each actor's role and source IP). The floor closes
-that gap by denying these 15 reads to a
+that gap by denying these 16 reads to a
 non-admin whenever the legacy fallback is the branch in effect — never by
 changing behavior under a live RBAC grant.
 
@@ -431,7 +432,7 @@ particular, a non-admin holding the seeded `Reviewer` role (`AccessReview:Read`
 + `AccessReview:Attest`) continues to reach the access-review export exactly
 as before — the floor never overrides that grant.
 
-**If you are relying on a non-admin reaching one of these 15 reads on an
+**If you are relying on a non-admin reaching one of these 16 reads on an
 RBAC-disabled install,** that access is now denied. The supported remedy is
 to enable RBAC and grant the appropriate role rather than to expect a
 non-admin session to reach authorization topology while RBAC is off:
@@ -734,11 +735,11 @@ Eight roles are created automatically and cannot be deleted:
 
 | Role | Permissions | Use case |
 |---|---|---|
-| **Administrator** | All 5 CRUD operations on all 42 securable types, plus Push on GuaranteedState, Attest on AccessReview, and Rotate on ApiToken (P2 #11, SOC 2 CC6.3 — self-service human token rotation) (213 permissions) | Server admins, security team leads |
+| **Administrator** | All 5 CRUD operations on all 43 securable types, plus Push on GuaranteedState, Attest on AccessReview, and Rotate on ApiToken (P2 #11, SOC 2 CC6.3 — self-service human token rotation) (218 permissions) | Server admins, security team leads |
 | **PlatformEngineer** | Full CRUD on InstructionDefinition and InstructionSet; Read on Execution, Schedule, Approval, Tag, AuditLog, Response, Inventory; Read/Write/Delete/Push on GuaranteedState | Authors and managers of YAML instruction definitions, sets, and Guardian rules |
 | **Operator** | Read/Write/Execute/Delete on InstructionDefinition, InstructionSet, Execution, Schedule, Tag; Read and Approve on Approval; Read on AuditLog, Response, and Inventory; Read and Push on GuaranteedState | Day-to-day instruction execution, schedule management, tagging, and Guardian rule distribution |
 | **ApiTokenManager** | Read, Write, Delete, Rotate on ApiToken (4 permissions) | Create, revoke, rotate, and manage API tokens for programmatic access |
-| **ITServiceOwner** | All 5 CRUD operations on 18 securable types, plus Push on GuaranteedState, plus Workflow:Read, plus Decommission:Delete (93 permissions). Excludes 24 of the 42 securable types, including UserManagement, Security, ApiToken, AccessReview and EnginePrincipal | The authority ceiling for service-scoped API tokens; not assignable to a person |
+| **ITServiceOwner** | All 5 CRUD operations on 18 securable types, plus Push on GuaranteedState, plus Workflow:Read, plus Decommission:Delete (93 permissions). Excludes 25 of the 43 securable types, including UserManagement, Security, ApiToken, AccessReview and EnginePrincipal | The authority ceiling for service-scoped API tokens; not assignable to a person |
 | **Viewer** | Read on 24 securable types (24 permissions) — an explicit allow-list in `rbac_store.cpp`'s seed, *not* “everything except” | Helpdesk staff, auditors, read-only dashboards |
 | **Reviewer** | Read and Attest on AccessReview (2 permissions) | Periodic access reviews (SOC 2 CC6.2) — the non-admin role that can attest or flag a grant, other than a grant that names the reviewer (a user grant for the reviewer's own account, an engine principal the reviewer owns (now, or when the campaign opened: a former owner stays refused after a transfer; the way out is another reviewer, or a new campaign, which freezes the current owner as the grant's owner), or a group the reviewer belongs to). Plan at least two reviewer identities, because nobody can decide a grant that names them. With RBAC off only administrators can attest, so create a second administrator account; with RBAC on, assign the role to a person who is not the subject of the grant and not a member of a group under review. A grant that no available reviewer may decide stays `pending`, and closing the campaign leaves it pending and counted in `pending_count`: an incomplete review is recorded as such |
 | **ForensicsAnalyst** | Read on Forensics, Response, Execution and Inventory (4 permissions). No Execute and no write of any kind | Read-only analysts of Forensics-tier response rows. Fleet-wide assignable only; cannot dispatch; not part of any other role |
@@ -805,6 +806,7 @@ A user-scoped API token follows its owner's role. An MCP token is also limited b
 | `OutboundConnection` | Outbound connections: the HTTPS destinations the server may send to, each with its authentication scheme, sealed credential and allowed request definitions (`/api/v1/outbound/connections*`; MCP has the two reads and the health read only). Operations: `Read` (list, get), `Write` (create, replace, pause, resume, and stage, promote, discard or test a next credential) and `Delete`. Seeded to `Administrator` only; a custom role may be granted it, and there is no second administrator check. `Read` is in the topology floor. See [Outbound connections](outbound-connections.md). |
 | `OutboundRequest` | Outbound requests: the queue of calls the server sends through a connection (`/api/v1/outbound/requests*`; MCP has `submit_outbound_request`, `submit_outbound_request_batch` and the two reads). Operations: `Read` (list, get: the requests the caller submitted, or every submitter's with `OutboundRequestAll:Read`), `Execute` (submit one request, or up to 100 over REST and 25 over MCP in one batch) and `Write` (cancel a queued request, or release a `dead` request that holds an ordering key, settle one whose send outcome is unknown, send a `dead` one again, and preview what the next send would be: `POST /api/v1/outbound/requests/{id}/cancel`, `.../resolve` and `.../replay`, `GET .../preview`, and the MCP tools `cancel_outbound_request`, `resolve_outbound_request`, `replay_outbound_request` and `preview_outbound_request`; the preview needs `Write` and not `Read` because it shows rendered values the read views never show, and another submitter's request only with `OutboundRequestAll:Read`; from the answers of cancel, resolve and replay a holder of `Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused, and no variable, URL, header or body; on the supervised list, so a supervised token needs an approval ticket, and operator and read-only tokens are refused). Seeded to `Administrator` only. Only a local administrator can submit: a federated principal is refused whatever it holds. `Read` is in the topology floor. Ownership is the account name stored at submit. The sender checks `OutboundRequest:Execute` on the submitter again at send time. Deciding the approval ticket of a `submit_outbound_request` or `submit_outbound_request_batch` call (approve or reject) also needs `OutboundRequest:Execute`; the Approvals page shows the decision controls only to a holder, and approval itself still needs MFA, so a second administrator with MFA is needed. See [Outbound requests](outbound-requests.md). |
 | `OutboundRequestAll` | Reading every submitter's outbound requests. Only `Read` is used. A caller who holds `OutboundRequest:Read` and `OutboundRequestAll:Read` reads every submitter's requests in the list and get routes and tools; the health read (`GET /api/v1/outbound/connections/health`, `list_outbound_connection_health`) and the **Outbound connections** panel need it as well as `OutboundConnection:Read`. Seeded to `Administrator` only. A role meant to see every submitter's requests, connection health or the panel needs this `Read`, and so does a role that resolves or replays another submitter's request, to read the attempt number those calls take. As shipped, only `Administrator` holds it; adding it to a custom role is the direct database write described under "Custom Roles". With RBAC enforcement off, administrators read all. `Read` is in the topology floor. See [Outbound requests](outbound-requests.md). It also decides whether a holder of `OutboundRequest:Write` can preview another submitter's request. The check of this permission by a list, a get or a preview writes no audit row. |
+| `OutboundPack` | The outbound request packs stored in this server's database: the list and one version with its definitions (`GET /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}`, the MCP tools `list_outbound_packs` and `get_outbound_pack`) and the exact bytes of a version (`GET /api/v1/outbound/packs/{id}/content`, REST only). Only `Read` is used: nothing writes, imports or removes a pack. Seeded to `Administrator` only, so a role that is not `Administrator` needs a grant, a direct database write as for any custom-role grant (see "Custom Roles"). A successful read writes no audit row on REST and the usual `mcp.<tool>` row on MCP; a caller refused `OutboundPack:Read` gets the usual `auth.permission_required` row. `Read` is in the topology floor: with RBAC enforcement off it needs an administrator session. See [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack). |
 | `SoftwareLicensing` | Discovered software-licence facts synced from endpoints (ADR-3018) |
 | `AccessReview` | Periodic access-review campaigns and attestations (SOC 2 CC6.2). Seeded to Administrator and `Reviewer` only — deliberately NOT `AuditLog`, see "The authorization topology floor" above |
 | `Workflow` | Multi-step workflow definitions and executions |
@@ -1051,6 +1053,23 @@ INSERT INTO rbac_store.role_permissions (role_name, securable_type, operation, e
 ```
 
 Then restart every server. A `deny` that an account holds through another of its roles still wins over this `allow`. To check it, read as an account of that role: `GET /api/v1/outbound/connections/health` answers `200` (it also needs `OutboundConnection:Read`), or a list shows another submitter's request, or, for a role that also holds `OutboundRequest:Write`, a preview of one is not `404`. The write leaves no audit row, so record it in your change process. The next access review export shows a changed `effective_permission_count` for the role's holders, and not which permission was added, by whom or when. To undo it, run `DELETE FROM rbac_store.role_permissions WHERE role_name = '<role>' AND securable_type = 'OutboundRequestAll' AND operation = 'Read';` and, if the `SELECT` returned a row, run the `INSERT` again with that `effect` in place of `'allow'` (in both places), then restart every server. A list, a get or a preview follows the change at once; the connection health read, the panel and engine principals use the permission cache, so until a server restarts they can keep the wider read. For the `Administrator` role, a deleted row comes back at the next start unless the grant is recorded in `revoked_seed_defaults`, and the `INSERT` above with `Administrator` as the role restores a grant that is recorded as revoked, which the start-up seed does not re-add.
+
+**Giving a custom role the stored-pack read.** Run this once in a `psql` session against the shared database, after a server of this build has started once (that start adds the `OutboundPack` securable the row refers to). The role must already exist. The statement replaces any row the role already has for this permission, a `deny` included, so first note that row:
+
+```sql
+SELECT effect FROM rbac_store.role_permissions
+  WHERE role_name = '<role>' AND securable_type = 'OutboundPack' AND operation = 'Read';
+```
+
+Then write the grant and restart every server, as for the outbound request read above:
+
+```sql
+INSERT INTO rbac_store.role_permissions (role_name, securable_type, operation, effect)
+  VALUES ('<role>', 'OutboundPack', 'Read', 'allow')
+  ON CONFLICT (role_name, securable_type, operation) DO UPDATE SET effect = 'allow';
+```
+
+A `deny` that an account holds through another of its roles still wins over this `allow`. To check it, read as an account of that role: `GET /api/v1/outbound/packs` answers `200`. The write leaves no audit row, so record it in your change process. The next access review export shows a changed `effective_permission_count` for the role's holders, and not which permission was added, by whom or when. To undo it, run `DELETE FROM rbac_store.role_permissions WHERE role_name = '<role>' AND securable_type = 'OutboundPack' AND operation = 'Read';` and, if the `SELECT` returned a row, run the `INSERT` again with that `effect` in place of `'allow'` (in both places), then restart every server.
 
 **Assigning one of the 7 fleet-wide-assignable built-in roles to a human user is implemented — see "Fleet-Wide Role Assignment" below** (At management-group scope only `Operator` and `Viewer` can be assigned: the role routes accept only those two, and the management-group store refuses every other built-in role. `ITServiceOwner`, the 8th built-in role, is not assignable to a person at all. The seeded role remains the authority ceiling for service-scoped API tokens; see "Service-scoped tokens and `ITServiceOwner`" above). Only AUTHORING a brand-new custom role (and narrowing/widening a seeded system role's own permission set) remains planned.
 

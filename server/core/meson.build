@@ -906,6 +906,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
     'src/mcp_tools_outbound.cpp',
+    'src/mcp_tools_outbound_packs.cpp',
     'src/mcp_tools_guardian_baseline.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
@@ -1025,7 +1026,10 @@ yuzu_server_core_lib = static_library(
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
+    'src/outbound_tunnel.cpp', # outbound REST engine: the CONNECT exchange with a forward proxy (OpenSSL)
+    'src/outbound_proxy.cpp', # outbound REST engine: the forward proxy setting (address, credential header, sign-in address rule; no caller)
     'src/outbound_tls.cpp', # outbound REST engine: TLS trust settings of a connection (OpenSSL; callers: the connection rules, the connection administration, the store, the transport)
+    'src/outbound_client_identity.cpp', # outbound REST engine: our client certificate and its key file, built for one send (OpenSSL; callers: the transport, the sender, the token source, the credential test, the administration)
     'src/offload_target_store.cpp',
     'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)
     'src/outbound_request_retention.cpp', # outbound REST engine (PR 1.10): clock-guarded prune of ended requests and dedup tombstones
@@ -1036,7 +1040,8 @@ yuzu_server_core_lib = static_library(
     'src/outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the next send of a request, rendered without a credential or a send (pure; callers: the resolution service)
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
-    'src/outbound_pack_store.cpp', # outbound REST engine: record of every shipped pack version (Postgres; callers: server.cpp at boot, the health routes)
+    'src/outbound_pack_store.cpp', # outbound REST engine: record of every shipped pack version (Postgres; callers: server.cpp at boot and in the closures behind the pack routes and MCP tools, the health routes)
+    'src/outbound_pack_admin.cpp', # outbound REST engine: what the pack store shows, the list and the one version as JSON for REST and MCP (logs a damaged version; callers: outbound_pack_routes.cpp, mcp_tools_outbound_packs.cpp)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential (one token call, limits; caller: the connection routes)
     'src/outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source (fetch, cache, single flight; caller: the sender)
@@ -1171,6 +1176,7 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
     'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
+    'src/outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, the stored pack versions
     'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
     'src/outbound_request_visibility.cpp', # outbound request reads: the one read-scope resolver
     'src/outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): /api/v1/outbound/requests/{id}/cancel and /resolve

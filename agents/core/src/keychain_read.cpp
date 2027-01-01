@@ -407,8 +407,14 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
     page.status = BoundedStatus::Completed;
     page.keychain = KeychainReadStatus::OpenFailed;
 
+    // a read raises no dialog: nothing here can answer one. The setting is process-wide.
+    OSStatus rc = SecKeychainSetUserInteractionAllowed(false);
+    if (rc != errSecSuccess) {
+        page.detail = "SecKeychainSetUserInteractionAllowed failed (" + std::to_string(rc) + ")";
+        return page;
+    }
     SecKeychainRef raw_keychain = nullptr;
-    OSStatus rc = SecKeychainOpen(keychain_path.c_str(), &raw_keychain);
+    rc = SecKeychainOpen(keychain_path.c_str(), &raw_keychain);
     if (rc != errSecSuccess || !raw_keychain) {
         page.detail = "SecKeychainOpen failed (" + std::to_string(rc) + ")";
         return page;

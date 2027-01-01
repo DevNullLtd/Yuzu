@@ -8,17 +8,23 @@
 ///
 /// What it is for: a record of every shipped pack version this database has seen, with its digest
 /// and where it came from. Nothing sends from it: the sender, the connection checks and the replay
-/// preview use the packs in the server (DefinitionCatalogue).
+/// preview use the packs in the server (DefinitionCatalogue). It can be read: list() and get() show
+/// the stored versions (outbound_pack_admin.hpp), and change nothing.
 ///
 /// Never changed: triggers refuse UPDATE, DELETE and TRUNCATE on both tables, and a CHECK ties the
 /// digest to the bytes. This stops mistakes and ordinary SQL. It does not stop the role that owns
 /// the tables, which can switch a trigger off.
 ///
-/// Posture: authoritative. The constructor fails closed (is_open() false) when the schema cannot be
-/// migrated, or when a table, column, key, check or trigger is missing, or a trigger is switched
-/// off or is not the migration's, and every database error is reported as an error, never as "not
-/// stored". A stored version whose contents differ from the server's is reported, not refused: see
-/// record_shipped_packs.
+/// Posture: authoritative. The constructor fails closed (is_open() false) when:
+///  - the schema cannot be migrated;
+///  - a table, column, key, check or trigger is missing;
+///  - a trigger is switched off, limited to some columns, or is not the migration's;
+///  - one of the four internal triggers of the foreign key is missing, switched off or another
+///    function;
+///  - `pack.id` is not an identity column, `recorded_at` lacks its default, or another column has
+///    an identity or a default.
+/// Every database error is reported as an error, never as "not stored". A stored version whose
+/// contents differ from the server's is reported, not refused: see record_shipped_packs.
 
 #include <cstdint>
 #include <expected>
@@ -28,6 +34,7 @@
 #include <utility>
 
 #include "outbound_pack.hpp"
+#include "outbound_pack_admin.hpp"
 
 namespace yuzu {
 class MetricsRegistry;
@@ -90,6 +97,23 @@ public:
     /// sequence is behind the stored ids.
     [[nodiscard]] std::expected<PackRecord, PackRecordFault>
     record_shipped(std::string_view file, std::string_view bytes, std::string_view build);
+
+    /// The stored versions, newest first, at most kMaxListedPacks, with the number stored. One
+    /// statement, so the rows and the total agree; the bytes are not read. An empty table is an
+    /// empty list with a total of 0. Damaged when a row has a column that is not a value this
+    /// table's writer makes (the log names the row's id and the column's name, no other value); one
+    /// such row refuses the whole list. StoreUnavailable when the store is not open, no connection
+    /// is free within 4 seconds (the pool cuts the wait to its fast-fail limit, 500 ms by default,
+    /// when every connection is already in use), a statement fails or an answer has the wrong shape
+    /// (logged once).
+    [[nodiscard]] std::expected<StoredPackList, PackReadError> list() const;
+
+    /// One stored version with its bytes and its definition rows in position order, read in one
+    /// snapshot. The SHA-256 of the bytes read is compared with the stored digest: a difference is
+    /// Damaged and the log names the id and both digests, never the bytes. Damaged also when the
+    /// row has a column that is not a value this table's writer makes, as for list(). NotFound when
+    /// no version has this id; StoreUnavailable as for list().
+    [[nodiscard]] std::expected<StoredPack, PackReadError> get(std::int64_t id) const;
 
 private:
     pg::PgPool& pool_;

@@ -134,7 +134,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       keychain; no CFStringGetCString, CFStringGetCStringPtr or CFStringGetMaximumSizeForEncoding is spelled, and
       cfstring_text judges a string's UTF-8 length with fits_field_bound and returns for one over the bound before it
       builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
-      constraint texts keep the cut add_constraint_text reports;
+      constraint texts keep the cut add_constraint_text reports; SecKeychainSetUserInteractionAllowed is called once,
+      with false, inside keychain_page_raw and before its SecKeychainOpen, so a page read raises no dialog;
   (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
       nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp, and the mapped-file header and TUs
@@ -425,6 +426,9 @@ ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\
 DIRECTORY_READ_UNIT = ("include/yuzu/agent/win_directory_read.hpp", "src/win_directory_read.cpp")
 DIRECTORY_READ_SIGNATURE = re.compile(r"\b(?:read_computer_dn|read_directory_site)\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+PAGE_READ_DEFINITION = re.compile(r"\bKeychainPage\s+keychain_page_raw\s*\(")
+INTERACTION_CALL = re.compile(r"\bSecKeychainSetUserInteractionAllowed\s*\(")
+INTERACTION_OFF = re.compile(r"\bSecKeychainSetUserInteractionAllowed\s*\(\s*false\s*\)")
 # (w): the package-changes read, relative to agents/core: one call of the shared shell, never the driver itself.
 CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
 CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
@@ -672,8 +676,13 @@ def body_of(code, definition):
 
 
 def keychain_problems(rel, code):
-    """(s): the match limit of a keychain query, the buffer of a keychain string and the flags of one over its bound."""
+    """(s): the match limit of a keychain query, the buffer of a keychain string, the flags of one over its bound and
+    the page read's dialog switch."""
     found = []
+    page_body = body_of(code, PAGE_READ_DEFINITION)
+    off, opened = INTERACTION_OFF.search(page_body), page_body.find("SecKeychainOpen(")
+    if len(INTERACTION_CALL.findall(code)) != 1 or not off or not off.start() < opened:
+        found.append(f"{rel}: the page read calls SecKeychainSetUserInteractionAllowed(false) once, before SecKeychainOpen")
     limit_body, string_body = body_of(code, SET_MATCH_LIMIT_DEFINITION), body_of(code, CFSTRING_TEXT_DEFINITION)
     if len(MATCH_LIMIT.findall(code)) != 1 or len(MATCH_LIMIT.findall(limit_body)) != 1:
         found.append(f"{rel}: kSecMatchLimit is set once, inside set_match_limit (the cap plus one), and nowhere else")
@@ -1609,6 +1618,11 @@ class BoundedOsCall(unittest.TestCase):
             *((f"the cut of the {key} text dropped",
                re.sub(rf'(cut = detail::add_constraint_text\(kv, "{key}", .*?) \|\| cut;', r"\1;", real),
                "keep the cut") for key in ("policy_string", "policy")),
+            ("a second dialog switch", real + "\nvoid i() { SecKeychainSetUserInteractionAllowed(false); }\n",
+             "before SecKeychainOpen"),
+            ("the dialog switch removed", real.replace("SecKeychainSetUserInteractionAllowed(false)", "errSecSuccess"),
+             "before SecKeychainOpen"),
+            ("the dialog switch turned on", real.replace("Allowed(false)", "Allowed(true)"), "before SecKeychainOpen"),
         ):
             with self.subTest(what):
                 self.assertNotEqual(mutated, real, what)  # the mutation found its text
