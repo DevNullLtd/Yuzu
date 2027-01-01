@@ -422,6 +422,9 @@ TEST_CASE("connection: host_port and destination policy", "[outbound_connection]
 TEST_CASE("connection: every error has its own name", "[outbound_connection]") {
     CHECK(connection_error_name(Err::BadTls) == "bad_tls");
     CHECK(connection_error_name(Err::TlsRequired) == "tls_required");
+    CHECK(connection_error_name(Err::BadClientKey) == "bad_client_key");
+    CHECK(connection_error_name(Err::ClientKeyUnavailable) == "client_key_unavailable");
+    CHECK(connection_error_name(Err::ClientCertificateExpired) == "client_certificate_expired");
     std::set<std::string_view> names;
     for (unsigned i = 0; i < static_cast<unsigned>(Err::kCount); ++i)
         names.insert(connection_error_name(static_cast<Err>(i)));
@@ -918,6 +921,21 @@ std::vector<std::string> pins_of(std::size_t count) {
     return out;
 }
 
+/// The canonical client chain of `pem`: the text the connection rules and the store hold.
+std::string canonical_client(std::string_view pem) {
+    const auto chain = canonical_client_chain(pem);
+    REQUIRE(chain.has_value());
+    return *chain;
+}
+
+/// A client certificate and the name of its key, nothing else.
+TlsSettings tls_client(std::string key = "vendor-key") {
+    TlsSettings tls;
+    tls.client_cert_pem = canonical_client(kPemLeaf);
+    tls.client_key = std::move(key);
+    return tls;
+}
+
 TlsSettings tls_floor(TlsFloor floor) {
     TlsSettings tls;
     tls.min_version = floor;
@@ -999,6 +1017,96 @@ TEST_CASE("connection: TLS settings that validate_tls refuses are BadTls",
     bad("a pin without its padding", tls);
 }
 
+TEST_CASE("connection: a client certificate with its key name is a TLS setting of its own",
+          "[outbound_connection]") {
+    CHECK_FALSE(with_tls(tls_client()).has_value());
+    auto with_ca = tls_full();
+    with_ca.client_cert_pem = canonical_client(kPemLeaf);
+    with_ca.client_key = "vendor-key";
+    CHECK_FALSE(with_tls(with_ca).has_value());
+    for (const auto auth : {AuthScheme::None, AuthScheme::BearerStatic,
+                            AuthScheme::OAuth2ClientCredentials}) {
+        auto s = spec_for(auth);
+        s.tls = tls_client();
+        CHECK_FALSE(check(s).has_value());
+    }
+}
+
+TEST_CASE("connection: a bad client certificate or key name is BadTls", "[outbound_connection]") {
+    const auto bad = [&](const char* what, auto&& edit) {
+        INFO(what);
+        auto tls = tls_client();
+        edit(tls);
+        CHECK(with_tls(std::move(tls)) == Err::BadTls);
+    };
+    bad("a certificate and no key name", [](TlsSettings& t) { t.client_key.clear(); });
+    bad("a key name and no certificate", [](TlsSettings& t) { t.client_cert_pem.clear(); });
+    bad("a key name that is a path", [](TlsSettings& t) { t.client_key = "/etc/key"; });
+    bad("a key name that climbs out", [](TlsSettings& t) { t.client_key = "../vendor-key"; });
+    bad("a key name with a dot", [](TlsSettings& t) { t.client_key = "vendor.key"; });
+    bad("a key name in capitals", [](TlsSettings& t) { t.client_key = "Vendor-Key"; });
+    bad("a key name starting with a dash", [](TlsSettings& t) { t.client_key = "-vendor"; });
+    bad("a key name of 65 characters",
+        [](TlsSettings& t) { t.client_key = std::string(kMaxClientKeyNameChars + 1, 'a'); });
+    bad("a certificate that is no PEM",
+        [](TlsSettings& t) { t.client_cert_pem = "not a certificate"; });
+    bad("a chain that is not in its canonical form",
+        [](TlsSettings& t) { t.client_cert_pem += "\n"; });
+    bad("text after the chain", [](TlsSettings& t) { t.client_cert_pem += "trailing text"; });
+    bad("a chain with a second certificate that did not sign the first",
+        [](TlsSettings& t) { t.client_cert_pem += kPemB; });
+    bad("a chain over the byte limit", [](TlsSettings& t) {
+        t.client_cert_pem = std::string(kMaxClientChainBytes + 1, 'A');
+    });
+    // The longest name is still a name.
+    auto longest = tls_client(std::string(kMaxClientKeyNameChars, 'a'));
+    CHECK_FALSE(with_tls(longest).has_value());
+}
+
+TEST_CASE("connection: validate_stored_connection reads a client chain by its form and keeps every "
+          "other rule",
+          "[outbound_connection]") {
+    const auto stored = [](const ConnectionSpec& s) {
+        return validate_stored_connection(s, catalogue());
+    };
+    auto broken_chain = tls_client();
+    broken_chain.client_cert_pem += canonical_ca(kPemB); // a second certificate that did not sign the first
+    auto s = base();
+    s.tls = broken_chain;
+    // A write refuses the chain; a stored row with it is a connection.
+    CHECK(check(s) == Err::BadTls);
+    CHECK_FALSE(stored(s).has_value());
+
+    // A good connection passes both.
+    s.tls = tls_client();
+    CHECK_FALSE(check(s).has_value());
+    CHECK_FALSE(stored(s).has_value());
+
+    // Every other rule of the connection and of its TLS settings refuses in both.
+    s.tls = broken_chain;
+    s.host = "Bad.example.com";
+    CHECK(check(s) == Err::BadHost);
+    CHECK(stored(s) == Err::BadHost);
+    s.host = base().host;
+    s.quota_group = "Bad";
+    CHECK(stored(s) == Err::BadQuotaGroup);
+    s.quota_group = "";
+    s.allowed = {{"example_api", "no_such_definition"}};
+    CHECK(stored(s) == Err::UnknownDefinition);
+    s.allowed = base().allowed;
+    for (auto edit : {+[](TlsSettings& t) { t.client_cert_pem += "\n"; },
+                      +[](TlsSettings& t) { t.client_key = "Vendor-Key"; },
+                      +[](TlsSettings& t) { t.client_key.clear(); },
+                      +[](TlsSettings& t) { t.client_cert_pem = "not a certificate"; }}) {
+        auto tls = broken_chain;
+        edit(tls);
+        s.tls = tls;
+        CHECK(stored(s) == Err::BadTls);
+    }
+    s.tls = TlsSettings{};
+    CHECK(stored(s) == Err::BadTls);
+}
+
 TEST_CASE("connection: a bad TLS setting is judged after the quota group and before the allowed "
           "list",
           "[outbound_connection]") {
@@ -1042,6 +1150,35 @@ TEST_CASE("connection: the token endpoint takes the connection's TLS settings on
     SECTION("another host and port: the floor only") {
         CHECK(token_endpoint_tls(s) == tls_floor(TlsFloor::Tls13));
     }
+    SECTION("the client certificate goes to the connection's own host and port only") {
+        s.tls = tls_full();
+        s.tls->client_cert_pem = canonical_client(kPemLeaf);
+        s.tls->client_key = "vendor-key";
+        s.oauth.token_host = s.host;
+        s.oauth.token_port = s.port;
+        REQUIRE(token_endpoint_tls(s).has_value());
+        CHECK(token_endpoint_tls(s)->client_cert_pem == s.tls->client_cert_pem);
+        CHECK(token_endpoint_tls(s)->client_key == "vendor-key");
+        CHECK(token_endpoint_tls(s) == s.tls);
+        // Another port of the same host.
+        s.oauth.token_port = static_cast<std::uint16_t>(s.port + 1);
+        CHECK(token_endpoint_tls(s) == tls_floor(TlsFloor::Tls13));
+        REQUIRE(token_endpoint_tls(s).has_value());
+        CHECK_FALSE(token_endpoint_tls(s)->has_client_certificate());
+        // Another host on the same port.
+        s.oauth.token_port = s.port;
+        s.oauth.token_host = "login.example.com";
+        CHECK(token_endpoint_tls(s) == tls_floor(TlsFloor::Tls13));
+        REQUIRE(token_endpoint_tls(s).has_value());
+        CHECK_FALSE(token_endpoint_tls(s)->has_client_certificate());
+    }
+    SECTION("a client certificate and the default floor, on another host: no settings at all") {
+        s.tls = tls_client();
+        CHECK_FALSE(token_endpoint_tls(s).has_value());
+        s.oauth.token_host = s.host;
+        s.oauth.token_port = s.port;
+        CHECK(token_endpoint_tls(s) == s.tls);
+    }
     SECTION("the floor at its default is no setting at all") {
         s.tls->min_version = TlsFloor::Tls12;
         CHECK_FALSE(token_endpoint_tls(s).has_value());
@@ -1078,6 +1215,33 @@ TEST_CASE("connection: the fingerprint changes with every TLS setting",
     differs("a pin changed", [](TlsSettings& t) { t.spki_pins = {kPinA, kPinC}; });
     differs("the pins removed", [](TlsSettings& t) { t.spki_pins.clear(); });
     differs("the floor", [](TlsSettings& t) { t.min_version = TlsFloor::Tls12; });
+    // The client members are in the fingerprint: a change of either is a change of the snapshot.
+    auto with_client = with;
+    with_client.spec.tls->client_cert_pem = canonical_client(kPemLeaf);
+    with_client.spec.tls->client_key = "vendor-key";
+    const auto client = oauth_fingerprint(with_client);
+    CHECK(client != full);
+    CHECK(client == oauth_fingerprint(with_client));
+    const auto client_differs = [&](const char* what, auto&& edit) {
+        INFO(what);
+        auto c = with_client;
+        edit(*c.spec.tls);
+        CHECK(oauth_fingerprint(c) != client);
+    };
+    client_differs("the certificate", [](TlsSettings& t) { t.client_cert_pem = "other"; });
+    client_differs("the certificate removed", [](TlsSettings& t) { t.client_cert_pem.clear(); });
+    client_differs("the key name", [](TlsSettings& t) { t.client_key = "other-key"; });
+    client_differs("the key name removed", [](TlsSettings& t) { t.client_key.clear(); });
+    {
+        // A byte moved between the certificate and the key name is not the same string.
+        auto a = with_client;
+        auto b = with_client;
+        a.spec.tls->client_cert_pem = "ab";
+        a.spec.tls->client_key = "c";
+        b.spec.tls->client_cert_pem = "a";
+        b.spec.tls->client_key = "bc";
+        CHECK(oauth_fingerprint(a) != oauth_fingerprint(b));
+    }
 
     // Settings and no settings, and settings at their defaults, are three different snapshots.
     auto defaults = base_c;

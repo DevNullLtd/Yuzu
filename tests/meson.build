@@ -2240,6 +2240,7 @@ if build_server
       'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
       'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
       'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
+      'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)

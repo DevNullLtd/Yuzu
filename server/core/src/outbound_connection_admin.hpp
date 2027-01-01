@@ -9,7 +9,7 @@
 ///
 /// Credential bytes: a body's user name and secret (a create, a replace or a stage) are copied
 /// into wiping buffers, and the strings of the parsed `credential` object and the parsed
-/// `tls.ca_pem` text are zeroed. The request body the HTTP library holds, and any copy the JSON
+/// `tls.ca_pem`, `tls.client_cert_pem` and `tls.client_key` text are zeroed. The request body the HTTP library holds, and any copy the JSON
 /// parser made while reading it, are not wiped.
 
 #include <chrono>
@@ -23,6 +23,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "outbound_client_identity.hpp" // ClientIdentityFault
 #include "outbound_connection.hpp"
 #include "secure_buffer.hpp"
 
@@ -103,6 +104,10 @@ struct Refusal {
 
 [[nodiscard]] Refusal refusal_of(ConnectionError error) noexcept;
 
+/// The fixed text of a write refused because the client identity could not be loaded: it says
+/// whether the certificate is out of date or the key cannot be used, and names no path.
+[[nodiscard]] std::string_view client_identity_fault_text(ClientIdentityFault fault) noexcept;
+
 /// What the destination check found when a connection is written.
 enum class HostVerdict : std::uint8_t {
     Allowed,
@@ -133,13 +138,16 @@ enum class HostVerdict : std::uint8_t {
 /// `has_next_credential`, `next_staged_at` (null when nothing is staged) and `next_revision`. For
 /// oauth2_client_credentials it also carries `oauth`: token_host, token_port, token_path,
 /// client_auth, scope and extra_fields. The client id and secret are never part of a view. `tls` is
-/// null, or the CA bundle with one entry per certificate, the pins and the version floor.
+/// null, or the CA bundle with one entry per certificate, the pins, the version floor, the client
+/// certificate text (`client_cert_pem`, public), `client_certificate` (null, or its sha256,
+/// not_before and not_after) and the key's name `client_key`.
 [[nodiscard]] nlohmann::json connection_view(const Connection& connection,
                                              const DefinitionCatalogue& catalogue);
 
 /// The MCP projection: id, slug, paused, auth_scheme, origin (scheme, host, port) and the allowed
-/// definitions, and `tls` (null, or whether there is a custom CA, the number of pins and the
-/// version floor). No path prefix, header name, has_credential, token endpoint, certificate or pin.
+/// definitions, and `tls` (null, or whether there is a custom CA, the number of pins, the version
+/// floor, whether there is a client certificate and its expiry). No path prefix, header name,
+/// has_credential, token endpoint, certificate, key name or pin.
 [[nodiscard]] nlohmann::json connection_projection(const Connection& connection);
 
 /// Appended to the success row of a replace that dropped a staged credential.
@@ -168,9 +176,10 @@ enum class CredentialChange : std::uint8_t { Set, Kept, Removed, None };
 /// The detail of an attempted, success or failure row. With `before` (a replace) it also names
 /// the definitions added and removed, bounded. For oauth2_client_credentials it also names the
 /// token endpoint (scheme, host and port, plus a fingerprint of the whole URL) and the client
-/// authentication. `tls=` names the TLS settings by counts, the floor and the start of the trust
-/// digest; a replace that changes them adds `tls_before=`. It holds no secret, user name, scope,
-/// extra field, raw path prefix, certificate or pin.
+/// authentication. `tls=` names the TLS settings by counts, the floor, the start of the trust
+/// digest and, with a client certificate, the start of its SHA-256, the key's name and its expiry;
+/// a replace that changes them adds `tls_before=`. It holds no secret, user name, scope, extra
+/// field, raw path prefix, certificate or pin.
 [[nodiscard]] std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);

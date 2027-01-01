@@ -370,6 +370,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_client_identity.hpp" // the client key source of the outbound connections
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
@@ -9760,6 +9761,12 @@ public:
         // (migrates `outbound_connection_store` and registers connection.credential and
         // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
+            // The client keys live in a folder of their own inside the CA folder, so a connection
+            // can name none of the CA or encryption keys beside it. One source serves the routes,
+            // the sender and the credential test.
+            outbound_client_identities_ = std::make_unique<outbound::FileClientIdentitySource>(
+                (cfg_.ca_dir.empty() ? auth::default_cert_dir() : cfg_.ca_dir) /
+                std::string{outbound::kClientKeyFolder});
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
                 *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
@@ -9851,7 +9858,8 @@ public:
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
-                                    }});
+                                    },
+                                .client_identities = outbound_client_identities_.get()});
                     }
                 }
             }
@@ -10001,6 +10009,7 @@ public:
                     {},
                     {},
                     &metrics_};
+                sender_deps.client_identities = outbound_client_identities_.get();
                 // Keep a handle on the sender's own breaker for the health read; no second
                 // breaker is made.
                 outbound_circuit_ = sender_deps.circuit;
@@ -24510,7 +24519,8 @@ private:
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
                 .health_fn = outbound_health_fn,
-                .trial = outbound_credential_trial_.get()});
+                .trial = outbound_credential_trial_.get(),
+                .client_identities = outbound_client_identities_.get()});
 
         // The batch runner over the enqueue service, for the REST route and the MCP tool. The service
         // is read once per call; stop() resets it only after the web server has stopped.
@@ -29952,6 +29962,9 @@ private:
     // store first, then the codec it borrows, then the catalogue it reads.
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_; // borrows the pool only
+    // The client key source. Declared before everything that borrows it (the credential test, the
+    // sender and the connection routes), so it is destroyed after all of them.
+    std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
     // The test of a staged credential: borrows the connection store, owns its transport.
