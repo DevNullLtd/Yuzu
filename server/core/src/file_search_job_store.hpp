@@ -69,6 +69,9 @@ class FileSearchJobStore {
 public:
     /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
     static constexpr int kMaxMatchRows = 50;
+    /// Device rows `create_job` writes per statement. A job may name more than this; the
+    /// statements share its one transaction.
+    static constexpr std::size_t kDeviceInsertChunk = 10'000;
     /// Active jobs `list_active` returns in one page.
     static constexpr int kActivePageRows = 200;
     /// Retention: a settled device row, with its match rows, is deleted this long after it

@@ -475,6 +475,37 @@ TEST_CASE("FileSearchJobStore is not open on a migration failure", "[pg][store][
     CHECK_FALSE(store.is_open());
 }
 
+TEST_CASE("FileSearchJobStore creation: a set past one statement's chunk is stored whole or not at all",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    const int n = static_cast<int>(FileSearchJobStore::kDeviceInsertChunk) + 1;
+    const auto many = numbered("a-", n);
+    const auto count = [&](const std::string& table) {
+        return fx.scalar("SELECT count(*) FROM file_search_job_store." + table);
+    };
+    auto job = make_job("big");
+    job.confirmed = true;
+
+    // The last id is alone in the second statement; a failure there undoes the first statement.
+    fx.exec("CREATE FUNCTION file_search_job_store.fault() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'injected fault'; END $$; "
+            "CREATE TRIGGER fault BEFORE INSERT ON file_search_job_store.job_device "
+            "FOR EACH ROW WHEN (NEW.agent_id = '" + many.back() + "') "
+            "EXECUTE FUNCTION file_search_job_store.fault()");
+    CHECK(fx.store().create_job(job, many, {}) == CreateResult::error);
+    CHECK(count("jobs") == "0");
+    CHECK(count("job_device") == "0");
+
+    fx.exec("DROP TRIGGER fault ON file_search_job_store.job_device");
+    // A canary in the second statement is still marked.
+    REQUIRE(fx.store().create_job(job, many, {many.front(), many.back()}) == CreateResult::created);
+    CHECK(count("job_device") == std::to_string(n));
+    CHECK(fx.scalar("SELECT total FROM file_search_job_store.jobs") == std::to_string(n));
+    CHECK(fx.scalar("SELECT string_agg(agent_id, ',' ORDER BY agent_id) "
+                    "FROM file_search_job_store.job_device WHERE canary") ==
+          many.front() + "," + many.back());
+}
+
 TEST_CASE("FileSearchJobStore creation: confirmation backstop, total and refusals",
           "[pg][store][file_search_job]") {
     JobPg fx;

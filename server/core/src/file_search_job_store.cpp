@@ -359,16 +359,24 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
             approval_used = true;
             return false;
         }
-        pg::PgResult r2 =
-            pg::exec_params(conn,
-                            "INSERT INTO file_search_job_store.job_device "
-                            "(job_id, agent_id, canary, updated_at_ms) "
-                            "SELECT $1, t.a, t.a = ANY($3::text[]), $4::bigint "
-                            "FROM unnest($2::text[]) AS t(a) RETURNING agent_id",
-                            std::vector<std::string>{job.job_id, pg::to_text_array(ids),
-                                                     pg::to_text_array(canaries),
-                                                     std::to_string(job.created_at_ms)});
-        return changed(Dir::write, "create_job", r2);
+        const std::string canary_array = pg::to_text_array(canaries);
+        for (std::size_t at = 0; at < ids.size(); at += kDeviceInsertChunk) {
+            const auto first = ids.begin() + static_cast<std::ptrdiff_t>(at);
+            const auto last =
+                first + static_cast<std::ptrdiff_t>(std::min(kDeviceInsertChunk, ids.size() - at));
+            const std::vector<std::string_view> chunk(first, last);
+            pg::PgResult r2 = pg::exec_params(
+                conn,
+                "INSERT INTO file_search_job_store.job_device "
+                "(job_id, agent_id, canary, updated_at_ms) "
+                "SELECT $1, t.a, t.a = ANY($3::text[]), $4::bigint "
+                "FROM unnest($2::text[]) AS t(a) RETURNING agent_id",
+                std::vector<std::string>{job.job_id, pg::to_text_array(chunk), canary_array,
+                                         std::to_string(job.created_at_ms)});
+            if (!changed(Dir::write, "create_job", r2))
+                return false;
+        }
+        return true;
     });
     if (approval_used)
         return CreateJobResult::approval_used;
