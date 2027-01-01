@@ -2132,6 +2132,7 @@ TEST_CASE("pack store[pg]: an imported row shows with its fields and the time in
     REQUIRE(other.is_open());
     const auto in_tokyo = other.list();
     REQUIRE(in_tokyo.has_value());
+    REQUIRE(in_tokyo->packs.size() == 2);
     CHECK(in_tokyo->packs[1].recorded_at == "2026-12-30T12:04:05Z");
 
     const auto good = f.store->get(1);
@@ -2174,11 +2175,13 @@ TEST_CASE(
     REQUIRE(listed.has_value());
     const auto opened = f.store->get(1);
     REQUIRE(opened.has_value());
-    const auto mcp = pack_list_view(*listed, PackAudience::Mcp).dump() +
-                     pack_view(*opened, PackAudience::Mcp)->dump();
+    const auto mcp_view = pack_view(*opened, PackAudience::Mcp);
+    REQUIRE(mcp_view.has_value());
+    const auto mcp = pack_list_view(*listed, PackAudience::Mcp).dump() + mcp_view->dump();
     CHECK_FALSE(has(mcp, "sentinel"));
-    const auto rest = pack_list_view(*listed, PackAudience::Rest).dump() +
-                      pack_view(*opened, PackAudience::Rest)->dump();
+    const auto rest_view = pack_view(*opened, PackAudience::Rest);
+    REQUIRE(rest_view.has_value());
+    const auto rest = pack_list_view(*listed, PackAudience::Rest).dump() + rest_view->dump();
     CHECK(has(rest, "zzsentinel-ref"));
     CHECK(has(rest, "zzsentinel-user"));
     CHECK(has(rest, "/api/zzsentinelpath"));
@@ -2249,6 +2252,7 @@ TEST_CASE("pack store[pg]: bytes that do not match the stored digest are Damaged
     // The list does not read the bytes: it shows the row, with the stored digest.
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
+    REQUIRE(listed->packs.size() == 1);
     CHECK(listed->packs[0].digest == hex_of(bytes));
 }
 
