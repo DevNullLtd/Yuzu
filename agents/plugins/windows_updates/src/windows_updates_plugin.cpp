@@ -793,9 +793,10 @@ DnsResult test_dns(const std::string& host) {
 }
 
 // A resolved address a caller-supplied target may never name -- loopback, unspecified,
-// link-local (cloud metadata 169.254.169.254), multicast or reserved. RFC 1918 stays allowed: a
-// WSUS server is routinely on a private network, and the platform defaults are not judged at all.
-// An unparseable address fails closed.
+// link-local, multicast, reserved, or a cloud metadata address (169.254.169.254,
+// 100.100.100.200, 168.63.129.16, 192.0.0.192, fd00:ec2::/32, fd20:ce::254,
+// fd00:c1::a9fe:a9fe). RFC 1918 is allowed: a WSUS server is routinely on a private network, and
+// the platform defaults are not judged at all. An unparseable address fails closed.
 bool address_never_probeable(const std::string& ip) {
     namespace ob = yuzu::shared::outbound;
     in6_addr a6{};
