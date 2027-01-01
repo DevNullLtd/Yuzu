@@ -72,11 +72,19 @@ namespace {
 // Bounds the SINK only; the enforce remediation is gated separately by the per-rule
 // resilience strategy (C3, design §8.5).
 
-// Fallback re-arm cadence used ONLY when no watch (target or ancestor) could be armed
-// — a rare RegNotifyChangeKeyValue failure on a freshly-opened handle. Without it the
-// INFINITE wait would block forever, silently breaking live-until-disabled. The
-// healthy absent state never uses this — it stays fully event-driven (no poll).
-constexpr std::uint64_t kArmFailRetryMs = 30000;
+// The fallback re-arm cadence, RegistryGuard::arm_fail_retry_ms_, is used ONLY when a watch
+// is missing: no usable ancestor watch while the key was absent (a rare open or
+// RegNotifyChangeKeyValue failure, or a parent chain that changed on every one of
+// kAncestorArmAttempts tries), or a key that exists but could not be watched. Without it the
+// INFINITE wait would block forever, silently breaking live-until-disabled. The healthy absent
+// state never uses this — it stays fully event-driven (no poll).
+
+// How many times one reconcile() resolves and arms the ancestor when the parent chain changes
+// between the open and the arm (#9617). Each try opens the deepest key that can be opened at
+// that moment. The bound is per reconcile(): it stops a spin against a chain that is recreated
+// and deleted all the time. (Closing a handle whose notify is pending signals its event, so a
+// round that ends without an arm can be followed by one early reconcile; that is harmless.)
+constexpr int kAncestorArmAttempts = 16;
 
 // The hive tokens here are the canonical agent-supported set, declared once as
 // registry_support::kHives (guard_registry.hpp) and cross-checked against the
@@ -200,6 +208,22 @@ bool open_nearest_ancestor(HKEY root, const std::string& key, RegKeyHandle& out,
         }
         p = parent_path(p);
     }
+}
+
+// True when an ancestor of `key` DEEPER than `opened` can be opened now, by the same walk and
+// access as open_nearest_ancestor. A NAME notify is not recursive, so a watch on `opened` would
+// then miss the creation of `key`. Stops above `opened`, so it never opens the hive root (see
+// the caveat on RegKeyHandle).
+bool deeper_ancestor_exists(HKEY root, const std::string& key, const std::string& opened) {
+    for (std::string p = parent_path(key); p != opened && !p.empty(); p = parent_path(p)) {
+        HKEY h = nullptr;
+        if (RegOpenKeyExW(root, to_wide(p).c_str(), 0, KEY_NOTIFY, &h) == ERROR_SUCCESS) {
+            RegKeyHandle found;
+            found.reset(h);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -432,12 +456,29 @@ void RegistryGuard::run() try {
 
     // (Re)resolve the nearest existing ancestor from scratch and arm its NAME watch
     // on `ancestor_event`. Armed whenever the target is absent so a (re)creation
-    // re-fires — robust to atomic whole-chain creation.
+    // re-fires — robust to atomic whole-chain creation. The chain can change between the
+    // open and the arm (#9617). Two cases are handled, by resolving again at once:
+    //   - the opened key was deleted: the arm answers ERROR_KEY_DELETED, no watch exists;
+    //   - a lower ancestor came back: the arm succeeds one level too high to see `key`.
+    // `true` means armed on the deepest ancestor the walk found, re-checked once. It is not a
+    // promise for every later change of the chain (a rename: see KNOWN RESIDUAL above).
     auto arm_ancestor = [&]() -> bool {
-        return open_nearest_ancestor(root, cfg_.key, ancestor, ancestor_path) &&
-               RegNotifyChangeKeyValue(ancestor.get(), FALSE, REG_NOTIFY_CHANGE_NAME,
-                                       ancestor_event.get(),
-                                       /*async=*/TRUE) == ERROR_SUCCESS;
+        for (int attempt = 0; attempt < kAncestorArmAttempts; ++attempt) {
+            if (!open_nearest_ancestor(root, cfg_.key, ancestor, ancestor_path))
+                return false;
+            if (ancestor_opened_hook_for_test_)
+                ancestor_opened_hook_for_test_(ancestor_path);
+            const LSTATUS rc =
+                RegNotifyChangeKeyValue(ancestor.get(), FALSE, REG_NOTIFY_CHANGE_NAME,
+                                        ancestor_event.get(), /*async=*/TRUE);
+            if (rc == ERROR_SUCCESS) {
+                if (!deeper_ancestor_exists(root, cfg_.key, ancestor_path))
+                    return true;
+            } else if (rc != ERROR_KEY_DELETED) {
+                return false;
+            }
+        }
+        return false;
     };
 
     // Single source of truth. Re-resolve from scratch; ARM each subscription BEFORE
@@ -462,30 +503,42 @@ void RegistryGuard::run() try {
         // Absent: arm the ancestor (re)creation watch BEFORE re-checking existence,
         // so an atomic whole-chain recreate during this window re-fires ancestor_event.
         const bool ancestor_armed = arm_ancestor();
+        bool target_unwatched = false; // the key exists, but its notify could not be armed
         if (open_target()) {
-            if (RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter, target_event.get(),
-                                        /*async=*/TRUE) == ERROR_SUCCESS) {
+            const LSTATUS rc = RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter,
+                                                       target_event.get(), /*async=*/TRUE);
+            if (rc == ERROR_KEY_DELETED) {
+                target.reset(); // gone again → absent; the ancestor watch covers its return
+            } else {
+                // Present: report what read_value() finds; do not treat the key as absent.
                 emit(read_value(target.get(), cfg_.value_name), 0);
-                return;
+                if (rc == ERROR_SUCCESS)
+                    return;
+                target_unwatched = true;
             }
-            target.reset();
         }
-        // Genuinely absent. In enforce mode emit() recreates the key (whole chain) +
-        // writes the value (C2); in audit it just reports the absence. If emit
-        // restored the key, arm the value/deletion watch on it immediately.
-        emit("<absent>", 0);
-        if (target) {
-            RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter, target_event.get(),
-                                    /*async=*/TRUE);
-        } else if (!ancestor_armed && !next_wake_ms) {
-            // Neither a target nor an ancestor watch could be armed (rare notify
-            // failure) and the strategy scheduled no wake — schedule a bounded
-            // degraded re-arm so the guard self-heals instead of blocking forever.
-            spdlog::warn("Guardian RegistryGuard[{}]: could not arm any watch for {}\\{} — "
+        if (!target_unwatched) {
+            // Genuinely absent. In enforce mode emit() recreates the key (whole chain) +
+            // writes the value (C2); in audit it just reports the absence. If emit
+            // restored the key, arm the value/deletion watch on it immediately.
+            emit("<absent>", 0);
+            if (target &&
+                RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter, target_event.get(),
+                                        /*async=*/TRUE) != ERROR_SUCCESS)
+                target_unwatched = true;
+        }
+        if ((!ancestor_armed || target_unwatched) &&
+            (!next_wake_ms || *next_wake_ms > arm_fail_retry_ms_)) {
+            // A watch is missing, and the strategy scheduled no wake or a later one — schedule
+            // a bounded degraded re-arm so the guard self-heals instead of blocking forever.
+            // A successful arm on a key that emit() restored is not enough without an ancestor
+            // watch: it comes after the write-back, so it misses a change made in between. With
+            // the nearest ancestor armed, the key's creation signals it and re-runs reconcile().
+            spdlog::warn("Guardian RegistryGuard[{}]: could not arm every watch for {}\\{} — "
                          "degraded re-arm retry in {}ms",
                          log_id_token(cfg_.rule_id), log_key_token(cfg_.hive),
-                         log_key_token(cfg_.key), kArmFailRetryMs);
-            next_wake_ms = kArmFailRetryMs;
+                         log_key_token(cfg_.key), arm_fail_retry_ms_);
+            next_wake_ms = arm_fail_retry_ms_;
         }
     };
 

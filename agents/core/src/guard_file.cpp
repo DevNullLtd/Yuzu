@@ -98,7 +98,7 @@ namespace {
 
 // Degraded re-arm cadence used ONLY when no watch (dir or ancestor) could be armed
 // — a rare failure. Without it the INFINITE wait would block forever, silently
-// breaking live-until-disabled (mirrors RegistryGuard's kArmFailRetryMs). The
+// breaking live-until-disabled (mirrors RegistryGuard's arm_fail_retry_ms_). The
 // healthy path never uses this — it stays fully event-driven (no poll).
 constexpr DWORD kArmFailRetryMs = 30000;
 
