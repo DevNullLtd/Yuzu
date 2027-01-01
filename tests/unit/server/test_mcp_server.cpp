@@ -54307,9 +54307,12 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     REQUIRE(parent.has_value());
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
-        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission);
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
+                 Fault::SilentOmission);
     if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
+    else if (fault == Fault::SilentOmission)
+        yuzu::test::hide_indexed_parent_members(store.dsn());
     else if (fault == Fault::StaleOrdering)
         yuzu::test::seed_stale_result_set_collation(store.dsn());
     else
@@ -54332,7 +54335,7 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
         CHECK(detail.at("retry_after_ms").is_null());
         CHECK(detail.at("remediation") ==
               "restore catalog privileges for the Yuzu PostgreSQL role");
-    } else if (fault == Fault::StaleOrdering) {
+    } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
         CHECK(body["error"]["data"]["retry_after_ms"] == 60000);

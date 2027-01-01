@@ -1418,12 +1418,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
     SECTION("a false empty page is independently checked") {
-        exec_sql(db.dsn(), R"sql(
-            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
-            CREATE VIEW result_set_store.result_set_members AS
-            SELECT * FROM result_set_store.source_members
-            WHERE position('ORDER BY device_id' in current_query()) = 0
-        )sql");
+        yuzu::test::hide_indexed_parent_members(db.dsn());
         const auto intersection = store.matching_parent_members(parent->id, {"device-0000"});
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);

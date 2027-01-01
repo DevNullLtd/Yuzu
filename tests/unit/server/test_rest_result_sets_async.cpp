@@ -4526,9 +4526,12 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     const auto parent = h.seed_materialized("paged-parent", ids);
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
-        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission);
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
+                 Fault::SilentOmission);
     if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
+    else if (fault == Fault::SilentOmission)
+        yuzu::test::hide_indexed_parent_members(db.dsn());
     else if (fault == Fault::StaleOrdering)
         yuzu::test::seed_stale_result_set_collation(db.dsn());
     else
@@ -4546,7 +4549,7 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
         CHECK(detail.at("retry_after_ms").is_null());
         CHECK(detail.at("remediation") ==
               "restore catalog privileges for the Yuzu PostgreSQL role");
-    } else if (fault == Fault::StaleOrdering) {
+    } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
         CHECK(body["error"]["retry_after_ms"] == 60000);

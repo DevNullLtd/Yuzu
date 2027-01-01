@@ -64,7 +64,22 @@ inline std::string seed_stale_result_set_collation(const std::string& dsn) {
                                                                  : "version mismatch";
 }
 
-enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission };
+enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission, SilentOmission };
+
+/// Simulate an index that returns no members without reporting a SQL error. The independent
+/// snapshot read still sees them. Restrict the view to this fixture's disposable database.
+inline void hide_indexed_parent_members(const std::string& dsn) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult result{PQexec(conn.get(), R"sql(
+        ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+        CREATE VIEW result_set_store.result_set_members AS
+        SELECT * FROM result_set_store.source_members
+        WHERE position('ORDER BY device_id' in current_query()) = 0
+    )sql")};
+    INFO(PQresultErrorMessage(result.get()));
+    REQUIRE(result.ok());
+}
 
 /// Exercise real SQLSTATE 42501 on the fixture database only. Keep all leases until each
 /// session has the read-only role. The fixture owns and destroys this pool and clone.
