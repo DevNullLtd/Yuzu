@@ -207,7 +207,8 @@ using scan::without_volume;
                           : cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"};
         v.notes.push_back({"walk:mounts", *v.unplanned});
     } else {
-        bool dropped = plan->volumes_dropped != 0;
+        const fsr::RefusedRows refused = fsr::refused_with_respelled(*plan);
+        bool dropped = refused.volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
             const fsr::Unit& u = *tree;
             if (in_user_dir(u.walk_root, v))
@@ -218,7 +219,7 @@ using scan::without_volume;
             }
             v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os), u.network});
         }
-        for (const fsr::Refused& r : fsr::refused_with_respelled(*plan)) {
+        for (const fsr::Refused& r : refused.rows) {
             if (in_user_dir(r.mount_point, v))
                 continue;
             if (r.mount_point.size() > kMaxWalkPathBytes) {

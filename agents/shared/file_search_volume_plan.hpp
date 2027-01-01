@@ -94,7 +94,8 @@
  *
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
  * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
- * be a row and is counted the same way. Prune sets are computed before the cap.
+ * be a row and is counted the same way. Prune sets are computed before the cap. The rows refused_with_respelled adds
+ * take the room the cap left, and the rest are counted in the count it returns.
  *
  * CONTAINERS. On macOS the kept mounts whose source parses as one APFS container (parse_apfs_source) are ONE unit:
  * its first tree is the mount containing the root, else the first by mount point, and the container's other mounts
@@ -364,14 +365,26 @@ struct VolumePlan {
     return trees(plan.units);
 }
 
+/// Refused rows, and how many volumes and rows are left out of them.
+struct RefusedRows {
+    std::vector<Refused> rows;
+    std::size_t volumes_dropped{0};
+};
+
 /// The refused rows of a plan of "/" for a caller whose walk takes no Unit::respelled list: the plan's own, then a
-/// network_mount row per re-spelled entry. A plan of "/" with no firmlink list re-spells one thing, a share's other
+/// network_mount row per re-spelled entry while trees plus rows are below kMaxVolumes; each entry past that is counted
+/// on top of the plan's volumes_dropped. A plan of "/" with no firmlink list re-spells one thing, a share's other
 /// spelling that the share's own row does not stand for.
-[[nodiscard]] inline std::vector<Refused> refused_with_respelled(const VolumePlan& plan) {
-    std::vector<Refused> out = plan.refused;
+[[nodiscard]] inline RefusedRows refused_with_respelled(const VolumePlan& plan) {
+    RefusedRows out{plan.refused, plan.volumes_dropped};
+    const std::size_t planned = tree_count(plan.units);
     for (const Unit* tree : trees(plan))
-        for (const std::string& path : tree->respelled)
-            out.push_back({path, {}, Reason::network_mount});
+        for (const std::string& path : tree->respelled) {
+            if (planned + out.rows.size() < kMaxVolumes)
+                out.rows.push_back({path, {}, Reason::network_mount});
+            else
+                ++out.volumes_dropped;
+        }
     return out;
 }
 

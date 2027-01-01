@@ -830,6 +830,20 @@ TEST_CASE("walk plan: a share spelling the plan gives no row of its own is still
     CHECK(note->status.reason.view() == "network_mount");
 }
 
+TEST_CASE("walk plan: re-spelled share notes past the volume cap are counted, not named", "[certificates_walk][plan]") {
+    // 40 shares, each with its own note and a re-spelled entry in the volume under the Data volume.
+    std::vector<yuzu::shared::MountEntry> entries{mount("/", "apfs", 1), mount("/System/Volumes/Data/mnt", "apfs", 2)};
+    for (std::uint32_t i = 0; i < 40; ++i)
+        entries.push_back(mount("/mnt/x" + std::to_string(i), "nfs4", 3 + i));
+    const auto v = volumes_over(std::move(entries), fsr::Os::macos);
+    const auto* cut = note_named(v, "walk:volumes");
+    REQUIRE(cut != nullptr);
+    CHECK(cut->status.state == cd::CoverageState::partial);
+    CHECK(cut->status.reason.view() == "walk_budget");
+    // units and mount notes make the cap; the other two notes are the cut and the user directories
+    CHECK(v.units.size() + v.notes.size() - 2 == fsr::kMaxVolumes);
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);

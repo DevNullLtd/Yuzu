@@ -113,7 +113,8 @@ struct ImprintPlan {
     if (!plan.valid)
         return out;
     out.ok = true;
-    out.partial = plan.volumes_dropped > 0 || table->malformed > 0;
+    const fs::RefusedRows refused = fs::refused_with_respelled(plan);
+    out.partial = refused.volumes_dropped > 0 || table->malformed > 0;
     out.inventory_complete = !out.partial;
     for (const auto& u : plan.units) {
         std::string key = volume_key_of(u);
@@ -122,7 +123,7 @@ struct ImprintPlan {
         else
             out.units.push_back({std::move(key), u.mount_point, u.fstype, u.walk_root, u.prune});
     }
-    for (const auto& r : fs::refused_with_respelled(plan)) {
+    for (const auto& r : refused.rows) {
         // The shared allow-list spells the FAT family FAT, FAT32 and exFAT only: a mount the kernel names vfat,
         // msdos or exfat is refused there, and here it is named as a volume that cannot be indexed.
         const auto fat = r.reason == fs::Reason::fstype_not_allowed && is_fat_family(r.fstype)

@@ -2439,6 +2439,32 @@ TEST_CASE("file_search volumes: a skipped other spelling that the share's row do
     CHECK(std::ranges::count(unit_at(users, "/").respelled, "/Users/jsmith/share") == 1);
 }
 
+TEST_CASE("file_search volumes: the rows added for re-spelled entries take only the room the cap leaves",
+          "[file_search][file_search_volumes]") {
+    // shares under a local volume's root-relative path: each has its own row and an entry in that volume's tree
+    const auto table_of = [](std::size_t shares) {
+        Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add("/System/Volumes/Data/mnt", "apfs", "9:9", "/", "/dev/disk9s1");
+        for (std::size_t i = 0; i < shares; ++i)
+            m.add("/mnt/x" + std::to_string(i), "nfs4", "0:" + std::to_string(100 + i), "/", "server:/x");
+        return m.table();
+    };
+    const VolumePlan room = build_plan(table_of(40), "/", Os::macos);
+    REQUIRE(room.valid);
+    REQUIRE(room.refused.size() == 40);
+    const auto partly = fsr::refused_with_respelled(room);
+    CHECK(tree_count(room.units) + partly.rows.size() == kMaxVolumes);
+    CHECK(partly.volumes_dropped == tree_count(room.units) + 40 + 40 - kMaxVolumes);
+    CHECK(partly.rows.back().mount_point.starts_with("/System/Volumes/Data/mnt/x"));
+    // a plan the cap already cut has no room: a share whose own row was dropped gets none either, and each is counted
+    const VolumePlan capped = build_plan(table_of(70), "/", Os::macos);
+    REQUIRE(capped.volumes_dropped == tree_count(capped.units) + 70 - kMaxVolumes);
+    const auto none = fsr::refused_with_respelled(capped);
+    CHECK(none.rows.size() == capped.refused.size());
+    CHECK(none.volumes_dropped == capped.volumes_dropped + 70);
+}
+
 #if !defined(_WIN32)
 TEST_CASE("file_search volumes: under the production keep rule a local mount over a kept share removes its entry",
           "[file_search][file_search_volumes]") {
