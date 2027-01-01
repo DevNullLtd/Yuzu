@@ -5220,8 +5220,10 @@ last dispatch use. A missing historical set remains unverifiable. If a dependent
 cannot be identified or its owner cannot disable it, keep automated dispatch suspended
 under your incident procedure until the responsible operator has accounted for it.
 
-Use an authenticated PostgreSQL session for this deployment and an encrypted local incident
-directory accessible only to the database administrator. The following command creates a
+Record the incident authorization, approved custodians and retention deadline in the
+incident log. As the database administrator, change to an approved encrypted local
+directory accessible only to you. Check that the PostgreSQL connection targets the
+affected deployment using an authenticated account. The following command creates a
 new private subdirectory under the current directory. It exports two CSVs from one read-only
 snapshot. They contain owner and device identifiers. Source payloads, instruction parameters
 and unrelated tables are excluded.
@@ -5233,16 +5235,22 @@ incident_dir=$(mktemp -d ./result-set-recovery.XXXXXXXX)
 cd "$incident_dir"
 psql -X --set=ON_ERROR_STOP=1 <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-\copy (SELECT id, owner_principal, created_at, source_kind, parent_id, status, device_count FROM result_set_store.result_sets) TO 'sets.csv' WITH (FORMAT csv, HEADER true)
+\copy (SELECT id, owner_principal, created_at, source_kind, parent_id, status, device_count, agents_failed, agents_unanswered FROM result_set_store.result_sets) TO 'sets.csv' WITH (FORMAT csv, HEADER true)
 \copy (SELECT result_set_id, device_id FROM result_set_store.result_set_members) TO 'members.csv' WITH (FORMAT csv, HEADER true)
 COMMIT;
 SQL
 ```
 
-Use the files only if the command succeeds. Discard incomplete exports under the incident
-retention policy. Restrict the directory and any copies to authorized incident custodians.
-For a materialized set, verify that its distinct exported device IDs match its recorded
-device count. A pending or failed set has no completed membership to verify.
+Use both files only after the command succeeds. Treat identifiers as data and disable
+spreadsheet formula evaluation. Restrict copies to the approved custodians. If the
+command fails, discard the incomplete export under the incident policy and retry in a
+new directory. Record the snapshot time, deployment and outcome for each attempt.
+
+For a materialized set, compare the number of distinct exported device IDs with
+`device_count`. Agreement verifies only the count of stored members. Either
+`agents_failed` or `agents_unanswered` being nonzero means the set is partial.
+A pending or failed set has no completed membership to verify. Even with both counters
+at zero, the stored IDs cannot establish which devices should have matched historically.
 
 Bound the interval using the PostgreSQL server hosts' libc or ICU package/image histories, including every host
 that served the database after failover. For a managed service use its database
@@ -5250,28 +5258,34 @@ maintenance and failover records. Start at the first possible locale change and 
 the last affected index rebuild. If that history is incomplete, include all earlier
 retained sets. In the exported set metadata, `created_at` is Unix epoch seconds and
 `source_kind = 'inventory_query'` identifies inventory queries. Include query sets created
-in that interval and follow `parent_id` through all subsequent children, including children
-created after repair. A deleted or expired parent clears its children's `parent_id`.
+in that interval. After repair, repeat the export against the live deployment in a
+separate private directory. Follow `parent_id` through all descendants across both
+snapshots, including children created after repair. Repeat before resuming dispatch if
+new children could have appeared. A deleted or expired parent clears its children's `parent_id`.
 An empty parent field cannot establish that a set was independent. Where lineage is
 incomplete, treat every later set whose independence cannot be established as suspect.
 Use `result_set.create` audit events to identify the operators involved. For retained
 sets whose audit events have expired, consult `owner_principal` in the snapshot.
 
-After repair, recreate queries from verified parents using new, distinct names. A reused
-name immediately redirects references to the newest set with that name. Compare the old
-IDs in the export to the replacement's membership under the same authorization. Only
+After repair, recreate queries from verified parents using new, distinct names. Reusing
+a name can redirect existing references. Same-second creation times can tie. Compare the old
+IDs in the export to the replacement's membership only if equivalent authorization can
+be established independently. The CSVs do not record historical access grants. Only
 the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. A successful
 empty page can also mean that the live replacement disappeared during the read. Validate
 the replacement is still materialized and the full distinct count matches when the owner
 can see the entire set. Incomplete visibility, differing lists, missing sets or failed
-pages leave the historical result unverified. Live inventory may have changed. Provide
-owners only identifiers they are authorized to see.
+pages leave the historical result unverified. Even equal lists cannot prove historical
+correctness because live inventory and access may have changed. Provide owners only
+identifiers they are authorized to see. Keep affected dispatch paused until the owner
+has independently verified and approved the replacement scope and its exclusions.
 
 Replace suspect IDs and every alias reference in scopes and exclusions with verified
 replacement IDs. Recreate schedules using explicit replacement IDs before enabling them.
 A replacement's expiry must never cause a name to resolve back to a suspect set.
 Retire old references before removing suspect sets. Dispose of the CSVs and every copy
-when the authorized incident retention period ends.
+when the authorized incident retention period ends. Record destruction of all copies,
+including incomplete exports, in the incident log.
 
 **What a mismatch pauses and refuses (the collation gate).** Each replica keeps one lock-free value, the collation gate, that every check sets from the last CONCLUSIVE verdict (a match, "not applicable" or a mismatch), never from the latest verdict alone, so a check that cannot run does not change it. It has three states:
 
