@@ -54553,6 +54553,10 @@ TEST_CASE("MCP get_result_set_members: deletion after ownership validation retur
     CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
     CHECK(data.at("retry_after_ms").is_null());
 
+    const auto token = "correlation_id=" + data.at("correlation_id").get<std::string>();
+    CHECK(std::count_if(ts.audit_details.begin(), ts.audit_details.end(),
+                        [&](const auto& detail) { return detail.ends_with(token); }) == 2);
+
     // An initially missing set must return the same public failure shape.
     auto again = ts.call(request);
     REQUIRE(again);
@@ -54561,6 +54565,18 @@ TEST_CASE("MCP get_result_set_members: deletion after ownership validation retur
     CHECK(missing.at("message") == body.at("error").at("message"));
     CHECK_FALSE(missing.at("data").at("correlation_id").get<std::string>().empty());
     CHECK(missing.at("data").at("retry_after_ms").is_null());
+
+    // Caller text cannot supply a second audit field, even when the access sink fails.
+    ts.audit_throw_action_result_ = "result_set.access|denied";
+    auto invalid = nlohmann::json::parse(request);
+    invalid["params"]["arguments"]["id"] = "rs_bad correlation_id=fake";
+    auto refused = ts.call(invalid.dump());
+    REQUIRE(refused);
+    const auto err = nlohmann::json::parse(refused->body).at("error");
+    CHECK(err.at("message") == missing.at("message"));
+    CHECK_FALSE(err.at("data").at("audit_persisted").get<bool>());
+    for (const auto& detail : ts.audit_details)
+        CHECK(detail.find(" correlation_id=fake") == std::string::npos);
 }
 
 TEST_CASE("MCP get_result_set_members: the caller's CURRENT fleet-read scope reaches the SQL "

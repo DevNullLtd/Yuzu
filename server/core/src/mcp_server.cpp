@@ -10810,7 +10810,8 @@ McpServer::HandlerFn McpServer::build_handler(
             auto rs_not_found = [&](const std::string& rs_id) {
                 const auto cid = yuzu::server::detail::make_correlation_id();
                 const auto reason = "not found or not owned correlation_id=" + cid;
-                const bool tool_ok = mcp_audit("denied", "id=" + rs_id + " reason=" + reason);
+                const bool tool_ok =
+                    mcp_audit("denied", "id=" + audit_caller_id(rs_id) + " reason=" + reason);
                 const bool access_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "result_set.access", "denied", "ResultSet", rs_id, reason);
                 res.set_content(a4_error(kInvalidParams, "RESULT_SET_NOT_FOUND: result set not found",
