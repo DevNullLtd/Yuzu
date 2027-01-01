@@ -588,8 +588,10 @@ TEST_CASE("mcp file search job: arguments are checked strictly and a refusal cal
     };
     CHECK(refused(&tools::create, with(create_args(), "confirm", "true")) ==
           "confirm must be a JSON boolean");
+    CHECK(refused(&tools::create, with(create_args(), "group", "g1")) ==
+          "unknown request field group");
     CHECK(refused(&tools::create, with(create_args(), "scope", "__all__")) ==
-          "unknown request field scope");
+          "supply exactly one of agent_ids, scope or scope_expression");
     refused(&tools::create,
             with(create_args(), "agent_ids", std::vector<std::string>(api::kMaxJobTargets + 1, "a")));
     refused(&tools::create, with(create_args(), "root", std::string("/srv/\xff")));

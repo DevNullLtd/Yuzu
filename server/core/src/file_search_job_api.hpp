@@ -6,9 +6,11 @@
 /// and no httplib, so a test feeds it values.
 ///
 /// What is decided here and what is not. The body is parsed and bounded here, once: a closed set
-/// of keys, the types, the id-list length and the shape of an approval id. The CONTENT of the
-/// root, the pattern, the kinds and each device id stays the runner's (`FileSearchJobRunner`
-/// judges it, with its own audit rows), so the route never spells a second copy of those rules.
+/// of keys, the types, the id-list length, the shape of a `scope` or `scope_expression`
+/// (`software_sync::parse_selector`, the Software page's rules) and of an approval id. The CONTENT
+/// of the root, the pattern, the kinds and each device id stays the runner's
+/// (`FileSearchJobRunner` judges it, with its own audit rows), so the route never spells a second
+/// copy of those rules. Who a selector names is resolved by the route (file_search_job_routes).
 ///
 /// A parse refusal carries one fixed message per cause. The only text of the request any message
 /// holds is an unknown key, cut to `kMaxEchoedKeyBytes` bytes and then neutralised, so a refused
@@ -20,6 +22,7 @@
 #include "list_keyset.hpp"
 #include "mcp_input_bounds.hpp"
 #include "model_param_helpers.hpp"
+#include "software_sync_decision.hpp" // Selector, parse_selector
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/server/auth.hpp>
@@ -63,16 +66,20 @@ inline constexpr std::size_t kMaxEchoedKeyBytes = 64;
 /// the `Retry-After` header in whole seconds, rounded up).
 inline constexpr std::int64_t kRetryAfterMs = 5000;
 
-/// The keys a create request may carry. Any other key (`scope`, `group`, ...) is refused by name,
-/// so a targeting key this route does not honour is never silently ignored.
-inline constexpr std::array<std::string_view, 6> kCreateKeys{"root",    "pattern", "kinds",
-                                                             "agent_ids", "confirm", "approval_id"};
+/// The keys a create request may carry. Any other key (`group`, ...) is refused by name, so a
+/// targeting key this route does not honour is never silently ignored.
+inline constexpr std::array<std::string_view, 8> kCreateKeys{
+    "root",  "pattern",          "kinds",   "agent_ids",
+    "scope", "scope_expression", "confirm", "approval_id"};
 
+/// A create request names its targets exactly one way: `agent_ids`, or `scope` / `scope_expression`
+/// (`selector`).
 struct CreateRequest {
     FileSearchJobRunner::JobSpec spec;
-    std::vector<std::string> agent_ids;
+    std::vector<std::string> agent_ids; ///< empty when `selector` names the targets
     bool confirm{false};
     std::string approval_id; ///< empty = none
+    std::optional<software_sync::Selector> selector{};
 };
 
 /// The request body as a create request, or the refusal message (a 400, `invalid_request`).
@@ -101,16 +108,26 @@ parse_create_request(const nlohmann::json& body) {
         return refuse("pattern is required and must be a string");
     if (body.contains("kinds") && !read_string("kinds", out.spec.kinds))
         return refuse("kinds must be a string");
-    const auto ids = body.find("agent_ids");
-    if (ids == body.end() || !ids->is_array())
-        return refuse("agent_ids is required and must be an array of strings");
-    if (ids->size() > kMaxJobTargets)
-        return refuse("agent_ids has more than " + std::to_string(kMaxJobTargets) + " entries");
-    out.agent_ids.reserve(ids->size());
-    for (const auto& id : *ids) {
-        if (!id.is_string())
-            return refuse("agent_ids must contain only strings");
-        out.agent_ids.push_back(id.get<std::string>());
+    if (int{body.contains("agent_ids")} + int{body.contains("scope")} +
+            int{body.contains("scope_expression")} !=
+        1)
+        return refuse("supply exactly one of agent_ids, scope or scope_expression");
+    if (const auto ids = body.find("agent_ids"); ids != body.end()) {
+        if (!ids->is_array())
+            return refuse("agent_ids must be an array of strings");
+        if (ids->size() > kMaxJobTargets)
+            return refuse("agent_ids has more than " + std::to_string(kMaxJobTargets) + " entries");
+        out.agent_ids.reserve(ids->size());
+        for (const auto& id : *ids) {
+            if (!id.is_string())
+                return refuse("agent_ids must contain only strings");
+            out.agent_ids.push_back(id.get<std::string>());
+        }
+    } else {
+        auto selector = software_sync::parse_selector(body);
+        if (!selector)
+            return refuse(selector.error());
+        out.selector = std::move(*selector);
     }
     if (const auto it = body.find("confirm"); it != body.end()) {
         if (!it->is_boolean())
@@ -140,16 +157,21 @@ struct Refusal {
 
 static_assert(fsj::kConfirmAbove == 100, "the confirmation_required message names 100 devices");
 
-/// Every token a route answers: the runner's create and cancel tokens, and the four of the
-/// approval mint. The closed list the docs and the OpenAPI text repeat.
-inline constexpr std::array<Refusal, 16> kRefusals{{
+/// Every token a route answers: the runner's create and cancel tokens, the two of a `scope` /
+/// `scope_expression` request, and the four of the approval mint. The closed list the docs and the
+/// OpenAPI text repeat.
+inline constexpr std::array<Refusal, 18> kRefusals{{
     {"invalid_root", 400, false, false, "",
      "root must be 1 to 4096 bytes with no control character"},
     {"invalid_pattern", 400, false, false, "",
      "pattern must be 1 to 128 bytes with no control character"},
     {"invalid_kinds", 400, false, false, "", "kinds must be files, directories or both"},
     {"invalid_targets", 400, false, false, "", "an id in agent_ids cannot be recorded safely"},
-    {"empty_targets", 400, false, false, "", "agent_ids names no device"},
+    {"empty_targets", 400, false, false, "", "the request names no device"},
+    {"invalid_scope", 400, false, false, "", "scope_expression is not a valid scope expression"},
+    {"fleet_wide_required", 403, false, false, "",
+     "searching all devices needs a fleet-wide Execution:Execute grant and the global "
+     "ManagementGroup:Write grant"},
     {"confirmation_required", 400, false, false, "",
      "a request for more than 100 devices needs confirm set to true"},
     {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read",

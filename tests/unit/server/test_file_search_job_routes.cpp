@@ -40,11 +40,13 @@ namespace model_detail = yuzu::server::model_detail;
 namespace fsj = yuzu::server::file_search_job;
 namespace ie = yuzu::server::instruction_execute;
 namespace auth = yuzu::server::auth;
+namespace software_sync = yuzu::server::software_sync;
 using yuzu::server::Approval;
 using yuzu::server::AuditEvent;
 using yuzu::server::ConsumeError;
 using yuzu::server::ConsumeFailure;
 using yuzu::server::ConsumePrecondition;
+using yuzu::server::DispatchArm;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
 using yuzu::server::ResultsRequest;
@@ -112,7 +114,7 @@ TEST_CASE("file search job routes: a body that is not an object with the three r
     CHECK(refusal_of(json("text")) == "request body must be a JSON object");
     CHECK(refusal_of(json(nullptr)) == "request body must be a JSON object");
 
-    for (const char* missing : {"root", "pattern", "agent_ids"}) {
+    for (const char* missing : {"root", "pattern", "agent_ids"}) { // agent_ids: the one target key
         auto body = valid_body();
         body.erase(missing);
         INFO(missing);
@@ -129,15 +131,65 @@ TEST_CASE("file search job routes: a body that is not an object with the three r
     CHECK(refusal_of(wrong) == "kinds must be a string");
     wrong = valid_body();
     wrong["agent_ids"] = "a1";
-    CHECK(refusal_of(wrong) == "agent_ids is required and must be an array of strings");
+    CHECK(refusal_of(wrong) == "agent_ids must be an array of strings");
     wrong = valid_body();
     wrong["agent_ids"] = json::array({"a1", 2});
     CHECK(refusal_of(wrong) == "agent_ids must contain only strings");
 }
 
+TEST_CASE("file search job routes: a body names its targets exactly one way",
+          "[file_search_job][routes]") {
+    const auto with = [](const json& targets) {
+        json body{{"root", "/srv"}, {"pattern", "*.log"}};
+        body.update(targets);
+        return body;
+    };
+    struct Row {
+        json targets;
+        DispatchArm arm;
+        std::string expr;
+    };
+    const std::vector<Row> rows{
+        {{{"scope", "__all__"}}, DispatchArm::Broadcast, "__all__"},
+        {{{"scope", "group:g1"}}, DispatchArm::Group, "group:g1"},
+        {{{"scope", "a1"}}, DispatchArm::Ids, "a1"},
+        {{{"scope_expression", R"(ostype == "linux")"}}, DispatchArm::Scope,
+         R"(ostype == "linux")"},
+    };
+    for (const auto& r : rows) {
+        INFO(r.targets.dump());
+        const auto parsed = api::parse_create_request(with(r.targets));
+        REQUIRE(parsed.has_value());
+        REQUIRE(parsed->selector.has_value());
+        CHECK(parsed->selector->arm == r.arm);
+        CHECK(parsed->selector->expr == r.expr);
+        CHECK(parsed->agent_ids.empty());
+    }
+    const auto ids = api::parse_create_request(valid_body());
+    REQUIRE(ids.has_value());
+    CHECK_FALSE(ids->selector.has_value());
+
+    // None, or two, is refused before any field is read as a target.
+    for (const json& targets : {json::object(), json{{"scope", "a1"}, {"agent_ids", json::array()}},
+                                json{{"scope", "a1"}, {"scope_expression", "x"}},
+                                json{{"agent_ids", json::array()}, {"scope_expression", "x"}}}) {
+        INFO(targets.dump());
+        CHECK(refusal_of(with(targets)) ==
+              "supply exactly one of agent_ids, scope or scope_expression");
+    }
+    // A selector is held to the Software page's rules, with its messages.
+    for (const json& targets : {json{{"scope", ""}}, json{{"scope", "group:"}}, json{{"scope", 5}},
+                                json{{"scope_expression", std::string(1025, 'a')}}}) {
+        INFO(targets.dump().substr(0, 80));
+        const auto whole = software_sync::parse_selector(targets);
+        REQUIRE_FALSE(whole.has_value());
+        CHECK(refusal_of(with(targets)) == whole.error());
+    }
+}
+
 TEST_CASE("file search job routes: an unknown key is refused by name and no other value is echoed",
           "[file_search_job][routes]") {
-    for (const char* key : {"scope", "group", "scope_expression", "kind"}) {
+    for (const char* key : {"group", "agents", "kind"}) {
         auto body = valid_body();
         body[key] = "x";
         INFO(key);
@@ -279,6 +331,9 @@ TEST_CASE("file search job routes: each refusal token has its status, retry hint
         {"invalid_kinds", 400, false, false, ""},
         {"invalid_targets", 400, false, false, ""},
         {"empty_targets", 400, false, false, ""},
+        // a scope / scope_expression request
+        {"invalid_scope", 400, false, false, ""},
+        {"fleet_wide_required", 403, false, false, ""},
         {"confirmation_required", 400, false, false, ""},
         {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
         {"creator_not_administrator", 403, false, false, ""},
