@@ -9,6 +9,7 @@
 // session_sql::bump_generation_in_txn (deactivate_account, LAST)
 #include "session_store_sql_helpers.hpp"
 
+#include <yuzu/server/auth.hpp>    // resolve_role_from_groups: the sign-in's group match rule
 #include <yuzu/server/auth_db.hpp> // is_valid_username — provision_first_admin's own
                                     // pre-INSERT guard (rbac_admin_predicate.hpp already
                                     // establishes this cross-inclusion is sanctioned for
@@ -1126,6 +1127,49 @@ RbacAdminAuthorityOwner::would_strand_last_administrator(const std::string& user
     out.ok = true;
     out.would_strand = grant_floor || is_sole_member(*local_admins, username);
     return out;
+}
+
+// See the header's doc comment. The issuer and freshness tests are selected as columns, not put
+// in the WHERE, so a grant holder with an unusable fact is told apart from a non-holder.
+SsoAdminAuthority RbacAdminAuthorityOwner::sso_principal_admin_authority(
+    const std::string& principal_id, const std::string& configured_admin_group,
+    const std::string& configured_issuer, std::chrono::seconds max_fact_age) const {
+    // Exact lower-case prefix. An embedded NUL would truncate at the libpq parameter boundary;
+    // `is_valid_principal` rejects it for the id, and the issuer is checked here.
+    if (!principal_id.starts_with("oidc:") || !is_valid_principal(principal_id))
+        return SsoAdminAuthority::kNoGrant;
+    if (configured_admin_group.empty() || configured_issuer.empty() ||
+        configured_admin_group.find('\0') != std::string::npos ||
+        configured_issuer.find('\0') != std::string::npos ||
+        max_fact_age <= std::chrono::seconds::zero())
+        return SsoAdminAuthority::kNoGroupFact;
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return SsoAdminAuthority::kUnavailable;
+    const std::string sql =
+        std::string("SELECT u.idp_admin_group, "
+                    "COALESCE(u.idp_admin_asserted_at >= "
+                    "now() - make_interval(secs => $2::double precision), FALSE), "
+                    "COALESCE(u.external_iss = $3, FALSE) ") +
+        std::string(kAuthenticatableAdminGrantsFrom) +
+        " AND pr.principal_id = $1 AND u.identity_source = 'oidc' LIMIT 1";
+    pg::PgResult r = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{principal_id, std::to_string(max_fact_age.count()),
+                                 configured_issuer});
+    if (r.status() != PGRES_TUPLES_OK)
+        return SsoAdminAuthority::kUnavailable;
+    if (PQntuples(r.get()) == 0)
+        return SsoAdminAuthority::kNoGrant;
+
+    if (PQgetisnull(r.get(), 0, 0) || !to_bool(PQgetvalue(r.get(), 0, 1)) ||
+        !to_bool(PQgetvalue(r.get(), 0, 2)))
+        return SsoAdminAuthority::kNoGroupFact;
+    return auth::resolve_role_from_groups({text_col(r.get(), 0, 0)}, configured_admin_group) ==
+                   auth::Role::admin
+               ? SsoAdminAuthority::kHeld
+               : SsoAdminAuthority::kNoGroupFact;
 }
 
 } // namespace yuzu::server

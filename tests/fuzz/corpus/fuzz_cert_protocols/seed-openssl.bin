@@ -1,0 +1,9 @@
+openssl_conf = init
+[init]
+ssl_conf = ssl
+[ssl]
+system_default = sys
+[sys]
+MinProtocol = TLSv1.2
+CipherString = DEFAULT
+.include /etc/ssl/more.cnf

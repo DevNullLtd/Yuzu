@@ -1,0 +1,2 @@
+CipherString = @SECLEVEL=2
+TLS.MinProtocol = TLSv1.2

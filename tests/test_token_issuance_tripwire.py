@@ -38,7 +38,7 @@ CHECK 7 (every principal lock goes through the pin). In api_token_store.cpp the 
   the pair resolution after a revoke, the sweep re-assert, `revoke_for_principal`), each as the
   FIRST statement of its transaction lambda: a bare lock, or a statement before the pin, at a
   database default of REPEATABLE READ or SERIALIZABLE takes its snapshot before it waits.
-CHECK 6 (the counters reach /metrics). server.cpp describes each of the five issuance counters once
+CHECK 6 (the counters reach /metrics). server.cpp describes each of the six issuance counters once
   and publishes each from its own accessor (`gauge("<name>").set(static_cast<double>(
   api_token_store_->issuance_<x>()))`), so a counter that is incremented in the store but never
   published, or published from a neighbour's accessor, fails here.
@@ -103,6 +103,7 @@ ISSUANCE_COUNTERS: dict[str, str] = {
     "yuzu_server_token_issuance_gate_unavailable_total": "issuance_gate_unavailable",
     "yuzu_server_token_issuance_store_unavailable_total": "issuance_store_unavailable",
     "yuzu_server_token_issuance_bearer_lifetime_refused_total": "issuance_bearer_lifetime_refused",
+    "yuzu_server_token_issuance_bearer_admin_ineligible_total": "issuance_bearer_admin_ineligible",
 }
 
 

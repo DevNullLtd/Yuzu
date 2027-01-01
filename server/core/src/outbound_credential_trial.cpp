@@ -175,8 +175,9 @@ CredentialTrial::run(Permit permit, std::int64_t revision, std::int64_t next_rev
         it->second.called_at = started;
     }
 
-    const TokenCall call = call_token_endpoint(*cfg_.transport, next->connection.spec.oauth,
-                                               cfg_.url_scheme, policy, next->credential, deadline);
+    const TokenCall call =
+        call_token_endpoint(*cfg_.transport, next->connection.spec.oauth, cfg_.url_scheme, policy,
+                            token_endpoint_tls(next->connection.spec), next->credential, deadline);
 
     if (!call.note.has_value()) {
         // The credential cannot be sent under the connection's client authentication: no call was

@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -950,4 +951,128 @@ TEST_CASE("windows reopen: a remote device is unverifiable whatever its volume i
     // A directory on a remote device is still not a regular file.
     share.directory = true;
     CHECK(windows_reopen_refusal(share) == not_regular);
+}
+
+// ── the file a listing named by path and identity ───────────────────────────
+
+namespace {
+
+/// One listed file over fixtures: a regular file of 5 bytes on device 3, inode 100.
+struct Listed {
+    PosixFileFacts facts{.mode = 0100644, .dev = 3, .ino = 100, .size = 5, .mtime_s = 1,
+                         .mtime_ns = 2, .ctime_s = 1, .ctime_ns = 2};
+    std::optional<DescriptorHashOutcome> refused;
+    int open_err{0};
+    bool trusted{true};
+    int opens{0}, reads{0};
+    std::size_t left{5};
+
+    ListedFileSource source() {
+        return {.open =
+                    [this] {
+                        ++opens;
+                        left = 5;
+                        return DescriptorHashSource::Data{open_err, facts, refused};
+                    },
+                .fs_trusted = [this] { return trusted; },
+                .wall_seconds = [] { return std::int64_t{1000}; },
+                .read =
+                    [this](std::span<unsigned char> buf) {
+                        ++reads;
+                        const std::size_t n = std::min(left, buf.size());
+                        std::memset(buf.data(), 'a', n);
+                        left -= n;
+                        return static_cast<std::ptrdiff_t>(n);
+                    },
+                .restat = [this] { return facts; }};
+    }
+    StableHash hash(std::uint64_t id = 100, std::uint64_t dev = 3, bool fork = false,
+                    const DescriptorHashCache* cache = nullptr, std::uint64_t max_bytes = 1 << 20) {
+        const auto out = hash_listed_file(source(), id, dev, fork, max_bytes,
+                                          HashClock::now() + std::chrono::hours{1}, cache);
+        CHECK((out.outcome == ok) == !out.hex.empty());
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("listed file: every refusal, in order", "[open_descriptors][open_descriptors_hash][agent]") {
+    Listed good;
+    CHECK(good.hash().outcome == ok);
+    Listed zero;
+    CHECK(zero.hash(0, 3).outcome == path_unavailable);
+    CHECK(zero.hash(100, 0).outcome == path_unavailable);
+    CHECK(zero.opens == 0); // nothing is opened for a file the listing could not name
+    CHECK(zero.hash(100, 3, true).outcome == named_stream);
+    CHECK(zero.opens == 0);
+
+    for (const auto& [refused, answer] :
+         {std::pair{permission_denied, permission_denied}, std::pair{placeholder, placeholder},
+          std::pair{unverifiable_filesystem, unverifiable_filesystem},
+          std::pair{not_regular, path_unavailable}, std::pair{path_unavailable, path_unavailable}}) {
+        Listed file;
+        file.refused = refused;
+        CHECK(file.hash().outcome == answer);
+    }
+    Listed gone;
+    gone.open_err = ENOENT;
+    CHECK(gone.hash().outcome == path_unavailable);
+    Listed denied;
+    denied.open_err = EACCES;
+    CHECK(denied.hash().outcome == permission_denied);
+
+    Listed untrusted;
+    untrusted.trusted = false;
+    CHECK(untrusted.hash().outcome == unverifiable_filesystem);
+    Listed large;
+    CHECK(large.hash(100, 3, false, nullptr, 4).outcome == too_large);
+    CHECK(large.reads == 0);
+}
+
+TEST_CASE("listed file: the identity is judged before the type",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Listed directory;
+    directory.facts.mode = 040755;
+    directory.facts.ino = 101; // another object, whatever its type
+    CHECK(directory.hash().outcome == path_unavailable);
+    Listed other_device;
+    other_device.facts.dev = 4;
+    CHECK(other_device.hash().outcome == path_unavailable);
+    Listed same_but_pipe;
+    same_but_pipe.facts.mode = 0010644;
+    CHECK(same_but_pipe.hash().outcome == not_regular);
+}
+
+TEST_CASE("listed file: the same file hashes once, a moved stamp again, and only ok is kept",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    std::map<std::string, std::string> kept;
+    const DescriptorHashCache cache{
+        .lookup = [&](const PosixFileFacts& f) -> std::optional<std::string> {
+            const auto it = kept.find(descriptor_identity_key(f));
+            return it == kept.end() ? std::nullopt : std::optional{it->second};
+        },
+        .remember = [&](const PosixFileFacts& f, const std::string& hex) {
+            kept[descriptor_identity_key(f)] = hex;
+        }};
+    Listed failing;
+    failing.left = 0;
+    auto source = failing.source();
+    source.read = [](std::span<unsigned char>) { return std::ptrdiff_t{-1}; };
+    errno = EIO;
+    CHECK(hash_listed_file(source, 100, 3, false, 1 << 20, HashClock::now() + std::chrono::hours{1},
+                           &cache)
+              .outcome != ok);
+    CHECK(kept.empty());
+
+    Listed file;
+    const auto first = file.hash(100, 3, false, &cache);
+    const int reads = file.reads;
+    const auto second = file.hash(100, 3, false, &cache);
+    CHECK(second.from_cache);
+    CHECK(second.hex == first.hex);
+    CHECK(file.reads == reads); // a hit reads nothing
+    file.facts.mtime_ns = 3;
+    CHECK_FALSE(file.hash(100, 3, false, &cache).from_cache);
+    CHECK(file.reads > reads);
 }

@@ -93,6 +93,10 @@ sh::MacFdSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     sh::MacFdSource source;
     source.rusage = [](std::uint32_t pid) {
         sh::MacLife out;
+        if (!sh::mac_pid_in_range(pid)) { // the first read of a process: no call takes the number
+            out.err = ESRCH;
+            return out;
+        }
         rusage_info_v2 info{};
         errno = 0;
         if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V2,
@@ -366,18 +370,22 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
 // worker owns the reader it is handed and nothing of the caller's frame is touched after it returns.
 OpenDescriptorRead run(std::chrono::milliseconds deadline,
                        std::function<sh::OpenDescriptorList()> reader) {
-    return bounded_run::run_bounded_read<OpenDescriptorRead>(
+    OpenDescriptorRead read = bounded_run::run_bounded_read<OpenDescriptorRead>(
         g_open_descriptor_slot, deadline, "open_descriptors", [owned = std::move(reader)] {
             OpenDescriptorRead out;
             out.list = owned();
-            // Count only: no pid, path, handle value or object address leaves this line.
-            std::size_t stalled = 0;
-            for (const sh::ProcessDescriptors& process : out.list.processes)
-                stalled += process.stalled;
-            if (stalled != 0)
-                spdlog::warn("open_descriptors: {} handles were not described", stalled);
             return out;
         });
+    // Logged by the caller, and only for an answer it has. Count only: no pid, path, handle value
+    // or object address leaves this line.
+    if (read.status == BoundedStatus::Completed) {
+        std::size_t stalled = 0;
+        for (const sh::ProcessDescriptors& process : read.list.processes)
+            stalled += process.stalled;
+        if (stalled != 0)
+            spdlog::warn("open_descriptors: {} handles were not described", stalled);
+    }
+    return read;
 }
 
 } // namespace

@@ -815,12 +815,12 @@ if _gw_otp_bin != ''
   # where parallel meson test execution can starve a shard of CPU. Change
   # this and the wrapper's value together.
   #
-  # priority 120 (342ae2efe): gateway eunit is the longest entry of
-  # the Linux cheap-suites invocation (about 111 to 122 s unsharded over eleven
+  # priority 120 (342ae2efe): gateway eunit was the longest entry of
+  # the former Linux cheap-suites invocation (about 111 to 122 s unsharded over eleven
   # runs on the self-hosted Linux runner, 2026-10-24) and, defined last, it used
-  # to start last. 120 sits between the pg shards (160-260, a sparse rank
-  # scale) and the non-pg shards (10-50) in tests/meson.build, so the eunit
-  # shards start first and overlap the other entries instead of trailing them.
+  # to start last. 120 sits above server shards C and D (45, 10) and below
+  # A and B (140-150) in tests/meson.build, so at the current
+  # non-pg width the eunit shards still start at once, not last.
   # Priority only orders starts: it moves no case and cannot change the total
   # work (at --num-processes 1 the order changes, the wall time does not).
   # `gateway ct` below carries the same priority for the same reason.
@@ -847,8 +847,8 @@ if _gw_otp_bin != ''
   #
   # priority 120, as the eunit shards: at the default 0, and defined after
   # every tests/meson.build entry, `gateway ct` (about 130s on the Linux CI
-  # leg) is queued behind the whole cheap-suites invocation, and it was the
-  # last entry of that invocation to finish in all 22 Linux CI runs sampled
+  # leg) was queued behind the whole former cheap-suites invocation, and it was
+  # the last entry of that invocation to finish in all 22 Linux CI runs sampled
   # in 2026-11. Started with the eunit shards, it overlaps them instead.
   test('gateway ct',
     _python3,

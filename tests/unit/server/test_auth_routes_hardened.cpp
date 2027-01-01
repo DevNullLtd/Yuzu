@@ -1219,7 +1219,8 @@ TEST_CASE("break-glass: an unseen reserved source signs in with the limiters at 
     const auto frozen = [t0] { return t0; };
     RateLimiter login(2, 3, frozen), api(2, 3, frozen),
         login_res(2, ck::kReservedMaxBuckets, frozen), api_res(2, ck::kReservedMaxBuckets, frozen);
-    const ck::LimiterSet limiters{login, api, login_res, api_res};
+    RateLimiter login_device{1};
+    const ck::LimiterSet limiters{login, api, login_res, api_res, login_device};
     const auto admit = [&](const std::string& peer) {
         httplib::Request req;
         req.remote_addr = peer;
