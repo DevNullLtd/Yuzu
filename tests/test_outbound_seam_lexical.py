@@ -57,7 +57,10 @@ Live from the pack store PR:
 21c. the pack store's `import_pack` sets `commit_sent = true;` right before its one commit, and its
      catch answers OutcomeUnknown when that is set: a fault after the commit was sent is an unknown
      outcome. No C++ case can throw there, so this source scan is the pin.
- 22. the definition catalogue holds only shipped packs: among production sources a
+ 23. the import handler in `outbound_pack_routes.cpp` builds the answer of a stored pack (the view,
+     the success row, the body, `Location`) inside its one try block, whose catch answers
+     OutcomeUnknown through `refuse`. A source scan.
+ 24. the definition catalogue holds only shipped packs: among production sources a
      `DefinitionCatalogue` is constructed in `server.cpp` once, from `std::move(*packs)` where
      `packs` is the one `auto packs = outbound::load_packs(kBundledOutboundPacks);` (no mention of
      the pack store or its reads between that call and the construction, no other write to
@@ -67,9 +70,6 @@ Live from the pack store PR:
      connections, sends and the replay preview look in. `*packs` appears once (the move that builds
      the catalogue), and no production file names the class through an alias, a typedef or an
      optional, variant or any. A source scan; it does not prove behaviour.
- 23. the import handler in `outbound_pack_routes.cpp` builds the answer of a stored pack (the view,
-     the success row, the body, `Location`) inside its one try block, whose catch answers
-     OutcomeUnknown through `refuse`. A source scan.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -837,7 +837,7 @@ def check23(routes_text):
     return problems
 
 
-# --- the definition catalogue holds only shipped packs (check 22) --------------------------------
+# --- the definition catalogue holds only shipped packs (check 24) --------------------------------
 # Production files that may build a DefinitionCatalogue, and how many times: the server's one, from
 # the shipped packs, and the empty one the resolution service answers with before it has a
 # catalogue. The class's own explicit constructor and a forward or class declaration are not builds.
@@ -919,7 +919,7 @@ def _catalogue_class_problems(header_text):
     return problems
 
 
-def check22(files):
+def check24(files):
     """Problems with what can reach the definition catalogue, over production sources (`files` maps
     relative paths to text): a `DefinitionCatalogue` built in a file or a number of times that
     CATALOGUE_BUILDERS does not list; the server's one not built from `std::move(*packs)` of the one
@@ -2212,7 +2212,7 @@ class Check23(unittest.TestCase):
         self.assertTrue(check23(""))
 
 
-class Check22(unittest.TestCase):
+class Check24(unittest.TestCase):
     SERVER = """
     auto packs = outbound::load_packs(kBundledOutboundPacks);
     if (!packs) {
@@ -2272,13 +2272,13 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
             if p.suffix in (".cpp", ".hpp"):
                 files[p.relative_to(ROOT).as_posix()] = p.read_text(
                     encoding="utf-8", errors="replace")
-        self.assertEqual([], check22(files))
+        self.assertEqual([], check24(files))
         # not vacuous: the builders and the class are in the tree
         self.assertIn("outbound_catalogue_ =", files[SERVER_CPP])
         self.assertIn("class DefinitionCatalogue", files["server/core/src/outbound_pack.hpp"])
 
     def test_the_good_input_passes(self):
-        self.assertEqual([], check22(self.files()))
+        self.assertEqual([], check24(self.files()))
 
     def test_a_build_outside_the_two_is_found(self):
         other = "server/core/src/mcp_server.cpp"
@@ -2293,11 +2293,11 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
                 ("new", "auto* c = new outbound::DefinitionCatalogue(std::move(v));"),
                 ("a static", "static const DefinitionCatalogue kNone{std::vector<Pack>{}};")):
             with self.subTest(what):
-                found = check22(self.files({other: self.OTHER + line + "\n"}))
+                found = check24(self.files({other: self.OTHER + line + "\n"}))
                 self.assertTrue(any(other in p and "builds a DefinitionCatalogue" in p
                                     for p in found), found)
         # a comment, a declaration, a parameter and a member are not builds
-        self.assertEqual([], check22(self.files({
+        self.assertEqual([], check24(self.files({
             "server/core/src/mcp_server.cpp":
                 self.OTHER + "// auto c = DefinitionCatalogue{std::move(v)};\n"
                 "/* new DefinitionCatalogue(v) */\n"})))
@@ -2313,10 +2313,10 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
                 ("variant", "std::variant<int, DefinitionCatalogue> c;"),
                 ("any", "std::any<DefinitionCatalogue> c;")):
             with self.subTest(what):
-                found = check22(self.files({other: self.OTHER + line + "\n"}))
+                found = check24(self.files({other: self.OTHER + line + "\n"}))
                 self.assertTrue(any(other in p and "through an alias" in p for p in found), found)
         # a parameter, a pointer member and a comment are not aliases
-        self.assertEqual([], check22(self.files({
+        self.assertEqual([], check24(self.files({
             other: self.OTHER + "// using Cat = DefinitionCatalogue;\n"})))
 
     def test_the_servers_own_build_must_be_the_one_from_the_shipped_packs(self):
@@ -2373,24 +2373,24 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
         ):
             with self.subTest(what):
                 self.assertNotEqual(g, text, what)
-                self.assertTrue(check22(self.files({SERVER_CPP: text})), what)
+                self.assertTrue(check24(self.files({SERVER_CPP: text})), what)
         # no server.cpp among the files
         files = self.files()
         del files[SERVER_CPP]
-        self.assertTrue(check22(files))
+        self.assertTrue(check24(files))
         # a reset with no argument is a teardown, not a change; a comment is not code
-        self.assertEqual([], check22(self.files({SERVER_CPP: g + "    outbound_catalogue_.reset();\n"})))
-        self.assertTrue(check22(self.files({SERVER_CPP: g.replace(
+        self.assertEqual([], check24(self.files({SERVER_CPP: g + "    outbound_catalogue_.reset();\n"})))
+        self.assertTrue(check24(self.files({SERVER_CPP: g.replace(
             make, "        // " + make.strip() + "\n")})))
 
     def test_load_packs_has_no_other_caller(self):
         for rel in ("server/core/src/mcp_server.cpp", "server/core/src/outbound_pack_store.cpp",
                     "server/core/src/outbound_pack_admin.cpp"):
             with self.subTest(rel):
-                found = check22(self.files({rel: "auto x = load_packs(stored);\n"}))
+                found = check24(self.files({rel: "auto x = load_packs(stored);\n"}))
                 self.assertTrue(any(rel in p and "calls load_packs" in p for p in found), found)
         # its own two files are not callers
-        self.assertEqual([], check22(self.files()))
+        self.assertEqual([], check24(self.files()))
 
     def test_the_resolution_service_catalogue_is_empty(self):
         r = self.RESOLUTION
@@ -2405,7 +2405,7 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
         ):
             with self.subTest(what):
                 self.assertNotEqual(r, text, what)
-                self.assertTrue(check22(self.files(
+                self.assertTrue(check24(self.files(
                     {"server/core/src/outbound_resolution_service.cpp": text})), what)
 
     def test_the_class_has_no_member_that_changes_it(self):
@@ -2433,7 +2433,7 @@ std::unique_ptr<const outbound::DefinitionCatalogue> member_;
         ):
             with self.subTest(what):
                 self.assertNotEqual(h, text, what)
-                self.assertTrue(check22(self.files({"server/core/src/outbound_pack.hpp": text})),
+                self.assertTrue(check24(self.files({"server/core/src/outbound_pack.hpp": text})),
                                 what)
 
 

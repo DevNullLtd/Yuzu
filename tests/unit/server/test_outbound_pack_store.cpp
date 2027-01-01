@@ -3419,7 +3419,7 @@ TEST_CASE("pack import[pg]: control: a connection and a request refuse the name 
           "[pg][outbound_pack_store]") {
     // A control, not a test of import_pack: the catalogue is built from the packs the server
     // ships, as the server builds it, and has no link to the store, so no change to the import can
-    // fail this case. What holds the catalogue to the shipped packs is check 22 of
+    // fail this case. What holds the catalogue to the shipped packs is check 24 of
     // tests/test_outbound_seam_lexical.py. The case shows what a caller meets: the name of an
     // imported pack is refused by a connection and by a request.
     Fixture f;
