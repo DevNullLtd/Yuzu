@@ -1,6 +1,6 @@
 ---
 name: authdb
-description: Use on any change touching `auth_db.{hpp,cpp}`, `auth_routes.{hpp,cpp}`, `auth.{hpp,cpp}`, or any code that reads/writes the Postgres `auth` schema. Specialist agent for the persistent authentication store (Postgres, ADR-0006 — SQLite `auth.db` retired). Owns the fail-closed construction, migration, lifetime, seed-vs-live/fresh-start, role-field-ignored, gate-level audit, MFA fail-closed, cleanup cadence, and snapshot-and-release invariants. Output is a review report with severity tags (CRITICAL/HIGH block merge).
+description: Use on any change touching `auth_db.{hpp,cpp}`, `auth_routes.{hpp,cpp}`, `auth.{hpp,cpp}`, `auth_types.hpp`, or any code that reads/writes the Postgres `auth` schema. Specialist agent for the persistent authentication store (Postgres, ADR-0006 — SQLite `auth.db` retired). Owns the fail-closed construction, migration, lifetime, seed-vs-live/fresh-start, role-field-ignored, gate-level audit, MFA fail-closed, cleanup cadence, and snapshot-and-release invariants. Output is a review report with severity tags (CRITICAL/HIGH block merge).
 tools: Read, Grep, Glob, Bash
 ---
 
