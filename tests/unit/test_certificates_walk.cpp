@@ -687,6 +687,134 @@ TEST_CASE("walk plan: one step budget covers every rebuild of a walk", "[certifi
           std::vector<std::string>{"/"});
 }
 
+namespace {
+
+/// A Linux table of two disks, `/` and `/data`.
+yuzu::shared::MountTable two_disks() {
+    yuzu::shared::MountTable t;
+    t.entries = {mount("/", "ext4", 1), mount("/data", "ext4", 2)};
+    return t;
+}
+
+/// One slice of the walk's own stages (no discover or scan source). `volumes` is this slice's read of the disks, and
+/// `stop` the one stop the driver and that read share.
+Answer disk_slice(Rig& rig, cw::VolumesFn volumes, const std::function<bool()>& stop, const std::string& cursor = {}) {
+    const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                      : std::map<std::string, std::string>{{"cursor", cursor}});
+    cw::WalkCtx ctx;
+    ctx.platform.stop = stop;
+    auto stages = cw::walk_stages(ctx, no_sources(), no_sources(), std::move(volumes),
+                                  [&rig](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
+                                      cd::FileLeg l = rig.leg();
+                                      l.stop = unit_stop;
+                                      return l;
+                                  });
+    return run(walk_env(req, std::move(stages), stop), req);
+}
+
+/// The coverage rows of an answer as `id state reason`.
+std::vector<std::string> coverage_of(const Answer& a) {
+    std::vector<std::string> out;
+    for (const auto& r : a.rows)
+        if (r.starts_with("coverage|"))
+            out.push_back(columns(r)[1] + " " + columns(r)[3] + " " + columns(r)[4]);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("walk plan: a slice parked before the disks names why a plan it could not make walks none",
+          "[certificates_walk][plan][stages]") {
+    Rig rig;
+    bool up = false; // the slice's deadline
+    const std::function<bool()> stop = [&up] { return up; };
+    // the deadline passes right after the first slice planned, so it parks before the disks with their plan unread
+    const Answer first = disk_slice(
+        rig,
+        [&up] {
+            auto v = cw::volumes_of_table(two_disks(), fsr::Os::linux_os);
+            up = true;
+            return v;
+        },
+        stop);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(coverage_of(first).empty());
+
+    const cw::VolumesFn failed = [] { return cw::volumes_of_table(std::nullopt, fsr::Os::linux_os); };
+    const cw::VolumesFn malformed = [] {
+        auto t = two_disks();
+        t.malformed = 1;
+        return cw::volumes_of_table(t, fsr::Os::linux_os);
+    };
+    const cw::VolumesFn stopped = [&up, &stop] { // the deadline passes while this slice plans
+        up = true;
+        return cw::volumes_of_table(two_disks(), fsr::Os::linux_os, {}, stop);
+    };
+    const cw::VolumesFn over_budget = [] { // judging the overlay at `/` needs more steps than none
+        auto t = two_disks();
+        t.entries[0] = mount("/", "overlay", 1);
+        t.entries[0].super_options = "rw,lowerdir=/l,upperdir=/u,workdir=/w";
+        return cw::volumes_of_table(t, fsr::Os::linux_os, {}, {}, 0);
+    };
+    for (const auto& [read, row] : {std::pair{failed, "walk:disks inaccessible read_failed"},
+                                    std::pair{malformed, "walk:disks inaccessible read_failed"},
+                                    std::pair{stopped, "walk:disks inaccessible deadline_exceeded"},
+                                    std::pair{over_budget, "walk:disks partial walk_budget"}}) {
+        CAPTURE(row);
+        up = false;
+        const Answer a = disk_slice(rig, read, stop, first.cursor());
+        CHECK(coverage_of(a) == std::vector<std::string>{row});
+        CHECK(a.cursor().empty());
+        CHECK(a.trailer().find("coverage=partial") != std::string::npos);
+        CHECK(rig.touched.empty());
+    }
+}
+
+TEST_CASE("walk plan: a resumed disk slice whose plan the deadline ended asks again, and an unread table is named",
+          "[certificates_walk][plan][stages]") {
+    Rig rig;
+    for (const char* name : {"/r/a/1.cer", "/r/a/2.cer", "/r/a/3.cer", "/r/b/4.cer"})
+        rig.add(name, synthetic(name));
+    const cw::VolumesFn healthy = [] {
+        cw::WalkVolumes v;
+        v.units.push_back({"/r/a", "/r/a", {}});
+        v.units.push_back({"/r/b", "/r/b", {}});
+        return v;
+    };
+    const Answer first = disk_slice(rig, healthy, [&rig] { return rig.reads_from_zero >= 1; });
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(coverage_of(first) == std::vector<std::string>{"walk:/r/a continuing -"});
+
+    bool up = false;
+    const std::function<bool()> stop = [&up] { return up; };
+    const std::size_t read_before = rig.reads_from_zero;
+    const Answer cut = disk_slice(
+        rig,
+        [&up, &stop] {
+            up = true;
+            return cw::volumes_of_table(two_disks(), fsr::Os::linux_os, {}, stop);
+        },
+        stop, first.cursor());
+    CHECK(cut.trailer().find("|busy|deadline_exceeded|") != std::string::npos);
+    CHECK(cut.cursor() == first.cursor());
+    CHECK(coverage_of(cut).empty());
+    CHECK(rig.reads_from_zero == read_before);
+
+    // a read that failed is an answer: the disk the cursor stood in is gone from it, and the disks are named
+    const Answer failed = disk_slice(
+        rig, [] { return cw::volumes_of_table(std::nullopt, fsr::Os::linux_os); }, [] { return false; }, first.cursor());
+    CHECK(coverage_of(failed) == std::vector<std::string>{"walk:/r/a partial plan_changed",
+                                                          "walk:disks inaccessible read_failed"});
+    CHECK(failed.cursor().empty());
+
+    const Answer next = disk_slice(rig, healthy, [] { return false; }, cut.cursor());
+    CHECK(coverage_ids(next) == std::vector<std::string>{"walk:/r/a", "walk:/r/b"});
+    // the rest of the disk the cursor stood in, and the disk after it: every certificate, once
+    CHECK(first.count("cert") + next.count("cert") == 4);
+    CHECK(next.cursor().empty());
+    CHECK(next.trailer().find("coverage=complete") != std::string::npos);
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);

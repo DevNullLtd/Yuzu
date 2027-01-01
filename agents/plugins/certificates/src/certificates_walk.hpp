@@ -146,9 +146,13 @@ struct WalkVolumes {
     /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
     /// facts (read_once) instead of reading the list again.
     std::optional<scan::WindowsFacts> windows;
-    /// Windows: the cause of a ProfileList read that did not answer (ProfileListFacts::cause), which leaves no unit; the
-    /// disk stage says so and carries it (cd::Source::unanswered). Empty: it answered.
+    /// The cause of a read that did not answer, which leaves no unit: Windows' ProfileList or volume listing
+    /// (ProfileListFacts::cause), or a POSIX mount plan the slice's stop ended. The disk stage says so and carries it
+    /// (cd::Source::unanswered). Empty: the reads answered.
     std::string unanswered{};
+    /// POSIX: no plan was made of a read that answered: the status of the `walk:mounts` note, which the disk stage
+    /// writes as `walk:disks`, because a slice parked before the disks reads no note.
+    std::optional<cd::SourceStatus> unplanned{};
 };
 
 using scan::without_volume;
@@ -199,8 +203,9 @@ using scan::without_volume;
     WalkVolumes v;
     v.os = os;
     if (!plan || !plan->valid) {
-        v.notes.push_back({"walk:mounts", cut ? cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}
-                                               : cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}});
+        v.unplanned = cut ? cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}
+                          : cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"};
+        v.notes.push_back({"walk:mounts", *v.unplanned});
     } else {
         bool dropped = plan->volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
@@ -245,8 +250,10 @@ using scan::without_volume;
 /// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
 /// asked about and stays in the table: its note and its prune are what keep the walk off it.
 ///
-/// `stop` (when set) ends the planning, and `steps` bounds the overlay judging of the whole walk, every rebuild
-/// together: a stopped or over-budget plan is no plan, so the one note and no unit.
+/// `stop` (when set) ends the planning, and `steps` bounds the overlay judging of one slice's plan, every rebuild
+/// together: a stopped or over-budget plan is no plan, so the one note and no unit. A plan the stop ended is also a
+/// read that did not answer (`deadline_exceeded`: the stop turns true while a plan is built only by the slice's
+/// deadline), so a resumed disk slice asks again.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
                                                   const std::function<bool(const std::string& mount_point)>& is_file_mount = {},
                                                   const std::function<bool()>& stop = {},
@@ -273,7 +280,10 @@ using scan::without_volume;
             }
         }
     }
-    return volumes_of(plan, os, budget.cut);
+    WalkVolumes v = volumes_of(plan, os, budget.cut);
+    if (budget.cut && stop && stop())
+        v.unanswered = "deadline_exceeded";
+    return v;
 }
 
 // ---- Windows: the drives and the profile list, judged whole ----
@@ -464,16 +474,20 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                       },
                       false});
     stages.push_back({[ctx, volumes, leg_for = std::move(leg_for)] {
-                          std::vector<cd::Source> plan;
-                          if (!ctx.view_ok) { // the thread's view of the disks is not in place: nothing is walked
-                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}}));
+                          // no disk is walked: one row says why, whatever the stop says
+                          const auto not_walked = [](cd::SourceStatus why) {
+                              std::vector<cd::Source> plan{note_source({"walk:disks", std::move(why)})};
+                              plan.front().written_past_stop = true;
                               return plan;
-                          }
+                          };
+                          if (!ctx.view_ok) // the thread's view of the disks is not in place
+                              return not_walked({cd::CoverageState::inaccessible, "read_failed"});
                           const auto all = volumes();
-                          if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
-                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)}}));
-                              return plan;
-                          }
+                          if (!all->unanswered.empty())
+                              return not_walked({cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)});
+                          if (all->unplanned)
+                              return not_walked(*all->unplanned);
+                          std::vector<cd::Source> plan;
                           for (const WalkUnit& unit : all->units)
                               plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.platform.yielding),
                                                          ctx.links_are_gaps));
