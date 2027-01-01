@@ -376,6 +376,10 @@ A rule names a value when it has a `literal` that is not null, or a `when` condi
 `eq` or `in` whose value is not null. A bare `pointer`, a `ne`, a comparison of order (`lt`, `le`, `gt`,
 `ge`), a `count` and a null name none. The order of the rules does not matter. A rule of these two kinds
 that names no value is `rule_outcome_not_allowed`, at `rules[<i>]` (a `rejected` rule with no pointer and no `eq` or `in` condition on a pointer is `rejected_on_2xx_needs_pointer`, as in any definition).
+The check cannot know what the vendor sends, so two things are for the author. Name a value that a start
+answer never holds: a value that a start answer holds too passes the check and is still read as finished or
+refused. Let the `job_started` rules cover every status on which the vendor can start a job: a `delivered`
+rule on a success status that no `job_started` rule covers is not checked.
 Without this check a `delivered` rule could
 read an answer that only says a job was started as finished, and a `rejected` rule could read it as
 refused: the request would end `dead`, and a `dead` request can be replayed, which starts a second job.

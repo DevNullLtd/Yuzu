@@ -23,7 +23,7 @@ is checked before and after.
   * The unmodified copy (baseline) must pass, and must run at least one case.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
     least one case fails. A build that fails with static assertion errors only is KILLED too
-    (compile): the production header refuses it before any test runs, as in
+    (compile): a static assertion in a header or a test file refuses it before any test runs, as in
     outbound_send_classify_mutants.py. Any other build failure, a timeout, a crash or a patch whose
     anchor is not found exactly once is an ERROR, never a kill.
 
@@ -265,7 +265,7 @@ OUTPUT_KEPT = 3000
 
 def static_assert_only(message):
     """True when `message` is a harness's build failure and every compiler error in it is a static
-    assertion, so that the production header refused the mutant before any test ran. A cut-off
+    assertion, so that a header or a test file refused the mutant before any test ran. A cut-off
     output cannot be judged and is False."""
     _, sep, output = message.partition("failed:\n")
     if not sep or len(output) >= OUTPUT_KEPT:

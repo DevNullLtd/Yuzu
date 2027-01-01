@@ -1261,13 +1261,13 @@ when it began.
   started a job waits here too, whether or not the job has finished, because the server does not poll. So
   these alerts can fire for a healthy job. To see whether a request may be one, look at its definition: the
   request names its `pack` and `definition_id` (the get and the list show both), and in the pack's file
-  under `content/packs/` (the file whose `name` is that pack) the definition has a `job` block. Such a request is a started job or a
+  under `content/packs/` in the source of your release (the file whose `name` is that pack; the server holds the packs built in and has no call that shows a definition) the definition has a `job` block. Such a request is a started job or a
   send that failed unclearly; the request does not show which, so look at the vendor. The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
   answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan
   for](outbound-pack-format.md#conditions-when)). The overdue alert says the oldest has waited over 4 hours: a possible
-  duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
+  duplicate or lost action is ageing, or a job has run that long, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
   Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
   submitter's requests, and the panel also needs `OutboundConnection:Read`. The gauges

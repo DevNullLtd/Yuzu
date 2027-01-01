@@ -15331,7 +15331,8 @@ Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`,
 browser session. The call needs the attempt number the get shows, so a role that settles another
 submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read` to read it there. What the answers tell a
 holder of `OutboundRequest:Write` is stated under the cancel route above. **Sending again can deliver the request twice**: if the first attempt reached the
-vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
+vendor, the vendor may already have acted on it. If the vendor is running a job for the request, wait
+until the job ends: `send_again` can start a second job. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
 | Field | Required | Notes |

@@ -2243,6 +2243,7 @@ TEST_CASE("sender: a started job waits for an operator and is never delivered or
         CHECK(rig.tick() == 1);
         REQUIRE(rig.rows.size() == 2);
         CHECK(rig.rows[1].action == "outbound.request.outcome");
+        CHECK(rig.rows[1].result == "recorded"); // not a clean success
         CHECK(rig.rows[1].detail.find("reason=ambiguous_send") != std::string::npos);
         CHECK(rig.rows[1].detail.find("has_ref=false") != std::string::npos);
         CHECK(rig.rows[1].detail.find("job-17") == std::string::npos);

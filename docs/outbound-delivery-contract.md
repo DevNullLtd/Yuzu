@@ -331,9 +331,12 @@ validator does not detect a rule that an earlier rule shadows.
 A rule **names a value** when it has a `literal` that is not null, or a `when` condition on a pointer
 with `eq` or `in` whose value is not null. A bare `pointer`, a `ne`, a comparison of order, a `count`
 and a null name none. The job conditions of the `delivered` and `rejected` rows (`RuleOutcomeNotAllowed`, place `rules[i]`) do
-not depend on the order of the rules. They keep a start answer from being read as finished (`delivered`) or
-as refused (`rejected`, which ends the request `dead`, and a `dead` request can be replayed, which
-starts a second job). A `delivered` rule on 200 beside a `job_started` rule on 202, a `delivered` rule on
+not depend on the order of the rules. They keep a start answer from being read by its status alone, or by
+a value that is only present, as finished (`delivered`) or as refused (`rejected`, which ends the request
+`dead`, and a `dead` request can be replayed, which starts a second job). They cannot tell whether a start
+answer also holds the value a rule names, and the `delivered` row covers only the statuses that a
+`job_started` rule names; the pack author answers for both (see [the pack
+format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)). A `delivered` rule on 200 beside a `job_started` rule on 202, a `delivered` rule on
 202 with `state eq "done"` and a `rejected` rule on 422 are allowed. A definition without a `job` is not
 affected.
 
@@ -778,7 +781,7 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
 - A kept value, the reference included, is vendor text: the checks above leave quotes, `<`, `&`
   and bidirectional controls in place. Any consumer that shows a value must escape it.
 - A reference that could not be read turns `delivered` into `effect_assumed` (a success whose
-  record cannot be named); `by_rule` and `rule_index` stay as they were. Any other spec that could
+  record cannot be named), or into `ambiguous` in a definition with a `job`; `by_rule` and `rule_index` stay as they were. Any other spec that could
   not be read is a fault and the outcome stays `delivered`.
 
 ## Transport adapter

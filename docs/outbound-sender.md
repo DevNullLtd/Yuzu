@@ -244,7 +244,7 @@ the request before a check and resolves it afterwards, naming the earlier attemp
 - A check ignores the request's own expiry (a request in `needs_resolution` does not expire); its
   limit is the deadline, which is also the horizon handed to the answer reader.
 - **A check request is never sent as a request of its own.** A queued request whose definition is a
-  check request is refused at send time as `definition_not_allowed`.
+  check request or the poll of a job is refused at send time as `definition_not_allowed`.
 
 ### What each exit before the send does
 
