@@ -46,7 +46,7 @@ enum class PackFaultCode : std::uint8_t {
     UnknownName,           ///< an enumerator spelling the registry does not have
     PackFormatVersion,     ///< pack_format is not kPackFormatVersion
     RegistryVersionTooNew, ///< the pack needs a newer server
-    RegistryVersionTooOld, ///< the pack must be revised for this registry
+    RegistryVersionTooOld, ///< below kMinOutboundRegistryVersion: the pack must be revised
     BadName,               ///< pack name is not an identifier
     BadNumber,             ///< an integer outside the field's range
     BadPointer,            ///< parse_pack_pointer refused the text

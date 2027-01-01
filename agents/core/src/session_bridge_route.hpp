@@ -297,13 +297,25 @@ struct SessionTarget {
 
 enum class ListingState { usable, unavailable, too_many };
 
+struct SessionListing;
+
+/// Signed-in sessions that are not the ones `SessionListing::targets` names (macOS: a user who is not on the
+/// console). A call reaches one only when it names that account, so a listing can be filled but not walked:
+/// select_targets is the one reader, and a survey or a relist has no way to reach them.
+class BackgroundTargets {
+public:
+    void add(SessionTarget target) { items_.push_back(std::move(target)); }
+
+private:
+    std::vector<SessionTarget> items_;
+    friend std::expected<std::vector<SessionTarget>, std::string>
+    select_targets(const SessionListing& listing, std::string_view session_user, bool allow_background);
+};
+
 struct SessionListing {
     ListingState state{ListingState::unavailable};
     std::vector<SessionTarget> targets;
-    /// Signed-in sessions that are not the ones `targets` names (macOS: a user who is not on the console).
-    /// A call reaches one only when it names that account; an unnamed call and a survey read `targets`
-    /// alone. Windows and Linux leave it empty.
-    std::vector<SessionTarget> background;
+    BackgroundTargets background; ///< Windows and Linux leave it empty
 };
 
 // ── The uid account key (macOS and Linux) ────────────────────────────────────
@@ -352,7 +364,7 @@ select_targets(const SessionListing& listing, std::string_view session_user,
         if (session_user.empty() || same_account(t.account, session_user))
             out.push_back(t);
     if (allow_background && !session_user.empty() && listing.state == ListingState::usable)
-        for (const auto& t : listing.background)
+        for (const auto& t : listing.background.items_)
             if (same_account(t.account, session_user))
                 out.push_back(t);
     if (listing.state == ListingState::too_many || out.size() > kMaxCallSessions)

@@ -6,8 +6,8 @@
  *
  * WHY THIS LIVES IN AGENT-CORE AND NOT IN THE PLUGIN THAT NEEDS IT
  * ---------------------------------------------------------------
- * The only consumer today is the macOS `certificates` plugin, which resolves
- * the console user's uid + home directory before reading their login keychain.
+ * The macOS `certificates` plugin's `login_keychain` action resolves its own
+ * account's home directory here before reading that login keychain.
  * The obvious implementation -- call `yuzu::shared::bounded_call()` straight
  * from the plugin -- is UNSAFE, and the tree already says so in as many words.
  * `bounded_call` runs its callable on a DETACHED thread and abandons it at the

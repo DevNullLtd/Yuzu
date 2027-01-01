@@ -202,6 +202,9 @@ void log_write(const std::string& rule_id, const FixOutcome& out) noexcept {
                     "Guardian: {} for rule '{}' {} ({} us)", out.action,
                     yuzu::log_id_token(rule_id), out.success ? "succeeded" : "failed",
                     out.latency_us);
+        // The agent log flushes on warn by itself; a success line would sit unflushed and be
+        // lost to a hard kill. This queues a request, it does not confirm delivery.
+        spdlog::default_logger_raw()->flush();
     } catch (...) {}
 }
 

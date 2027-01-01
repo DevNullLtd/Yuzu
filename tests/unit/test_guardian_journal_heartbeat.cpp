@@ -272,7 +272,8 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // written there as one brace family, which the scrape below does not match).
     emit_guardian_health_heartbeat_tags(
         emitted, GuardianHealthStats{.disarms_retained = 1,
-                                     .arms_expired_behind_retained_disarm = 1});
+                                     .arms_expired_behind_retained_disarm = 1,
+                                     .arm_retries = 1});
     // #10475: metrics.md names the valve-forced Reapply tag (an engine-filled GuardianHealthStats
     // field, sparse, so non-zero here).
     emit_guardian_health_heartbeat_tags(emitted,

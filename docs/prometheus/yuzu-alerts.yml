@@ -9466,9 +9466,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 58 ordinary step-up routes, and also lets SAML sessions through
+      # on the 59 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 58, and the central
+      # 503 still apply; approve and reject are two of the 59, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9482,11 +9482,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 58 ordinary
+            so the stale-proof requirement is disabled on the 59 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 58:
+            and are recorded. Approval approve and reject are two of the 59:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -11217,6 +11217,35 @@ groups:
             An outbound connection's credential was refused by the vendor or could not be used in
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
 
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old

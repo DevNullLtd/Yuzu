@@ -9,12 +9,10 @@
 // unit-testable (tests/unit/test_cert_x509.cpp) without a filesystem or a
 // keychain.
 //
-// `discover` decodes every certificate it reads through this header, and `delete`
+// Every certificate the plugin reads is decoded through this header, and `delete`
 // takes the SHA-1 it hands to `security delete-certificate` from it
-// (`digest_hex`). The macOS login-keychain read, which `discover` makes with
-// `security find-certificate` through the bounded subprocess runner (a rung-2
-// pre-split argv, no shell), is registered as the Decision-1 sink
-// `certificates/discover_macos#1` in docs/agent-spawn-sink-manifest.md.
+// (`digest_hex`). Every macOS keychain, the login keychain included, is read
+// in-process through agent-core's keychain page read.
 //
 // Every field-extraction recipe below is EMPIRICALLY PINNED against the
 // verified host OpenSSL 3.6.2 at /opt/homebrew/opt/openssl@3/bin/openssl

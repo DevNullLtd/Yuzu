@@ -13,6 +13,8 @@ The code lives in `server/core/src/`:
 | `outbound_send_classify.hpp` | `SendFacts`, `classify`, `response_complete`, `pre_write_allow_listed` and `local_failure`. It includes `httplib.h` (for `httplib::Error`), so only `outbound_transport.cpp` and the outcome unit test include it; `outbound_transport.hpp` does not |
 | `outbound_close_guard.hpp` | `CloseGuard`, which decides how the socket is released |
 | `outbound_transport.hpp`, `outbound_transport.cpp` | `OutboundTransport` and `HttplibOutboundTransport` |
+| `outbound_tunnel.hpp`, `outbound_tunnel.cpp` | `ProxyTunnel`: the CONNECT exchange with a forward proxy. No caller (see [The proxy units](#the-proxy-units-no-caller)) |
+| `outbound_proxy.hpp`, `outbound_proxy.cpp` | `OutboundProxy`, the checked address and sign-in of one proxy, and `proxy_sign_in_allowed`. No caller |
 
 The header comments restate the rules below at the source. This page collects them in one place
 and gives the evidence behind them. The evidence is the PR 0.2 spike of cpp-httplib 0.59.0 on
@@ -236,7 +238,15 @@ is the watchdog's.
   hold key pins, checked in addition to the chain and the host name, and a version floor of TLS 1.2
   (the default) or 1.3. A refusal by the bundle, the host name, a pin or the floor is `not_sent`, and
   settings that cannot be applied are `not_sent` with the reason `local_resource_unavailable`: they are
-  never dropped. The connection rules and what an operator sees are in
+  never dropped. A request whose settings name a client certificate carries a client identity (our
+  certificate chain and its key, built by the caller for that one request), and the two go together or not at
+  all: an `https` request with only one of them is refused as invalid. The identity is put on the client's
+  TLS context, and one that cannot be put there ends the call `not_sent`. The certificate and key are always
+  put on the connection; the vendor receives the certificate only when it asks for one and accepts the key
+  type and signature type, and otherwise the request goes without it and the transport does not report that.
+  When the vendor refuses our certificate in the first handshake, the refusal comes before any request byte;
+  a vendor that asks later, by renegotiating under TLS 1.2, or a refusal under TLS 1.3, can come after the
+  request was written, and that outcome is not `not_sent`: the transport classifies it by the rules above, as for any failure after a write. The connection rules and what an operator sees are in
   [outbound connections](outbound-connections.md#tls-trust-settings).
 - **Hardened client.** Each client is passed to `harden_outbound_client` right after it is built
   (R1), so the response is never decompressed and its body is bounded by a named `OutboundBodyCap`.
@@ -264,6 +274,123 @@ OAuth connections; the series stay at 0
 until an account holding `OutboundConnection:Write` creates a connection that allows a definition and a local account holding
 `OutboundRequest:Execute` submits a request for it. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
 
+## The proxy units (no caller)
+
+**No outbound REST engine request goes through a proxy, and the engine has no proxy setting.** Two
+units exist and nothing calls them. This section says what each does, so that a caller can rely on
+it. The error texts of the settings name `--outbound-proxy` and `--outbound-proxy-credential-file`,
+the names reserved for the options.
+
+### The CONNECT exchange (`ProxyTunnel`)
+
+A caller makes one tunnel for one TLS client context and arms it on that context. OpenSSL then runs
+the exchange at the start of the handshake, before the first TLS byte is written, so the handshake
+that follows runs inside the tunnel.
+
+- **What it writes.** Exactly `CONNECT a:p HTTP/1.1`, `Host: a:p`, an optional `Proxy-Authorization`
+  line and the blank line. `a` is written from a parsed IP address, an IPv6 one in brackets, in its
+  canonical text. The class takes no host name: a name, brackets, a scope id or a port of 0 give no
+  tunnel. The authorization value is `0x20` to `0x7e` bytes only and at most 1,024 of them.
+- **What it reads.** One byte per `recv`, up to the first CR LF CR LF (a head that ends in bare LF is never
+  complete), so nothing after it is taken from the socket. The head may be 8,192 bytes at most: exactly that many are accepted. The status
+  line must be `HTTP/1.0` or `HTTP/1.1`, a space, three digits starting 1 to 5, then a space or CR.
+  A 2xx opens the tunnel. No header is read for meaning. `status()` is 0 when no status was read or
+  the status line was malformed; after a second session it keeps the first answer.
+- **Time.** One deadline bounds the whole exchange. Reads and writes never block; they wait with
+  `poll` up to the deadline.
+- **The request bytes are wiped** once written or failed, the credential included. The buffer that
+  holds the proxy's answer is cleansed when the exchange ends. The module logs nothing.
+- **When it fails**, every outcome of the exchange other than a 2xx answer is a fault, and the socket
+  the exchange ran on is shut down, never closed (the HTTP library owns it). Three faults are the
+  exceptions: `already_hooked` from `arm` (it refused and nothing ran) and `no_socket` (there is no
+  descriptor) shut nothing, and `second_session` shuts only the second session's socket. A TLS
+  failure after the exchange is not a fault here: the tunnel stays open. The state is one of these
+  faults:
+
+| Fault | Meaning |
+|---|---|
+| `none` | The tunnel is open |
+| `not_started` | No handshake has started |
+| `already_hooked` | The context already has an info callback, or a data slot could not be made or set |
+| `no_socket` | The session has no socket descriptor |
+| `write_failed` | The CONNECT could not be written. A proxy that refused and reset the connection before the CONNECT was written also reads as this, with status 0 |
+| `read_failed` | The answer could not be read |
+| `closed` | The proxy closed before the blank line, or the socket was shut down locally |
+| `deadline` | The deadline had passed before a send or read, or while waiting; a failed send or read, or a close, noticed after it also reads as this. A service that is not a proxy and stays silent after a banner ends here too |
+| `head_too_large` | No blank line within 8,192 bytes |
+| `malformed` | The status line is not of the form above |
+| `refused` | A status of three digits starting 1 to 5, outside 2xx, other than 407 (a 1xx included) |
+| `sign_in` | The proxy answered 407. Basic is the only scheme the setting offers; a proxy that asks for another ends here |
+| `second_session` | A second TLS session started on the same context |
+
+Another thread may shut the socket down but never close it. The exchange then reads `write_failed`,
+`closed` or `deadline`, or, if the cut lands after the answer, ends as that answer decides (for
+a 2xx: `none`, on a dead socket).
+
+**What a caller must do.**
+
+- Write no request unless the handshake succeeded and the tunnel is open. The tunnel speaks only of
+  the exchange.
+- Verify the certificate against the target's name with the connection's own trust settings. The proxy
+  is not trusted.
+- Give the connection up if `arm` returns false.
+- Ignore SIGPIPE process-wide: after a fault OpenSSL writes with `write()`, which raises it on a
+  socket that was shut down.
+- Apply `proxy_sign_in_allowed` to the address it connects to before it passes a credential.
+- Connect only to an address that was judged, and judge every address a name resolves to. Judge the
+  address it asks the proxy for as well as the proxy's own address.
+- Use one tunnel per context, one SSL, one connection and one thread at a time. A second handshake
+  on the same SSL does not run the exchange. Do not call `SSL_clear` or `SSL_dup` on that SSL, and do
+  not set a per-SSL info callback: it replaces the context's.
+- Declare the tunnel before the client, so that it outlives the client.
+- Treat a fault as no proof that nothing was sent: a second session on the context can set one
+  after a request was written. The caller's own record of the write decides.
+
+### The setting (`OutboundProxy`)
+
+`OutboundProxy::make(host_port, credential)` checks one proxy and returns an immutable value, or a
+fixed error text that holds no byte of either argument. It judges the shape only; the address is not
+judged, so a loopback or link-local proxy parses. A caller must judge every resolved address.
+
+- **`HOST:PORT`** accepts a DNS name, an IPv4 address in canonical form or an IPv6 address in
+  brackets, then `:` and a port from 1 to 65535 with no leading zero. A name has labels of 1 to 63
+  letters, digits, `-` or `_`, no label starting or ending with `-`, at most 253 bytes, no trailing
+  dot, and a last label that is not all digits. The text is lower-cased and at most 300 bytes.
+- **The address** is kept as `host:port` or `[v6]:port`, lower case, and is safe to log. An IPv6
+  address keeps its brackets there; `proxy_sign_in_allowed` takes it without them. An IPv6 text is
+  checked, not normalised, so the kept text is the lower-cased input: do not compare addresses with
+  it.
+- **It refuses** a scheme, a path, a query, user information, a space, a control byte, a byte above
+  `0x7e`, an IPv6 address without brackets or with a zone id, an IPv4 address in brackets, a missing
+  or empty port, and any number-like spelling the system resolver would read as an address
+  (`0x7f.0x1`, `0xa9fea9fe`, `127.0.0.0x1`, `2130706433`, `127.1`, `010.0.0.1`).
+- **No lookup.** The check does no DNS and no file or socket I/O. For a host name it calls
+  `getaddrinfo` with `AI_NUMERICHOST`, which reads the text and resolves nothing. An allocation
+  failure reads as a bad address.
+- **The credential** is empty (no sign-in) or `user:password`. The user is not empty and ends at the
+  first colon; the password may hold colons and may be empty. Every byte is `0x20` to `0x7e`, and
+  there are at most 762, so that `Basic <base64>` fits the 1,024 bytes of the authorization limit. A
+  longer one gets the error "holds a credential longer than 762 bytes".
+- **The credential is wiped, within limits.** `make` zeroes the caller's string, its whole capacity,
+  and clears it, whether it succeeds or refuses, so the string is empty afterwards: a caller reads
+  it again for each call. Copies made before the call, including those a string left behind when it
+  grew, are the caller's to wipe. The value keeps only the finished header, in a wiping buffer, and
+  `authorization()` gives a fresh copy for each attempt.
+
+### Where a sign-in may go
+
+The proxy reads `Proxy-Authorization` in clear. `proxy_sign_in_allowed(address)` answers true only
+for one IP address that is an IPv4 address in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, an IPv4-
+mapped one of those, or an IPv6 address in fc00::/7, except the cloud metadata addresses the server's
+address classifier refuses. It answers false for everything else: a name, a text with a port or
+brackets, loopback, link-local, carrier-grade NAT, public addresses, and translated forms of private
+addresses (NAT64, 6to4, IPv4-compatible). One limit: an IPv4-embedding (NAT64) prefix chosen inside
+fc00::/7 counts as private.
+
+It is not a destination rule: it only narrows. The connect check belongs in a `DestinationPolicy` tier in
+`outbound_destination_guard.hpp`. A caller must apply `proxy_sign_in_allowed` to every address the
+proxy's name resolves to before it sends a sign-in.
+
 ## Known limits
 
 - **Reset on clean TLS successes (R8).** cpp-httplib 0.59.0 shuts down both directions of the socket
@@ -282,6 +409,8 @@ until an account holding `OutboundConnection:Write` creates a connection that al
   measured.
 - **Linux only (ADR-0035).**
 
-Out of scope for this transport: client certificates, a CONNECT proxy, retries above the address
-loop, queueing and credentials. (The token source above it holds a connection's access token; the
-transport sees only the header the caller built.)
+Out of scope for this transport: building a client identity (the caller does that), sending through a
+proxy (the CONNECT exchange exists as a unit with no caller, see
+[The proxy units](#the-proxy-units-no-caller)), retries above the address loop, queueing and
+credentials. (The token source above it holds a connection's access token; the transport sees only the
+header the caller built.)
