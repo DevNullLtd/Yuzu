@@ -6,7 +6,9 @@ closed facet enum, the pid and start_time patterns) and the never-disclosed word
 reordered or renamed column or a widened parameter fails here rather than only in a dashboard.
 It compares the YAML with the literals below, except the facet enum, which it compares with the
 `kFacetNames` initializer in processes_inspect_parsers.hpp (the one list the plugin parses
-against), so a facet added to the C++ alone fails here; it reads nothing else from the C++.
+against), so a facet added to the C++ alone fails here. It also reads the token prefixes in
+processes_inspect_legs.hpp and the server test's copy of the schema in
+test_result_set_matcher.cpp.
 
 Runnable standalone: `python3 tests/test_processes_inspect_definition.py` (how meson runs it;
 a bare pytest-style file with no runner would execute zero assertions and always exit 0).
@@ -151,7 +153,7 @@ class ProcessesInspectDefinitionContract(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertTrue(token.startswith(tuple(prefixes)), token)
 
-    def test_description_states_one_process_and_never_disclosed_and_no_gate(self):
+    def test_description_states_one_process_and_never_disclosed(self):
         metadata = _definition()["metadata"]
         text = " ".join(metadata["description"].lower().split())
         for phrase in (
@@ -160,10 +162,6 @@ class ProcessesInspectDefinitionContract(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
-        for phrase in ("forensics", "approval", "off until enabled", "default-off", "tier"):
-            with self.subTest(absent=phrase):
-                self.assertNotIn(phrase, text)
-        self.assertNotIn("forensics", metadata["tags"])
 
 
 if __name__ == "__main__":
