@@ -5954,8 +5954,8 @@ test('agent tag key custody lexical gate',
   timeout: 30,
 )
 
-# No production header includes auth.hpp, so only sources that include it
-# themselves recompile when AuthManager changes. Carries its own self-test.
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
 test('auth header include lexical gate',
   _python3_test,
   args: [files('test_auth_header_includes_lexical.py')],
