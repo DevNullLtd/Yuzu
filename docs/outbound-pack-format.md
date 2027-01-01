@@ -386,9 +386,9 @@ nothing. A set that is left out counts as false.
 | What holds | Finding |
 |---|---|
 | exactly one of `succeeded`, `partial`, `failed`, `running` is true and the others are false | that one |
-| none is true, or more than one, or any of them is in doubt | `unknown` |
+| none is true, or more than one, or any of them is in doubt | `unclear` |
 
-`unknown` is never done and never failed. A condition is true, false or in doubt as in
+`unclear` is never done and never failed. A condition is true, false or in doubt as in
 [Conditions](#conditions-when).
 
 ```json

@@ -710,7 +710,7 @@ TEST_CASE("T-CON job: the start answer is a started job or an unclear send, neve
     }
 }
 
-TEST_CASE("T-CON job: the poll answer is one finding or unknown", "[outbound_contract]") {
+TEST_CASE("T-CON job: the poll answer is one finding or unclear", "[outbound_contract]") {
     const auto pack = load_job_pack();
     const auto& start = find_def(pack, "start_export");
     const auto& poll = find_def(pack, "check_export");
@@ -730,22 +730,22 @@ TEST_CASE("T-CON job: the poll answer is one finding or unknown", "[outbound_con
         {"aborted with an error", poll_body("aborted", 0, 3), F::Failed},
         {"finished with an error", poll_body("finished", 0, 2), F::Failed},
         // None of the four holds.
-        {"a phase no set names", poll_body("paused", 0, 0), F::Unknown},
-        {"an empty object", "{}", F::Unknown},
-        {"an array", "[]", F::Unknown},
-        {"a null", "null", F::Unknown},
+        {"a phase no set names", poll_body("paused", 0, 0), F::Unclear},
+        {"an empty object", "{}", F::Unclear},
+        {"an array", "[]", F::Unclear},
+        {"a null", "null", F::Unclear},
         // Two hold at once: the order the sets are written in decides nothing.
-        {"running and failed", poll_body("working", 0, 3), F::Unknown},
-        {"queued and failed", poll_body("queued", 5, 1), F::Unknown},
+        {"running and failed", poll_body("working", 0, 3), F::Unclear},
+        {"queued and failed", poll_body("queued", 5, 1), F::Unclear},
         // One is in doubt, whatever the others say.
         {"a phase of another type", R"json({"phase":7,"skipped":0,"error_code":0})json",
-         F::Unknown},
+         F::Unclear},
         {"a count of another type",
-         R"json({"phase":"finished","skipped":"many","error_code":0})json", F::Unknown},
+         R"json({"phase":"finished","skipped":"many","error_code":0})json", F::Unclear},
         {"an error code of another type",
-         R"json({"phase":"working","skipped":0,"error_code":"3"})json", F::Unknown},
+         R"json({"phase":"working","skipped":0,"error_code":"3"})json", F::Unclear},
         {"a float count", R"json({"phase":"finished","skipped":1.5,"error_code":0})json",
-         F::Unknown},
+         F::Unclear},
     };
     for (const auto& c : cases) {
         for (const int status : {200, 201, 202}) {
@@ -758,7 +758,7 @@ TEST_CASE("T-CON job: the poll answer is one finding or unknown", "[outbound_con
         }
     }
     // Every finding is reached by some answer above.
-    for (const auto finding : {F::Succeeded, F::Partial, F::Failed, F::Running, F::Unknown}) {
+    for (const auto finding : {F::Succeeded, F::Partial, F::Failed, F::Running, F::Unclear}) {
         CHECK(std::ranges::any_of(cases, [&](const Case& c) { return c.finding == finding; }));
     }
 }

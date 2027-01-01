@@ -335,7 +335,7 @@ Truth judge_set(const std::vector<Condition>& set, const Json& doc, VisitBudget&
 }
 
 /// What the four sets (succeeded, partial, failed, running, in that order) say: the one that holds
-/// when exactly one does and the others are false; otherwise Unknown, whether none holds, two or
+/// when exactly one does and the others are false; otherwise Unclear, whether none holds, two or
 /// more do, or any is in doubt.
 JobFinding pick_job_finding(const std::array<Truth, 4>& held) noexcept {
     constexpr std::array<JobFinding, 4> kFindings{JobFinding::Succeeded, JobFinding::Partial,
@@ -343,14 +343,14 @@ JobFinding pick_job_finding(const std::array<Truth, 4>& held) noexcept {
     std::optional<std::size_t> hit;
     for (std::size_t i = 0; i < held.size(); ++i) {
         if (held[i] == Truth::Doubt)
-            return JobFinding::Unknown;
+            return JobFinding::Unclear;
         if (held[i] == Truth::True) {
             if (hit.has_value())
-                return JobFinding::Unknown;
+                return JobFinding::Unclear;
             hit = i;
         }
     }
-    return hit.has_value() ? kFindings[*hit] : JobFinding::Unknown;
+    return hit.has_value() ? kFindings[*hit] : JobFinding::Unclear;
 }
 
 } // namespace

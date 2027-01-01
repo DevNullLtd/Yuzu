@@ -8,7 +8,7 @@
  * not happen", an unreadable body read as a decision), and most have a positive twin.
  *
  * evaluate_job_poll() reads the answer to a job poll: the four condition sets of a `job` block are
- * judged together, and a finding other than "unknown" needs exactly one of them to hold. Each of
+ * judged together, and a finding other than "unclear" needs exactly one of them to hold. Each of
  * its cases is a way a job could be read as done, or as failed, on an answer that does not say so.
  *
  * Pure: no I/O, no network, no clock. Fixtures are neutral and hand-written; every expected
@@ -2445,17 +2445,17 @@ TEST_CASE("T-JOB each set that holds alone gives its finding", "[outbound_outcom
     CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{7});
 }
 
-TEST_CASE("T-JOB no set, two sets or a set in doubt give unknown", "[outbound_outcome]") {
+TEST_CASE("T-JOB no set, two sets or a set in doubt give unclear", "[outbound_outcome]") {
     // None holds: another state, no state, a null.
     for (const char* body : {R"({"state":"queued"})", "{}", R"({"state":null})", R"({"state":""})",
                              R"({"State":"done"})", R"({"state":"DONE"})"}) {
         INFO(body);
-        check_job_found(poll_job(200, body), JobFinding::Unknown);
+        check_job_found(poll_job(200, body), JobFinding::Unclear);
     }
     // A value of another type is doubt in every set, never a state.
     for (const char* body : {R"({"state":3})", R"({"state":true})", R"({"state":["done"]})"}) {
         INFO(body);
-        check_job_found(poll_job(200, body), JobFinding::Unknown);
+        check_job_found(poll_job(200, body), JobFinding::Unclear);
     }
     // Exactly two sets hold at once, whichever two, and the order the pack states them in does not
     // matter: both are given the state "mid", which no other set names.
@@ -2468,24 +2468,24 @@ TEST_CASE("T-JOB no set, two sets or a set in doubt give unknown", "[outbound_ou
     const auto poll = job_poll();
     const std::string body = R"({"state":"mid"})";
     check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::failed), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
     check_job_found(poll_job(both(&JobDecl::failed, &JobDecl::succeeded), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
     check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::partial), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
     check_job_found(poll_job(both(&JobDecl::partial, &JobDecl::running), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
     check_job_found(poll_job(both(&JobDecl::failed, &JobDecl::running), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
     check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::running), poll, 200, body),
-                    JobFinding::Unknown);
+                    JobFinding::Unclear);
 }
 
-TEST_CASE("T-JOB a set in doubt makes the answer unknown, wherever it is and whichever holds",
+TEST_CASE("T-JOB a set in doubt makes the answer unclear, wherever it is and whichever holds",
           "[outbound_outcome]") {
     // One set at a time is replaced by a condition on /detail/code. The body's /detail is a string,
     // so that set is in doubt, whatever the state: the others may hold or be false, and the answer
-    // is unknown all the same.
+    // is unclear all the same.
     const auto doubtful = [] {
         return std::vector<Condition>{cond("/detail/code", ConditionOp::Equal, std::int64_t{1})};
     };
@@ -2498,7 +2498,7 @@ TEST_CASE("T-JOB a set in doubt makes the answer unknown, wherever it is and whi
             check_job_found(
                 poll_job(job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)}),
                          job_poll(), 200, body),
-                JobFinding::Unknown);
+                JobFinding::Unclear);
         }
     }
     // The control: the same sets, with a detail that can be read and that is not 1, give the
@@ -2524,7 +2524,7 @@ TEST_CASE("T-JOB an absent partial set counts as false, and an empty one is neve
     check_job_found(poll_job(start, poll, 200, R"({"state":"running"})"), JobFinding::Running);
     // "partial" is no state this job knows: nothing holds. An empty set would hold for every answer
     // if it were asked, and that would read as a second set holding.
-    check_job_found(poll_job(start, poll, 200, R"({"state":"partial"})"), JobFinding::Unknown);
+    check_job_found(poll_job(start, poll, 200, R"({"state":"partial"})"), JobFinding::Unclear);
 }
 
 TEST_CASE("T-JOB an answer that cannot be read is no finding", "[outbound_outcome]") {
@@ -2621,11 +2621,11 @@ TEST_CASE("T-JOB a finding is set exactly when the outcome is Delivered", "[outb
                            {R"({"state":"partial"})", JobFinding::Partial},
                            {R"({"state":"failed"})", JobFinding::Failed},
                            {R"({"state":"running"})", JobFinding::Running},
-                           {R"({"state":"queued"})", JobFinding::Unknown},
-                           {R"({"state":3})", JobFinding::Unknown},
-                           {"{}", JobFinding::Unknown},
-                           {"", JobFinding::Unknown},
-                           {"{", JobFinding::Unknown}};
+                           {R"({"state":"queued"})", JobFinding::Unclear},
+                           {R"({"state":3})", JobFinding::Unclear},
+                           {"{}", JobFinding::Unclear},
+                           {"", JobFinding::Unclear},
+                           {"{", JobFinding::Unclear}};
     for (const int status :
          {0, 100, 200, 201, 202, 203, 204, 206, 301, 401, 404, 408, 429, 500, 600}) {
         for (const auto& b : bodies) {
@@ -2655,7 +2655,7 @@ TEST_CASE("T-SWEEP job finding: every finding is reached", "[outbound_outcome]")
         {JobFinding::Partial, R"({"state":"partial"})", "partial"},
         {JobFinding::Failed, R"({"state":"failed"})", "failed"},
         {JobFinding::Running, R"({"state":"running"})", "running"},
-        {JobFinding::Unknown, R"({"state":"queued"})", "unknown"},
+        {JobFinding::Unclear, R"({"state":"queued"})", "unclear"},
     };
     static_assert(std::size(cases) == static_cast<std::size_t>(JobFinding::kCount));
     const auto failed = yuzu::server::outbound::test::sweep_failures<JobFinding>([&](JobFinding f) {
@@ -2672,10 +2672,10 @@ TEST_CASE("T-SWEEP job finding: every finding is reached", "[outbound_outcome]")
     CHECK(job_finding_name(static_cast<JobFinding>(77)) == "unknown");
 }
 
-TEST_CASE("T-JOB job finding: answers that are unknown or no finding", "[outbound_outcome]") {
-    // The negative twin of the finding sweep: each way to be unknown or no finding, in one place.
-    check_job_found(poll_job(200, R"({"state":"queued"})"), JobFinding::Unknown);
-    check_job_found(poll_job(200, R"({"state":7})"), JobFinding::Unknown);
+TEST_CASE("T-JOB job finding: answers that are unclear or no finding", "[outbound_outcome]") {
+    // The negative twin of the finding sweep: each way to be unclear or no finding, in one place.
+    check_job_found(poll_job(200, R"({"state":"queued"})"), JobFinding::Unclear);
+    check_job_found(poll_job(200, R"({"state":7})"), JobFinding::Unclear);
     check_job_unreadable(poll_job(206, R"({"state":"done"})"));
     check_job_unreadable(poll_job(200, ""));
     check_job_passed_through(poll_job(401, ""), Out::AuthFailed);
@@ -2685,7 +2685,7 @@ TEST_CASE("T-JOB job finding: answers that are unknown or no finding", "[outboun
         j.failed = state_is("done");
         return job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)});
     }();
-    check_job_found(poll_job(both, job_poll(), 200, R"({"state":"done"})"), JobFinding::Unknown);
+    check_job_found(poll_job(both, job_poll(), 200, R"({"state":"done"})"), JobFinding::Unclear);
 }
 
 TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
@@ -2707,6 +2707,6 @@ TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
     }
     for (const auto& r : kRowsJobFinding) {
         CHECK(r.positive_test == "T-SWEEP job finding: every finding is reached");
-        CHECK(r.negative_test == "T-JOB job finding: answers that are unknown or no finding");
+        CHECK(r.negative_test == "T-JOB job finding: answers that are unclear or no finding");
     }
 }

@@ -19,7 +19,7 @@
 // reference that passes is_job_reference, and a job with no readable reference is unclear; a job
 // poll is never "delivered" by evaluate_response; under evaluate_job_poll a finding is set exactly
 // when the outcome is "delivered" (and then only on 200, 201 or 202), and a finding other than
-// "unknown" is the one set of the job that holds while every other set is false, judged again here
+// "unclear" is the one set of the job that holds while every other set is false, judged again here
 // against conditions_hold.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
@@ -150,7 +150,7 @@ void judge_job_poll(const ob::RequestDefinition& start, const ob::RequestDefinit
         return;
     if (v.evaluation.undecidable || status < 200 || status > 202 || !doc.has_value())
         std::abort();
-    if (*v.finding == ob::JobFinding::Unknown)
+    if (*v.finding == ob::JobFinding::Unclear)
         return;
     const ob::JobDecl& job = *start.job;
     const std::array<const std::vector<ob::Condition>*, 4> sets{&job.succeeded, &job.partial,

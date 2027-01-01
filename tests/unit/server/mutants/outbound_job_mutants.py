@@ -70,14 +70,14 @@ ENQUEUE = "outbound_enqueue_service.cpp"
 # name, file, [(old, new)]
 LIGHT = [
     # --- the sets of a job and what they say together ---
-    ("01-unknown-read-as-succeeded", RULES, [
-        ("return hit.has_value() ? kFindings[*hit] : JobFinding::Unknown;",
+    ("01-unclear-read-as-succeeded", RULES, [
+        ("return hit.has_value() ? kFindings[*hit] : JobFinding::Unclear;",
          "return hit.has_value() ? kFindings[*hit] : JobFinding::Succeeded;")]),
     ("02-two-sets-true-takes-the-first", RULES, [
-        ("            if (hit.has_value())\n                return JobFinding::Unknown;\n            hit = i;",
+        ("            if (hit.has_value())\n                return JobFinding::Unclear;\n            hit = i;",
          "            if (!hit.has_value())\n                hit = i;")]),
     ("03-doubt-ignored", RULES, [
-        ("        if (held[i] == Truth::Doubt)\n            return JobFinding::Unknown;\n", "")]),
+        ("        if (held[i] == Truth::Doubt)\n            return JobFinding::Unclear;\n", "")]),
     ("04-doubt-read-as-true", RULES, [
         ("        if (held[i] == Truth::True) {", "        if (held[i] != Truth::False) {")]),
     ("05-empty-set-asked", RULES, [

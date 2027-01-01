@@ -711,7 +711,7 @@ the poll of a job and says what the answer says about the job. It sends nothing:
 the caller already holds. Nothing in the server calls it yet, because nothing sends the poll.
 
 `evaluate_job_poll(start, poll, response, ctx)` returns a `JobVerdict`: an `Evaluation` like
-`evaluate_response`'s and a `finding` (`succeeded`, `partial`, `failed`, `running` or `unknown`) that is set
+`evaluate_response`'s and a `finding` (`succeeded`, `partial`, `failed`, `running` or `unclear`) that is set
 exactly when the evaluation is `delivered`. Retry-After is read from every response. The answer is a
 finding only when all of these hold:
 
@@ -730,11 +730,11 @@ function is never called on one).
 | What holds | Finding |
 |---|---|
 | exactly one set is true and every other declared set is false | that set: `succeeded`, `partial`, `failed` or `running` |
-| no set is true | `unknown` |
-| two or more sets are true | `unknown` |
-| any set is in doubt (a wrong type, an unreadable list, a spent budget) | `unknown` |
+| no set is true | `unclear` |
+| two or more sets are true | `unclear` |
+| any set is in doubt (a wrong type, an unreadable list, a spent budget) | `unclear` |
 
-The order the sets are written in decides nothing. `unknown` is neither done nor failed. `succeeded`
+The order the sets are written in decides nothing. `unclear` is neither done nor failed. `succeeded`
 is a statement about the vendor's job, not a delivery: the verdict carries no extracted value and does
 not move a request to a state.
 
@@ -886,7 +886,7 @@ secret; this is the one place a credential is put into a request.
   reference, is not supported: the server never follows an address from an answer, reads no `Location`
   header and refuses redirects. The poll goes to the pack's own path on the same connection.
 - The sets of a job are judged on one answer. A vendor that pages the answer, or whose states overlap,
-  gives `unknown`, which is neither done nor failed.
+  gives `unclear`, which is neither done nor failed.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself; the sender passes a check's deadline as the expiry.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps

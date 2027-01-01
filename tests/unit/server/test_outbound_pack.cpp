@@ -1062,6 +1062,7 @@ json& poll1(json& j) {
     return def1(j);
 }
 
+/// A refusal of the validator: the pack fault code is always Definition.
 struct DefRow {
     const char* label;
     std::function<void(json&)> edit;
@@ -1069,7 +1070,8 @@ struct DefRow {
     const char* where = nullptr; ///< nullptr: not checked
 };
 
-/// Each edit gives a pack the validator refuses, with the code (and place) written out.
+/// Each edit gives a pack the validator refuses, with the code (and place) written out. `base`
+/// builds the pack an edit is applied to.
 void run_def(const std::vector<DefRow>& rows, const std::function<json()>& base = job_pack) {
     for (const auto& row : rows) {
         json j = base();
@@ -2026,28 +2028,6 @@ TEST_CASE("T-PACK load_packs: order, first fault names the file, duplicate pack 
 // ---------------------------------------------------------------------------------------------
 
 namespace {
-
-/// A refusal of the validator: the pack fault code is always Definition.
-struct DefRow {
-    const char* label;
-    std::function<void(json&)> edit;
-    Def code;
-    const char* where = nullptr; ///< nullptr: not checked
-};
-
-void run_def(const std::vector<DefRow>& rows, const std::function<json()>& base) {
-    for (const auto& row : rows) {
-        json j = base();
-        row.edit(j);
-        INFO(row.label);
-        const auto f = fault_of(j);
-        CHECK(pack_fault_name(f.code) == pack_fault_name(Fault::Definition));
-        REQUIRE(f.definition.has_value());
-        CHECK(definition_fault_name(*f.definition) == definition_fault_name(row.code));
-        if (row.where != nullptr)
-            CHECK(f.where == row.where);
-    }
-}
 
 auto set_at(const char* at, json v) {
     return [at, v = std::move(v)](json& j) {

@@ -8,7 +8,7 @@
 /// evaluate_probe reads the answer to a probe (a read that declares `matches`) as a finding: none,
 /// one or many records carrying a request's wire key. evaluate_job_poll reads the answer to a job
 /// poll (the read that a `job` block names) as a finding: succeeded, partial, failed, running or
-/// unknown.
+/// unclear.
 ///
 /// Pure: no I/O, no clock (`now` is passed in), no store, no transport and no secret type. The
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
@@ -315,7 +315,7 @@ struct ProbeVerdict {
                                           const CompleteResponse& response, const EvalContext& ctx);
 
 /// What the answer to a job poll says about the job.
-enum class JobFinding : std::uint8_t { Succeeded, Partial, Failed, Running, Unknown, kCount };
+enum class JobFinding : std::uint8_t { Succeeded, Partial, Failed, Running, Unclear, kCount };
 
 [[nodiscard]] constexpr std::string_view job_finding_name(JobFinding f) noexcept {
     switch (f) {
@@ -327,8 +327,8 @@ enum class JobFinding : std::uint8_t { Succeeded, Partial, Failed, Running, Unkn
         return "failed";
     case JobFinding::Running:
         return "running";
-    case JobFinding::Unknown:
-        return "unknown";
+    case JobFinding::Unclear:
+        return "unclear";
     case JobFinding::kCount:
         break;
     }
@@ -363,7 +363,7 @@ struct JobVerdict {
 /// under one visit budget shared with the poll's rules, by conditions_hold and nothing else. A set
 /// that is empty or absent (only `partial` can be) counts as false. When exactly one set is true
 /// and every other set is false, the finding is that set's. In every other case (none true, two or
-/// more true, or any set in doubt) it is `Unknown`, which is neither done nor failed. Retry-After
+/// more true, or any set in doubt) it is `Unclear`, which is neither done nor failed. Retry-After
 /// is read from the headers whatever the outcome. Reads the response only; no I/O.
 [[nodiscard]] JobVerdict evaluate_job_poll(const RequestDefinition& start,
                                            const RequestDefinition& poll,
@@ -429,18 +429,18 @@ static_assert(rows_complete<ProbeFinding>(kRowsProbeFinding));
 inline constexpr ContractRow kRowsJobFinding[] = {
     {static_cast<std::uint8_t>(JobFinding::Succeeded),
      "T-SWEEP job finding: every finding is reached",
-     "T-JOB job finding: answers that are unknown or no finding"},
+     "T-JOB job finding: answers that are unclear or no finding"},
     {static_cast<std::uint8_t>(JobFinding::Partial),
      "T-SWEEP job finding: every finding is reached",
-     "T-JOB job finding: answers that are unknown or no finding"},
+     "T-JOB job finding: answers that are unclear or no finding"},
     {static_cast<std::uint8_t>(JobFinding::Failed), "T-SWEEP job finding: every finding is reached",
-     "T-JOB job finding: answers that are unknown or no finding"},
+     "T-JOB job finding: answers that are unclear or no finding"},
     {static_cast<std::uint8_t>(JobFinding::Running),
      "T-SWEEP job finding: every finding is reached",
-     "T-JOB job finding: answers that are unknown or no finding"},
-    {static_cast<std::uint8_t>(JobFinding::Unknown),
+     "T-JOB job finding: answers that are unclear or no finding"},
+    {static_cast<std::uint8_t>(JobFinding::Unclear),
      "T-SWEEP job finding: every finding is reached",
-     "T-JOB job finding: answers that are unknown or no finding"},
+     "T-JOB job finding: answers that are unclear or no finding"},
 };
 static_assert(rows_complete<JobFinding>(kRowsJobFinding));
 
