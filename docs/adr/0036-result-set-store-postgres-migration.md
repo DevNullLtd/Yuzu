@@ -115,6 +115,14 @@ and the result-set schema indexes in that same transaction using the shared Post
 collation check. Version mismatch, a recorded version without an actual version, and an
 invalid index with equal versions refuse the operation and audit `ordering_unavailable`.
 
+The same snapshot rechecks the parent header before paging, even for an empty
+candidate set. It must still belong to the caller, be materialized, and be pinned
+or live at the transaction timestamp. Both producers return the same audited
+not-found response for a missing, foreign or expired parent. If the parent is
+deleted after the snapshot and the child insert fails its parent foreign key,
+the producer uses the same refusal. A pending or failed parent retains the
+usual readiness error.
+
 Before creating a child, the producer checks that the indexed pages returned exactly the
 candidate IDs present in the parent. For each nonempty candidate set, one additional query
 compares both `result_set_id` and `device_id` bytewise using PostgreSQL's `"C"` collation

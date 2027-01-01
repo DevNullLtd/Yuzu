@@ -21044,8 +21044,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     evidence.insert(read_info.excluded_agents.begin(), read_info.excluded_agents.end());
                     evidence.insert(unjudged_by_version.begin(), unjudged_by_version.end());
                     auto matched = result_set_store_->matching_parent_members(
-                        *cr.parent_id, std::move(evidence));
+                        *cr.parent_id, cr.owner_principal, std::move(evidence));
                     if (!matched) {
+                        if (matched.error() == ResultSetError::NotFound) {
+                            rs_not_found(*cr.parent_id);
+                            return;
+                        }
+                        if (matched.error() == ResultSetError::NotReady ||
+                            matched.error() == ResultSetError::Failed) {
+                            const auto advice = parent_not_ready_advice(matched.error());
+                            res.set_content(
+                                a4_error(kInvalidParams, parent_not_ready_message(matched.error()),
+                                         advice.remediation,
+                                         static_cast<long>(advice.retry_after_ms.value_or(-1))),
+                                "application/json");
+                            return;
+                        }
                         if (matched.error() == ResultSetError::CatalogPermissionDenied) {
                             const bool audited = audit_fn(
                                 req, "result_set.create", "failure", "ResultSet", "",
@@ -21100,6 +21114,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
+                    if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                        rs_not_found(*cr.parent_id);
+                        return;
+                    }
                     if (created.error() == ResultSetError::DbError) {
                         res.set_content(
                             a4_error(kInternalError,

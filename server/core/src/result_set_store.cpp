@@ -369,7 +369,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
     row.agents_failed = req.agents_failed;
     row.agents_unanswered = req.agents_unanswered;
 
-    bool quota_exceeded = false;
+    auto failure = ResultSetError::DbError;
 
     bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         // Hard per-operator quota (design §3.3). A small race against a
@@ -390,7 +390,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
             return false;
         }
         if (to_int(PQgetvalue(qc.get(), 0, 0)) >= kMaxPerOwner) {
-            quota_exceeded = true;
+            failure = ResultSetError::QuotaExceeded;
             return false;
         }
 
@@ -410,6 +410,18 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
                 row.matcher, std::to_string(row.device_count), std::to_string(row.agents_failed),
                 std::to_string(row.agents_unanswered)});
         if (r1.status() != PGRES_TUPLES_OK || PQntuples(r1.get()) == 0) {
+            // The parent can be deleted after the read snapshot closes. Only this
+            // foreign key denotes a lost parent. Leave other write faults as DbError.
+            if (r1 && row.parent_id && row.source_kind == source_kind::kInventoryQuery &&
+                row.status == ResultSetStatus::Materialized) {
+                const char* state = PQresultErrorField(r1.get(), PG_DIAG_SQLSTATE);
+                const char* constraint = PQresultErrorField(r1.get(), PG_DIAG_CONSTRAINT_NAME);
+                if (state && std::string_view{state} == "23503" && constraint &&
+                    std::string_view{constraint} == "result_sets_parent_id_fkey") {
+                    failure = ResultSetError::NotFound;
+                    return false;
+                }
+            }
             spdlog::error("ResultSetStore::insert_row_impl: row insert failed: {}",
                           PQerrorMessage(conn));
             return false;
@@ -419,8 +431,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
     });
 
     if (!ok)
-        return std::unexpected(quota_exceeded ? ResultSetError::QuotaExceeded
-                                              : ResultSetError::DbError);
+        return std::unexpected(failure);
     return row;
 }
 
@@ -598,7 +609,7 @@ std::expected<ResultSetStore::MembersPage, ResultSetError> ResultSetStore::membe
 }
 
 std::expected<std::vector<std::string>, ResultSetError>
-ResultSetStore::matching_parent_members(const std::string& id,
+ResultSetStore::matching_parent_members(const std::string& id, const std::string& owner,
                                         std::unordered_set<std::string> candidates) {
     if (!open_)
         return std::unexpected(ResultSetError::DbError);
@@ -639,6 +650,29 @@ ResultSetStore::matching_parent_members(const std::string& id,
             failure = ResultSetError::OrderingUnavailable;
             return false;
         }
+        // The producer's earlier ownership check predates the inventory read. Bind
+        // the header to these pages, including when there are no candidate IDs.
+        const auto parent = pg::exec_params(
+            conn,
+            "SELECT status FROM result_set_store.result_sets WHERE id = $1 "
+            "AND owner_principal COLLATE pg_catalog.\"C\" = $2 "
+            "AND (pinned OR ttl_at >= floor(extract(epoch FROM transaction_timestamp()))::bigint)",
+            std::vector<std::string>{id, owner});
+        if (parent.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(parent.get()) == 0) {
+            failure = ResultSetError::NotFound;
+            return false;
+        }
+        const std::string_view status{PQgetvalue(parent.get(), 0, 0)};
+        if (status != "materialized") {
+            if (status == "pending")
+                failure = ResultSetError::NotReady;
+            else if (status == "failed")
+                failure = ResultSetError::Failed;
+            return false; // unknown status stays DbError
+        }
+
         const auto inconsistent = [&failure]() {
             spdlog::warn("ResultSetStore: parent intersection refused: inconsistent membership coverage");
             failure = ResultSetError::OrderingUnavailable;

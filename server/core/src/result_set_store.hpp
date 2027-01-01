@@ -225,10 +225,10 @@ enum class ResultSetError {
     /// The PostgreSQL role lacks a privilege needed to read collation facts (SQLSTATE 42501).
     CatalogPermissionDenied,
     /// The set exists and is owned, but is still `pending`: it has no membership yet, and may
-    /// fill. Returned by `member_set_owned` only.
+    /// fill. Returned by `member_set_owned` and `matching_parent_members`.
     NotReady,
     /// The set exists and is owned, but its fill `failed`: it never will have a membership.
-    /// Returned by `member_set_owned` only.
+    /// Returned by `member_set_owned` and `matching_parent_members`.
     Failed
 };
 
@@ -266,8 +266,12 @@ inline constexpr std::string_view kParentPendingMessage =
 inline constexpr std::string_view kParentFailedMessage =
     "RESULT_SET_NOT_READY: the parent result set failed and will never be materialized; "
     "re-create it";
+[[nodiscard]] inline std::string_view parent_not_ready_message(ResultSetError error) noexcept {
+    return error == ResultSetError::Failed ? kParentFailedMessage : kParentPendingMessage;
+}
 [[nodiscard]] inline std::string_view parent_not_ready_message(const ResultSet& parent) noexcept {
-    return parent.status == ResultSetStatus::Failed ? kParentFailedMessage : kParentPendingMessage;
+    return parent_not_ready_message(parent.status == ResultSetStatus::Failed ? ResultSetError::Failed
+                                                                           : ResultSetError::NotReady);
 }
 /// The A4 hint for that refusal: a pending parent is transient (retry after the hint, once it is
 /// materialized); a failed one is permanent (no retry hint).
@@ -275,10 +279,14 @@ struct ParentNotReadyAdvice {
     std::string_view remediation;
     std::optional<std::int64_t> retry_after_ms; ///< nullopt: no retry hint (null on the wire)
 };
-[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(const ResultSet& parent) noexcept {
-    if (parent.status == ResultSetStatus::Failed)
+[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(ResultSetError error) noexcept {
+    if (error == ResultSetError::Failed)
         return {"re-create the parent result set", std::nullopt};
     return {"wait until the set is materialized", std::int64_t{5000}};
+}
+[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(const ResultSet& parent) noexcept {
+    return parent_not_ready_advice(parent.status == ResultSetStatus::Failed ? ResultSetError::Failed
+                                                                           : ResultSetError::NotReady);
 }
 
 /// Carry a parent's completeness onto a child created from its members: a child is never
@@ -372,14 +380,17 @@ public:
     std::expected<MembersPage, ResultSetError>
     members_checked(const std::string& id, const std::string& cursor, int limit,
                     const authz::VisibleSet& visible = std::nullopt);
-    /// Intersect an already authorized, materialized parent with scoped inventory candidates.
+    /// Recheck the live parent in the membership snapshot. Missing, expired and
+    /// foreign parents yield NotFound. Pending and failed parents yield NotReady and
+    /// Failed respectively. Only a materialized parent can narrow scoped candidates.
     /// The caller separates matched members from evidence used only for completeness.
     /// One read-only snapshot covers the collation check, indexed pages and an independent
     /// bytewise check of the exact intersection for nonempty candidate sets. OrderingUnavailable
     /// reports a refused ordering check, invalid ID or coverage disagreement. A catalog permission
     /// error returns CatalogPermissionDenied. Other SQL errors return DbError. No partial results.
     std::expected<std::vector<std::string>, ResultSetError>
-    matching_parent_members(const std::string& id, std::unordered_set<std::string> candidates);
+    matching_parent_members(const std::string& id, const std::string& owner,
+                            std::unordered_set<std::string> candidates);
 
     /// Deny-or-benign plain wrapper over `members_checked` — see the
     /// file-header posture note. `out_next_cursor` is cleared on a `DbError`

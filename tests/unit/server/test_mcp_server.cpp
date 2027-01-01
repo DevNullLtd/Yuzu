@@ -54308,8 +54308,10 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
-                 Fault::SilentOmission);
-    if (fault == Fault::CatalogPermission)
+                 Fault::SilentOmission, Fault::Vanished);
+    if (fault == Fault::Vanished)
+        yuzu::test::hide_parent_in_paging_snapshot(store.dsn());
+    else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
     else if (fault == Fault::SilentOmission)
         yuzu::test::hide_indexed_parent_members(store.dsn());
@@ -54328,8 +54330,13 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     auto res = ts.call(request.dump());
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body);
-    CHECK(body["error"]["code"] == kInternalError);
-    if (fault == Fault::CatalogPermission) {
+    CHECK(body["error"]["code"] == (fault == Fault::Vanished ? kInvalidParams : kInternalError));
+    if (fault == Fault::Vanished) {
+        CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+        const auto denials = mcp_audit_details(ts, "result_set.access|denied");
+        REQUIRE(denials.size() == 1);
+        CHECK(denials.front().starts_with("not found or not owned correlation_id="));
+    } else if (fault == Fault::CatalogPermission) {
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"]["data"];
         CHECK(detail.at("retry_after_ms").is_null());

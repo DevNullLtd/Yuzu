@@ -4530,8 +4530,10 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
-                 Fault::SilentOmission);
-    if (fault == Fault::CatalogPermission)
+                 Fault::SilentOmission, Fault::Vanished);
+    if (fault == Fault::Vanished)
+        yuzu::test::hide_parent_in_paging_snapshot(db.dsn());
+    else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
     else if (fault == Fault::SilentOmission)
         yuzu::test::hide_indexed_parent_members(db.dsn());
@@ -4545,8 +4547,14 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
         R"({"name":"child","conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})");
     request["parent_id"] = parent;
     const auto body = h.post("/api/v1/result-sets/from-inventory-query", request.dump(), status);
-    REQUIRE(status == 503);
-    if (fault == Fault::CatalogPermission) {
+    REQUIRE(status == (fault == Fault::Vanished ? 404 : 503));
+    if (fault == Fault::Vanished) {
+        CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().action == "result_set.access");
+        CHECK(h.audits.back().result == "denied");
+        CHECK(h.audits.back().detail == "not found or not owned");
+    } else if (fault == Fault::CatalogPermission) {
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"];
         CHECK(detail.at("retry_after_ms").is_null());

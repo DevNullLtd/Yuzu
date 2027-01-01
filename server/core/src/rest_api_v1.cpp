@@ -18687,7 +18687,8 @@ void RestApiV1::register_routes(
         // narrowed to that set's current members.
         sink.Post("/api/v1/result-sets/from-inventory-query",
                   [auth_fn, fleet_read_fn, audit_fn, result_set_store, inventory_store,
-                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped, tier_ok](
+                   metrics_registry, rs_err, load_owned, rs_not_found, deny_fleet_wide_service_scoped,
+                   tier_ok](
                       const httplib::Request& req, httplib::Response& res) {
                       // #4980: this tool's 8 non-dispatch siblings in the
                       // result-sets family hard-deny a service-scoped token
@@ -19052,8 +19053,20 @@ void RestApiV1::register_routes(
                           evidence.insert(read_info.excluded_agents.begin(), read_info.excluded_agents.end());
                           evidence.insert(unjudged_by_version.begin(), unjudged_by_version.end());
                           auto matched = result_set_store->matching_parent_members(
-                              *cr.parent_id, std::move(evidence));
+                              *cr.parent_id, cr.owner_principal, std::move(evidence));
                           if (!matched) {
+                              if (matched.error() == ResultSetError::NotFound) {
+                                  rs_not_found(req, *cr.parent_id, res);
+                                  return;
+                              }
+                              if (matched.error() == ResultSetError::NotReady ||
+                                  matched.error() == ResultSetError::Failed) {
+                                  const auto advice = parent_not_ready_advice(matched.error());
+                                  rs_err(res, 409, parent_not_ready_message(matched.error()),
+                                         {.retry_after_ms = advice.retry_after_ms,
+                                          .remediation = advice.remediation});
+                                  return;
+                              }
                               if (matched.error() == ResultSetError::CatalogPermissionDenied) {
                                   audit_failure("store_degraded");
                                   rs_err(res, 503, to_string(matched.error()),
@@ -19096,6 +19109,10 @@ void RestApiV1::register_routes(
                           unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                       auto created = result_set_store->create_materialized(cr, members);
                       if (!created) {
+                          if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                              rs_not_found(req, *cr.parent_id, res);
+                              return;
+                          }
                           if (metrics_registry &&
                               created.error() == ResultSetError::QuotaExceeded)
                               metrics_registry->counter("yuzu_result_set_quota_rejected")

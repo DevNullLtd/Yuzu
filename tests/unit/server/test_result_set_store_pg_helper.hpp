@@ -64,7 +64,22 @@ inline std::string seed_stale_result_set_collation(const std::string& dsn) {
                                                                  : "version mismatch";
 }
 
-enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission, SilentOmission };
+enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission, SilentOmission, Vanished };
+
+/// The initial request lookup sees the parent. The read-only paging snapshot sees
+/// an absent header, just as it would after a deletion between the two operations.
+inline void hide_parent_in_paging_snapshot(const std::string& dsn) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult result{PQexec(conn.get(), R"sql(
+        ALTER TABLE result_set_store.result_sets RENAME TO source_sets;
+        CREATE VIEW result_set_store.result_sets AS
+        SELECT * FROM result_set_store.source_sets
+        WHERE current_setting('transaction_read_only') = 'off'
+    )sql")};
+    INFO(PQresultErrorMessage(result.get()));
+    REQUIRE(result.ok());
+}
 
 /// Simulate an index that returns no members without reporting a SQL error. The independent
 /// snapshot read still sees them. Restrict the view to this fixture's disposable database.

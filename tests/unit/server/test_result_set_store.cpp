@@ -1374,6 +1374,64 @@ TEST_CASE("ResultSetStore: lineage terminates on a parent_id cycle", "[pg][resul
     CHECK(chain.size() >= 1);
 }
 
+TEST_CASE("ResultSetStore: inventory parent access is rechecked in the paging snapshot",
+          "[pg][result_set][pagination][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ResultSetStore store(pool);
+    auto parent = store.create_materialized(req("alice"), {"device"});
+    REQUIRE(parent);
+    const auto& id = parent->id;
+    const auto check_refusal = [&](const std::string& owner, ResultSetError reason) {
+        for (const auto& filter : {std::unordered_set<std::string>{"device"},
+                                   std::unordered_set<std::string>{}}) {
+            const auto result = store.matching_parent_members(id, owner, filter);
+            REQUIRE_FALSE(result);
+            CHECK(result.error() == reason);
+            CHECK(pool.in_use() == 0);
+        }
+    };
+    SECTION("an earlier successful owner lookup cannot authorize a deleted parent") {
+        REQUIRE(store.delete_set(id));
+        check_refusal("alice", ResultSetError::NotFound);
+    }
+    SECTION("a foreign owner and a change of owner both hide the parent") {
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET owner_principal='bob'");
+        check_refusal("alice", ResultSetError::NotFound);
+        const auto result = store.matching_parent_members(id, "bob", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("expiry is enforced before the next GC pass, except for a pinned parent") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2");
+        check_refusal("alice", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET pinned=true");
+        const auto result = store.matching_parent_members(id, "alice", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("only the owner can distinguish pending from failed and neither permits paging") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='pending'");
+        check_refusal("alice", ResultSetError::NotReady);
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='failed'");
+        check_refusal("alice", ResultSetError::Failed);
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='unknown'");
+        check_refusal("alice", ResultSetError::DbError);
+    }
+    SECTION("deletion after the snapshot fails the child insert as a missing parent") {
+        auto matches = store.matching_parent_members(id, "alice", {"device"});
+        REQUIRE(matches);
+        REQUIRE(store.delete_set(id));
+        auto child = store.create_materialized(req("alice", "child", id), *matches);
+        REQUIRE_FALSE(child);
+        CHECK(child.error() == ResultSetError::NotFound);
+        CHECK(store.count_for_owner_checked("alice").value() == 0);
+    }
+}
+
 TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
           "[pg][result_set][pagination]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
@@ -1400,7 +1458,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
                            "SELECT * FROM result_set_store.source_members "
                            "WHERE current_setting('transaction_isolation') = 'repeatable read' "
                            "AND current_setting('transaction_read_only') = 'on'");
-        auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE(intersection.has_value());
         CHECK(*intersection == expected);
     }
@@ -1413,20 +1471,20 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
             SELECT * FROM result_set_store.source_members
             WHERE device_id <> 'device-4200' OR position('device_id >' in current_query()) = 0
         )sql");
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
     SECTION("a false empty page is independently checked") {
         yuzu::test::hide_indexed_parent_members(db.dsn());
-        const auto intersection = store.matching_parent_members(parent->id, {"device-0000"});
+        const auto intersection = store.matching_parent_members(parent->id, "alice", {"device-0000"});
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
     SECTION("an empty candidate filter and a genuine miss both succeed") {
         for (const auto& filter : {std::unordered_set<std::string>{},
                                    std::unordered_set<std::string>{"outside-parent"}}) {
-            const auto intersection = store.matching_parent_members(parent->id, filter);
+            const auto intersection = store.matching_parent_members(parent->id, "alice", filter);
             REQUIRE(intersection);
             CHECK(intersection->empty());
         }
@@ -1440,7 +1498,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
                 THEN 'outside-parent' ELSE device_id END AS device_id
             FROM result_set_store.source_members
         )sql");
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
@@ -1452,14 +1510,14 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
                 THEN 'device-4202' ELSE device_id END AS device_id
             FROM result_set_store.source_members
         )sql");
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
     SECTION("a coverage statement failure discards every indexed match") {
         // A single indexed page succeeds. The second statement is the independent check.
         yuzu::test::fail_on_second_result_page(db.dsn());
-        const auto intersection = store.matching_parent_members(parent->id, {"device-0000"});
+        const auto intersection = store.matching_parent_members(parent->id, "alice", {"device-0000"});
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::DbError);
     }
@@ -1469,7 +1527,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         REQUIRE(other);
         std::unordered_set<std::string> selected(ids.begin(), ids.end());
         selected.insert("device-0000");
-        const auto intersection = store.matching_parent_members(other->id, std::move(selected));
+        const auto intersection = store.matching_parent_members(other->id, "alice", std::move(selected));
         REQUIRE(intersection);
         CHECK(intersection->size() == ids.size());
         CHECK(std::unordered_set<std::string>(intersection->begin(), intersection->end()) ==
@@ -1477,14 +1535,14 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
     }
     SECTION("a NUL candidate cannot be silently rewritten by the text-array encoder") {
         const auto intersection =
-            store.matching_parent_members(parent->id, {std::string("device-0000\0", 12)});
+            store.matching_parent_members(parent->id, "alice", {std::string("device-0000\0", 12)});
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
     SECTION("a recorded collation mismatch or unreadable version refuses the intersection") {
         const auto expected_reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
         yuzu::test::LogCapture logs{spdlog::level::warn};
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
         logs.stop();
@@ -1514,7 +1572,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         REQUIRE(sqlstate != nullptr);
         REQUIRE(std::string_view(sqlstate) == "23505");
         yuzu::test::LogCapture logs{spdlog::level::warn};
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
         logs.stop();
@@ -1535,7 +1593,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
             SKIP("locking the disposable database catalog needs a privileged fixture role");
         REQUIRE(lock.ok());
         yuzu::test::LogCapture logs{spdlog::level::err};
-        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
         CHECK(intersection.error() == ResultSetError::DbError);
         logs.stop();
@@ -1544,7 +1602,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
     SECTION("a database fault after the first page discards the accumulated matches") {
         yuzu::test::fail_on_second_result_page(db.dsn());
         yuzu::test::LogCapture logs{spdlog::level::err};
-        auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
         CHECK(intersection.error() == ResultSetError::DbError);
         logs.stop();
