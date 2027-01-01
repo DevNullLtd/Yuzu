@@ -602,7 +602,8 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
 
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot. `budget` is what the plan may spend judging its overlays, and its stop flag is asked at every
-/// charge and once per mount point; a cut budget answers an invalid plan, never one with an overlay left unjudged.
+/// charge, once per mount point and once per unit; a cut budget answers an invalid plan, never one with an overlay left
+/// unjudged.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os,
                                            yuzu::shared::OverlayJudgeBudget& budget) {
     using yuzu::shared::MountEntry;
@@ -832,6 +833,8 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         return a->mount_point < b->mount_point;
     });
     for (const auto* e : kept) {
+        if (!budget.take(0)) // one stop poll per unit: each scans every mount point and network spelling
+            return VolumePlan{};
         Unit u;
         u.mount_point = e->mount_point;
         u.fstype = e->fstype;

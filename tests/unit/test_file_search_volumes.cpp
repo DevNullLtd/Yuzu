@@ -1025,6 +1025,16 @@ TEST_CASE("file_search volumes: a stop set while the plan is built gives an inva
     const VolumePlan third = build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls >= 3; });
     CHECK_FALSE(third.valid);
     CHECK(polls == 3);
+
+    // four mount points and then four units: a stop set at the second unit ends the plan there
+    polls = 0;
+    const VolumePlan unit = build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls >= 6; });
+    CHECK_FALSE(unit.valid);
+    CHECK(unit.units.empty());
+    CHECK(polls == 6);
+    polls = 0;
+    CHECK(build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls > 8; }).valid);
+    CHECK(polls == 8);
 }
 
 #if !defined(_WIN32)

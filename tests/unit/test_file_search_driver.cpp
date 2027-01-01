@@ -2220,18 +2220,23 @@ TEST_CASE("file_search driver: no mount table while the agent stops answers canc
     CHECK(rig.runner_calls == 0);
     CHECK_FALSE(rig.slot.load());
 
-    // a stop first seen while the plan is built (the second poll after the read) ends the slice the same way
+    // a stop first seen while the plan is built ends the slice the same way: at the mount point (the second poll
+    // after the read) and at the unit (the third)
     int polls = -1; // counts from the read on
     rig.b.read_mounts = [&](const std::string&) {
         polls = 0;
         return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
     };
-    rig.b.stop_requested = [&polls] { return polls >= 0 && ++polls > 1; };
-    const SliceResult planning = checked_slice(make_request(kCtl), rig.b);
-    CHECK(planning.status == Status::failed);
-    CHECK(planning.reason == "cancelled");
-    CHECK(rig.runner_calls == 0);
-    CHECK_FALSE(rig.slot.load());
+    for (const int running : {1, 2}) {
+        CAPTURE(running);
+        polls = -1;
+        rig.b.stop_requested = [&polls, running] { return polls >= 0 && ++polls > running; };
+        const SliceResult planning = checked_slice(make_request(kCtl), rig.b);
+        CHECK(planning.status == Status::failed);
+        CHECK(planning.reason == "cancelled");
+        CHECK(rig.runner_calls == 0);
+        CHECK_FALSE(rig.slot.load());
+    }
 }
 
 // ---- caps ----
