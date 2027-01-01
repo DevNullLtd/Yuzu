@@ -586,7 +586,7 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 192 -> 193 (the exact bytes of a stored outbound pack): GET /api/v1/outbound/packs/{id}/content is
 # one more v1-keyed `exception:#10490 revisit:2027-03-31` row. MCP has the two reads, not the bytes.
 # 193 -> 194 (import of a request pack): POST /api/v1/outbound/packs is one more v1-keyed
-# `exception:#10490 revisit:2027-03-31` row. MCP has no tool that imports a pack, and the route
+# `exception:#11339 revisit:2027-03-31` row. MCP has no tool that imports a pack, and the route
 # refuses an MCP token; an administrator's REST session or plain API token can import.
 BASELINE_UNTWINNED = 194
 
@@ -641,7 +641,7 @@ STRICT_EXCEPTION_PINS = {
     "get.api-v1-outbound-packs-param-content": (10490, "2027-03-31"),
     # The import of a request pack: REST only. MCP has no tool for it and the route refuses an
     # MCP token; an administrator's REST session or plain API token can import.
-    "post.api-v1-outbound-packs": (10490, "2027-03-31"),
+    "post.api-v1-outbound-packs": (11339, "2027-03-31"),
     # #5955: temporary owner-accepted UI-only fragments (Dashboard, webhooks, General, Access).
     "get.fragments-access-principals-detail": (5955, "2026-11-30"),
     "get.fragments-access-principals-list": (5955, "2026-11-30"),

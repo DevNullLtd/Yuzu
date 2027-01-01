@@ -840,6 +840,6 @@
     "capability_id": "post.api-v1-outbound-packs",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "exception:#10490 revisit:2027-03-31 REST only: MCP has no tool that imports a pack (ADR-1005 request pack import entry) and the route refuses an MCP token; an administrator's REST session or plain API token can import, and a program can hold one; MCP has list_outbound_packs and get_outbound_pack"
+    "status": "exception:#11339 revisit:2027-03-31 REST only: MCP has no tool that imports a pack (ADR-1005 request pack import entry) and the route refuses an MCP token; an administrator's REST session or plain API token can import, and a program can hold one; MCP has list_outbound_packs and get_outbound_pack"
   }
 ]

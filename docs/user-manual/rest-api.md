@@ -15287,7 +15287,7 @@ sha256sum servicenow_table-3.json
 Store a pack file for good. The body is the pack file, as raw bytes. Nothing is sent from it: a stored
 imported pack is a record, and no connection, send or replay preview uses it, so no connection accepts one of its
 definition ids. It is not removed by any route, and nothing in the product removes an imported version or raises the
-limit of 200. The route has no MCP twin: that is an exception recorded in the ADR-1005 ledger (#10490, revisit
+limit of 200. The route has no MCP twin: that is an exception recorded in the ADR-1005 ledger (#11339, revisit
 2027-03-31), with ADR-owner acceptance pending.
 
 **Who may call.** Every rule below applies. For a cookie session the server-wide same-site check runs first. The central MFA step-up check (`kRequired`, as for
