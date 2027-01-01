@@ -50,14 +50,17 @@ try {
   const url = 'http://127.0.0.1:' + server.address().port;
   const [submitter, observer] = await Promise.all([browser.newPage(), browser.newPage()]);
   await Promise.all([submitter.goto(url), observer.goto(url)]);
+  // A background tab may not get animation frames. Poll the event flags and DOM
+  // on a timer, and bring the submitting tab forward before the first click.
   for (const page of [submitter, observer])
-    await page.waitForFunction(() => window.streamReady === true);
+    await page.waitForFunction(() => window.streamReady === true, {polling: 50});
   assert.equal(streams.size, 2);
+  await submitter.bringToFront();
   await submitter.click('#send');
   await submitter.waitForFunction(() => document.querySelector('#echo-coverage').textContent.includes('partial'));
   emit('command-status', '<span id="status-badge" hx-swap-oob="outerHTML">DONE</span>'); // second endpoint
   for (const page of [submitter, observer]) {
-    await page.waitForFunction(() => document.querySelector('#status-badge').textContent === 'DONE');
+    await page.waitForFunction(() => document.querySelector('#status-badge').textContent === 'DONE', {polling: 50});
     assert.match(await page.$eval('#echo-live-coverage', el => el.textContent), /partial/);
   }
   assert.equal(await observer.$eval('#echo-coverage', el => el.textContent), '');
@@ -67,11 +70,11 @@ try {
 
   emit('output', '<tbody id="results-tbody" hx-swap-oob="innerHTML"><tr data-live-table-reset="true"><td>Waiting</td></tr></tbody>');
   for (const page of [submitter, observer])
-    await page.waitForFunction(() => document.querySelector('#echo-live-coverage').textContent === '');
+    await page.waitForFunction(() => document.querySelector('#echo-live-coverage').textContent === '', {polling: 50});
   assert.match(await submitter.$eval('#echo-coverage', el => el.textContent), /partial/);
   emit('output', echoOutput('row'));
   for (const page of [submitter, observer]) {
-    await page.waitForFunction(() => document.querySelector('#results-tbody').textContent.includes('late_value'));
+    await page.waitForFunction(() => document.querySelector('#results-tbody').textContent.includes('late_value'), {polling: 50});
     assert.deepEqual(await page.$$eval('#results-thead th', cells => cells.map(c => c.textContent)),
                      ['Agent', 'Waiting for schema...']);
   }
