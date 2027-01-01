@@ -796,16 +796,20 @@ this is the agent's side.
   with no rows. A change to the list takes effect at the device's next `protection` collection, not
   when the settings arrive.
 - **How a name matches.** Windows: the service name, not the display name, without regard to case.
-  Linux: the unit's own name as `systemctl list-units --type=service` prints it (`systemd-journald`,
-  say) or an alias of that unit, with or without `.service`: on Debian and Ubuntu the SSH server's
-  unit is `ssh.service`, and `sshd` reads its state while that unit is enabled. systemd holds the
-  alias only for an enabled unit, so list `ssh` where the server is started by `ssh.socket`. The
-  plugin asks `systemctl show` for the names of each watched unit. A name `systemctl` cannot be asked about (a space, `:` or `$`, a template
-  such as `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact
-  launchd label. The plugin lists only labels made of letters, digits, `-`, `_`, `.` and `@`, so a watched
-  name holding a space, `:` or `$` matches no listed job and reads `not_found`. The agent sees only
-  the launchd domain it runs in (as the packaged root daemon, the system domain: LaunchDaemons), so
-  a per-user LaunchAgent is not in that list and reads `not_found` even while it runs.
+  A watched service the agent may not query is left out of the enumeration, so the plugin opens each
+  listed name the enumeration lacks; one that cannot be read leaves the section unanswered rather
+  than `not_found`. Linux: the unit's own name as `systemctl list-units --type=service` prints it
+  (`systemd-journald`, say) or an alias of that unit, with or without `.service`: on Debian and
+  Ubuntu the SSH server's unit is `ssh.service`, and `sshd` reads its state while that unit is
+  enabled. A name ending in another unit type suffix (`.socket`, `.timer` and so on) is that unit
+  and is never completed with `.service`. systemd holds the alias only for an enabled unit, so list
+  `ssh` where the server is started by `ssh.socket`. The plugin asks `systemctl show` for the names
+  of each watched unit. A name `systemctl` cannot be asked about (a space or `$`, a template such as
+  `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact launchd
+  label. A loaded job whose label holds a space, `:` or `$` is listed when it is watched. The agent
+  sees only the launchd domain it runs in (as the packaged root daemon, the system domain:
+  LaunchDaemons), so a per-user LaunchAgent is not in that list and reads `not_found` even while it
+  runs.
 - **What the states mean.** `running`: on Windows and Linux the plugin's status field is exactly
   `running`; on macOS the job has a process id. On Linux that field is systemd's SUB state, so a
   finished oneshot unit (`active (exited)`) reads `stopped`. `stopped`: the service is listed and is
@@ -848,8 +852,9 @@ this is the agent's side.
   - A name is listed and the `services` switch is off: `disabled` with `switched_off`; the plugin is
     not loaded: `unavailable` with `agent:plugin_not_loaded`.
   - `unavailable` with `agent:rc=<n>`: the plugin's read failed. `systemctl` or `launchctl` could
-    not run or exited non-zero, its output was cut or could not be trusted (on Linux the alias read
-    included), or the Windows enumeration failed.
+    not run or exited non-zero, its output was cut or could not be trusted (a damaged row, and on
+    Linux the alias read, included), or on Windows the enumeration failed or a watched service could
+    not be read.
   - `constrained` with `services:row_cap`: more than 512 jobs on macOS. `constrained` with
     `agent:truncated`: the plugin's answer is over the agent's capture limit.
   - `unavailable` with `agent:result_undeclared` (the plugin declared no result),
