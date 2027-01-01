@@ -118,7 +118,8 @@ DERIVE = "VisibleSet derive_exec_visible(const auth::Session& sess)"
 SOURCES = "ExecVisibleSources exec_visible_sources()"
 CALLER = "DispatchCaller derive_dispatch_caller(const auth::Session& sess)"
 PROBE = "bool exec_visible_reads_available(const auth::Session& sess)"
-GATHER = "VisibleSet gather_exec_visible(const auth::Session& sess, const ExecVisibleSources& src)"
+GATHER = ("VisibleSet gather_exec_visible(const auth::Session& sess, const ExecVisibleSources& src, "
+          "bool* read_failed)")
 READS = ("bool exec_visible_reads_available(const auth::Session& sess, "
          "const ExecVisibleSources& src)")
 SERVICE = "if (!session->token_scope_service.empty()) {"
@@ -306,8 +307,8 @@ MUTATIONS = [
     ("d2-gather-one-return", F,
      before(GATHER, "facts.principal_is_engine =", "if (facts.elevated) return std::nullopt;")),
     ("d2-gather-global-pair", F,
-     replace(GATHER, 'check_permission(sess.username, "Execution", "Execute")',
-             'check_permission(sess.username, "Response", "Read")')),
+     replace(GATHER, 'check_permission_checked(sess.username, "Execution", "Execute")',
+             'check_permission_checked(sess.username, "Response", "Read")')),
     ("d2-gather-scoped-pair", F,
      replace(GATHER, 'visible_agents_for_permission(sess.username, "Execution", "Execute",',
              'visible_agents_for_permission(sess.username, "Execution", "Read",')),
