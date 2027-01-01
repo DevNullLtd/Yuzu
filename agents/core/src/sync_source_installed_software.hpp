@@ -403,6 +403,13 @@ YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Resu
 /// test_inventory_sync_action_table.cpp).
 inline constexpr std::size_t kInventoryCaptureCap = 3'670'016; // 3.5 MiB
 
+/// The most slices one component collection runs.
+inline constexpr std::size_t kComponentMaxSlices = 8;
+/// The most captured sweep text one component collection reads, and so the most its rows are parsed
+/// from: every slice's capture is cut at kInventoryCaptureCap.
+inline constexpr std::size_t kComponentPassCaptureBytes = kComponentMaxSlices * kInventoryCaptureCap;
+static_assert(kComponentPassCaptureBytes == 28 * 1024 * 1024);
+
 /// Origin-label prefix of a publisher the source does not declare (`via:<ecosystem>`). MUST equal
 /// the server's kOriginLabelPrefix (product_normalize.hpp), which treats it as "no vendor"; the
 /// test_inventory_sync and test_product_normalize cases pin both to "via:".

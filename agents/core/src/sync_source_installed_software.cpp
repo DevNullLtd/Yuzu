@@ -727,11 +727,13 @@ constexpr std::string_view kComponentSwitchPrefix = "components_";
 constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};
-// One collection is the slices of one pass, at most this many and this long, so a device's walk never
-// holds the sync thread past them: a slice is not started with less than one slice limit of the time
-// bound left. A pass still going at either bound ends unfinished.
-constexpr std::size_t kComponentMaxSlices = 8;
+// One collection is the slices of one pass, at most kComponentMaxSlices and this long, so a device's
+// walk never holds the sync thread past them: a slice is not started with less than one slice limit of
+// the time bound left. A pass still going at either bound ends unfinished.
 constexpr std::chrono::minutes kComponentPassWall{6};
+// The most parsed rows one collection holds before the planner cuts them to kV3MaxComponents: a
+// slice's parse keeps at most one row past that cap.
+static_assert(kComponentMaxSlices * (kV3MaxComponents + 1) == 160'008);
 struct ComponentKind {
     std::string_view kind;
     std::string_view action;

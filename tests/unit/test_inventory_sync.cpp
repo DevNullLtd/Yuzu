@@ -8735,3 +8735,23 @@ TEST_CASE("component facet: a refused slice and a busy slice each bump their own
                       {"yuzu.sync.installed_software.components_refused_slices_total", "2"},
                       {"yuzu.sync.installed_software.components_busy_slices_total", "1"}});
 }
+
+TEST_CASE("component facet: eight full slices never read more captured text than the pass bound",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    for (std::size_t n = 1; n <= yuzu::agent::kComponentMaxSlices + 1; ++n) {
+        auto step = slice_step({"java", "j" + std::to_string(n) + ".jar"}, "cc1.S" + std::to_string(n) + ".T", n);
+        // filled to just under the per-call cap, by a row the collector counts and drops
+        step.text += "gap|fixture|" + std::string(yuzu::agent::kInventoryCaptureCap - step.text.size() - 256, 'x') + "\n";
+        g_comp.script.push_back(std::move(step));
+    }
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == static_cast<int>(yuzu::agent::kComponentMaxSlices)); // the ninth is never asked for
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->comps.size() == yuzu::agent::kComponentMaxSlices);
+    const auto read = std::stoull(run.comp->bytes_read);
+    CHECK(read <= yuzu::agent::kComponentPassCaptureBytes);
+    CHECK(read > yuzu::agent::kComponentPassCaptureBytes - yuzu::agent::kComponentMaxSlices * 512); // they were full
+}
