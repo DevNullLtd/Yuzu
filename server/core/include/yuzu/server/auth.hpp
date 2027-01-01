@@ -875,7 +875,8 @@ public:
     /// deployment still mints `user` unconditionally (thin-slice-compatible).
     /// The session's `auth_source` is `"saml"`. `last_activity_at` is stamped
     /// per the standing invariant: any new session-creation site MUST stamp it
-    /// or the idle-eviction gate will instantly expire the session (see `Session::last_activity_at`, auth_types.hpp).
+    /// or the idle-eviction gate will instantly expire the session
+    /// (see `Session::last_activity_at`, auth_types.hpp).
     ///
     /// ADR-2001 PR4a — the session's STABLE `username` (authorization
     /// principal) is `saml::saml_principal_id(entity_id, name_id)`
