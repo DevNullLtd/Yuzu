@@ -1392,6 +1392,22 @@ TEST_CASE("FileSearchJobStore: a full device is searched to the end and remember
         CHECK(device(fx, "j1", state).row_capped);
         CHECK(match_count(fx, "j1", state) == "50");
     }
+
+    // What the device says it covered is kept as reported, whether or not rows were dropped.
+    create(fx, "j2", {"over", "under"});
+    for (const char* agent : {"over", "under"}) {
+        REQUIRE(claim(fx, "j2", agent, 0, std::string("y-") + agent).has_value());
+        auto update = answer("done");
+        update.coverage = "partial";
+        const auto stored = fx.store().record_answer(
+            "j2", agent, std::string("y-") + agent, update,
+            numbered("match|", agent == std::string_view("over") ? 51 : 1), 1900);
+        REQUIRE(stored.applied);
+    }
+    CHECK(device(fx, "j2", "over").row_capped);
+    CHECK_FALSE(device(fx, "j2", "under").row_capped);
+    CHECK(device(fx, "j2", "over").coverage == "partial");
+    CHECK(device(fx, "j2", "under").coverage == "partial");
 }
 
 TEST_CASE("FileSearchJobStore: a failure between two writes undoes them all",
