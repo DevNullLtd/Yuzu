@@ -144,7 +144,8 @@ std::string hex_of(std::string_view bytes) {
 }
 
 /// A pack of two definitions (a mutation with a receiver dedup guarantee, and a read). `shape`
-/// changes a number inside it, so two shapes of one name and version are different bytes.
+/// changes a number inside it, so two shapes of one name and version are different bytes. It states
+/// the lowest registry version the parser accepts, which is not kOutboundRegistryVersion.
 std::string pack_text(const std::string& name, std::uint32_t version, int shape = 200) {
     std::string text = R"json({
   "pack_format": 1, "registry_version": @REGISTRY@, "name": "@NAME@", "version": @VERSION@,
@@ -165,7 +166,7 @@ std::string pack_text(const std::string& name, std::uint32_t version, int shape 
         REQUIRE(at != std::string::npos);
         text.replace(at, key.size(), value);
     };
-    put("@REGISTRY@", std::to_string(kOutboundRegistryVersion));
+    put("@REGISTRY@", std::to_string(kMinOutboundRegistryVersion));
     put("@NAME@", name);
     put("@VERSION@", std::to_string(version));
     put("@SHAPE@", std::to_string(shape));
@@ -448,7 +449,8 @@ TEST_CASE("pack store[pg]: a new version is stored once with every column and it
     CHECK(col("name") == "example_api");
     CHECK(col("version") == "3");
     CHECK(col("encode(digest, 'hex')") == hex_of(bytes));
-    CHECK(col("registry_version") == std::to_string(kOutboundRegistryVersion));
+    STATIC_REQUIRE(kMinOutboundRegistryVersion != kOutboundRegistryVersion);
+    CHECK(col("registry_version") == std::to_string(kMinOutboundRegistryVersion));
     CHECK(col("source") == "shipped");
     CHECK(col("pack_format") == "1");
     CHECK(col("source_ref") == "example-api.json");
@@ -1907,7 +1909,8 @@ namespace {
 
 using json = nlohmann::json;
 
-/// An INSERT of a row of source `imported`; `recorded_at` is an SQL expression.
+/// An INSERT of a row of source `imported`; `recorded_at` is an SQL expression. The row states the
+/// registry version of pack_text.
 std::string insert_imported_sql(const std::string& name, std::uint32_t version,
                                 const std::string& content_expr, const std::string& source_ref,
                                 const std::string& recorded_by,
@@ -1916,7 +1919,7 @@ std::string insert_imported_sql(const std::string& name, std::uint32_t version,
            ".pack (name, version, pack_format, registry_version, digest, content, source, "
            "source_ref, recorded_by, recorded_build, recorded_at) VALUES (" +
            quote(name) + ", " + std::to_string(version) + ", 1, " +
-           std::to_string(kOutboundRegistryVersion) + ", sha256(" + content_expr + "), " +
+           std::to_string(kMinOutboundRegistryVersion) + ", sha256(" + content_expr + "), " +
            content_expr + ", 'imported', " + quote(source_ref) + ", " + quote(recorded_by) +
            ", 'test-build', " + recorded_at + ")";
 }
@@ -2012,7 +2015,7 @@ TEST_CASE("pack store[pg]: a recorded pack is listed and opened with every colum
     CHECK(first.name == "example_api");
     CHECK(first.version == 3);
     CHECK(first.pack_format == 1);
-    CHECK(first.registry_version == kOutboundRegistryVersion);
+    CHECK(first.registry_version == kMinOutboundRegistryVersion);
     CHECK(first.digest == hex_of(bytes));
     CHECK(first.size_bytes == static_cast<std::int64_t>(bytes.size()));
     CHECK(first.definition_count == 2);

@@ -491,6 +491,10 @@ MUTANTS = [
     ("34-registry-version-is-the-pack-version", ("store",), T_COLUMNS, [
         (STORE_CPP, replace_once("std::to_string(pack->registry_version())",
                                  "std::to_string(pack->version())"))]),
+    # 34c the registry version stored is the highest one the parser accepts, not the pack's
+    ("34c-registry-version-is-the-constant", ("store",), T_COLUMNS, [
+        (STORE_CPP, replace_once("std::to_string(pack->registry_version())",
+                                 "std::to_string(kOutboundRegistryVersion)"))]),
     # 34b the pack format stored is not the one the pack has
     ("34b-pack-format-is-stored-as-two", ("store",), T_COLUMNS, [
         (STORE_CPP, replace_once("std::to_string(kPackFormatVersion)", '"2"'))]),

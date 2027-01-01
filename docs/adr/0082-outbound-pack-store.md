@@ -96,9 +96,11 @@ that reads it. It claims no control: the store is a record, not an integrity con
    the error log line, the gauge, and the sample alert if an operator loads it; how long the
    log is kept is the operator's choice. A later feature that sends from a stored version must
    check that version when it uses it, refuse a bad one, and decide whether that refusal is audited.
-   The parser accepts exactly one registry version, so after `kOutboundRegistryVersion` is raised
-   it refuses a stored version that states another one. A later feature that parses a stored
-   version must expect that, and an imported pack then needs a new version to be accepted.
+   The parser accepts registry versions 6 and 7 (`kMinOutboundRegistryVersion` to
+   `kOutboundRegistryVersion`), so it refuses a stored version that states a number outside that
+   range, and raising the minimum refuses more of them. A later feature that parses a stored
+   version must expect that, and an imported pack that states a refused number must be revised and
+   stored as a new pack version.
 7. **Provenance means "first recorded by this database".** `recorded_at` and `recorded_build` say
    when and by which build this database first stored the version. A version that this database
    does not hold is stored at the next start, with that start's time and build. For a shipped row
@@ -192,7 +194,7 @@ except the three below.
   ADR-1005 ledger (#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
 - **A version that cannot be read as a pack is shown, not hidden.** When the pack parser refuses the stored
   bytes, the answer is `200` with `readable` false, the parser's fault and the definition rows as stored. A
-  version recorded for an older registry version reads that way once the server's registry version is higher
+  version that states a registry version below the lowest one that the server accepts reads that way
   (`registry_version_too_old`), as decision 6 says a reader of stored versions must expect; none of its name, version,
   pack format, registry version or definition rows is compared then. When the bytes do not match the stored digest, or the pack parses and
   its name, version, pack format or registry version differ from the stored columns, or its definitions differ

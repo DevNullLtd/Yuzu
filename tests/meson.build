@@ -2461,6 +2461,7 @@ if build_server
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)

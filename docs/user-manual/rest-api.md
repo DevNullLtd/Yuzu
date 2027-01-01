@@ -15183,8 +15183,8 @@ One stored version, with the fields of a list entry and:
 `path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
 the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
 is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
-`path` and `variables` are `null`. A version recorded for an older registry version reads that way once the
-server's registry version is higher (`fault.code` `registry_version_too_old`); that is expected, and none of its
+`path` and `variables` are `null`. A version that states a registry version below the lowest
+one that the server accepts reads that way (`fault.code` `registry_version_too_old`); that is expected, and none of its
 name, version, pack format, registry version or definition rows is compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
 The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
 version, pack format or registry version differ from the stored columns, or its definitions differ from the stored

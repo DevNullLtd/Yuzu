@@ -161,11 +161,12 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
         out.body_bytes = static_cast<std::int32_t>(rendered->body.size());
     }
 
-    // 7. Digests.
+    // 7. Digests. The registry version is the one the pack states, so a caller key is judged by the
+    // pack and the values, whatever the highest version this server reads.
     const auto ns = namespace_key(request.submitter, request.connection_id, request.definition_id);
     const auto payload = payload_digest(
         out.pack->name(), out.pack->version(), out.pack->digest(), request.definition_id,
-        request.connection_id, kOutboundRegistryVersion, *variables,
+        request.connection_id, out.pack->registry_version(), *variables,
         request.ordering_key ? std::optional<std::string_view>{*request.ordering_key}
                              : std::nullopt);
     if (!ns || !payload)
