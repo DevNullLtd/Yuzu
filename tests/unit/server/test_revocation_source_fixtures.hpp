@@ -6,6 +6,7 @@
 /// registration-body builders.
 
 #include "revocation_source_service.hpp"
+#include "server_own_addresses.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -18,10 +19,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
-#include <expected>
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -101,7 +102,7 @@ inline constexpr const char* kOwnAddress = "10.9.9.9";
 /// Knobs of the fake environment beyond the DNS table and own addresses.
 struct FakeEnvOptions {
     std::vector<std::string> own{kOwnAddress};
-    bool own_fails{false};                       ///< interface enumeration fails (an error)
+    bool own_fails{false};                       ///< the own addresses cannot be determined (nullopt)
     std::set<std::string> dns_unavailable;       ///< hosts whose lookup times out
     std::set<std::string> dns_busy;              ///< hosts whose lookup is refused: pool at its cap
     std::vector<yuzu::server::oidc::egress::Nat64Prefix> nat64;
@@ -126,13 +127,18 @@ fake_env(std::map<std::string, std::vector<std::string>> dns = {}, FakeEnvOption
             return {EgressEnv::ResolveStatus::kNotFound, {}};
         return {EgressEnv::ResolveStatus::kOk, it->second};
     };
-    env.local_addresses = [own = opt.own, fails = opt.own_fails, calls = opt.own_calls](
-                              std::chrono::milliseconds)
-        -> std::expected<std::vector<std::string>, EgressEnv::OwnAddressesError> {
+    std::set<yuzu::server::net::IpAddr> own;
+    for (const auto& text : opt.own) {
+        const auto parsed = yuzu::server::net::parse_ip_addr(text);
+        REQUIRE(parsed.has_value());
+        own.insert(*parsed);
+    }
+    env.local_addresses = [own = std::move(own), fails = opt.own_fails, calls = opt.own_calls]()
+        -> std::optional<std::set<yuzu::server::net::IpAddr>> {
         if (calls)
             ++*calls;
         if (fails)
-            return std::unexpected(EgressEnv::OwnAddressesError::kUnavailable);
+            return std::nullopt;
         return own;
     };
     env.nat64_prefixes = opt.nat64;
