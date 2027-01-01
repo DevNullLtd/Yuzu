@@ -16529,28 +16529,41 @@ private:
     /// request to hand `require_permission`): the same answer that gate gives while RBAC enforcement
     /// is on, off, or the session is elevated, an engine principal, a tiered MCP token or
     /// service-scoped. The ordering is `software_sync::fleet_admin_answer`'s (pure, unit-tested); this
-    /// only supplies the store reads. The Runner ANDs it with its own unfiltered-Execution:Execute
+    /// only supplies the store reads. A caller ANDs it with its own unfiltered-Execution:Execute
     /// check; both together are "fleet administrator", the only callers who may name the whole fleet.
-    /// Anything that cannot be determined is false.
-    [[nodiscard]] bool software_sync_fleet_admin(const auth::Session& sess) {
+    /// nullopt: a grant read the answer needed could not be made.
+    [[nodiscard]] std::optional<bool> fleet_admin_grant(const auth::Session& sess) {
         yuzu::server::software_sync::FleetAdminFacts facts;
+        bool unreadable = false;
         facts.service_scoped = !sess.token_scope_service.empty();
         facts.elevated = auth::is_elevated(sess);
         facts.engine = sess.is_engine();
         facts.mcp_tier = sess.mcp_tier;
         facts.engine_grant = [&] {
-            return engine_grant_checked(rbac_store_.get(), sess.username, "ManagementGroup", "Write")
-                .value_or(false);
+            const auto granted =
+                engine_grant_checked(rbac_store_.get(), sess.username, "ManagementGroup", "Write");
+            unreadable = !granted.has_value();
+            return granted.value_or(false);
         };
         facts.rbac_grant = [&]() -> std::optional<bool> {
             if (!rbac_store_ || !rbac_enforcement_in_effect(rbac_store_.get()))
                 return std::nullopt;
-            return rbac_store_->check_permission_checked(sess.username, "ManagementGroup", "Write")
-                .value_or(false);
+            const auto granted = rbac_store_->check_permission_checked(sess.username,
+                                                                      "ManagementGroup", "Write");
+            unreadable = !granted.has_value();
+            return granted.value_or(false);
         };
         // RBAC enforcement off: the legacy rule, a write needs the administrator role.
         facts.legacy_admin = auth::effective_role(sess) == auth::Role::admin;
-        return yuzu::server::software_sync::fleet_admin_answer(facts);
+        const bool admin = yuzu::server::software_sync::fleet_admin_answer(facts);
+        if (!admin && unreadable)
+            return std::nullopt;
+        return admin;
+    }
+
+    /// The sync Runner's answer: anything that cannot be determined is false.
+    [[nodiscard]] bool software_sync_fleet_admin(const auth::Session& sess) {
+        return fleet_admin_grant(sess).value_or(false);
     }
 
     /// #2673: sweep audit rows awaiting a write. Touched only by the maintenance thread.
