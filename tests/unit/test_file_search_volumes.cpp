@@ -556,6 +556,28 @@ TEST_CASE("file_search volumes: with no verified pair the data tree leaves out t
     CHECK(full_tree.respelled.empty());
 }
 
+TEST_CASE("file_search volumes: a mount under /System/Volumes is not left out of the Data tree by its Data spelling",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/System/Volumes/disk", "exfat", "9:9", "/", "/dev/disk9s1").add("/mnt/disk", "exfat", "9:8", "/", "/dev/disk8s1");
+    for (const auto& table : tables_of(m, data, Os::macos)) {
+        const Unit tree = unit_at(build_plan(table, data, Os::macos), data);
+        CHECK(std::ranges::count(tree.prune, data + "/mnt/disk") == 1); // the rule the exception is from
+        CHECK(std::ranges::count(tree.prune, data + "/System/Volumes/disk") == 0);
+    }
+}
+
+TEST_CASE("file_search volumes: a share differing only in case from a local mount is not a case twin",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "nfs4", "0:9", "/", "server:/x");
+    // a third spelling of the name is still the local mount (no twin decides by bytes), and behind the share
+    const VolumePlan p = build_plan(m.table(), "/volumes/Nas", Os::macos);
+    CHECK(p.units.empty());
+    CHECK(reason_at(p, "/Volumes/nas") == fsr::Reason::behind_network_mount);
+}
+
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();
