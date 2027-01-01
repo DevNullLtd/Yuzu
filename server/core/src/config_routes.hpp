@@ -54,7 +54,7 @@
 #include "config_write.hpp" // Backing: what the shared core reads and writes
 #include "mfa_step_up.hpp"   // StepUpFn
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 
 #include <httplib.h>

@@ -15,6 +15,7 @@
  */
 
 #include "audit_store.hpp"
+#include <yuzu/server/auth.hpp>
 #include "engine_principal_store.hpp"
 #include "file_retrieval_routes.hpp"
 #include "pg/pg_pool.hpp"

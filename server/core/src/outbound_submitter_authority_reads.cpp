@@ -1,4 +1,5 @@
 #include "outbound_submitter_authority_reads.hpp"
+#include <yuzu/server/auth.hpp>
 
 #include <optional>
 #include <string>

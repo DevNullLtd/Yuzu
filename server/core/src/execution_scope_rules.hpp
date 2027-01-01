@@ -4,7 +4,7 @@
 #include "dispatch_caller.hpp" // stamp_record_owner writes DispatchCaller::record_owner
 #include "execution_tracker.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <cstddef>
 #include <string>

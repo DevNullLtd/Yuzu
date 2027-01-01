@@ -10,6 +10,7 @@
  */
 
 #include "test_auth_db_pg_helper.hpp"
+#include <yuzu/server/auth.hpp>
 #include "test_execution_owner_engine.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_principal_lock_gate.hpp"

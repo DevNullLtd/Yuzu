@@ -5,7 +5,7 @@
 #include "pbkdf2_budget.hpp"
 #include <thread>
 #include <algorithm>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp> // AuthDBError (the refund test seam)
 
 #include "analytics_event.hpp"
@@ -44,6 +44,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

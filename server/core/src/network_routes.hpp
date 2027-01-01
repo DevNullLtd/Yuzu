@@ -16,7 +16,7 @@
 /// fragments gate on GuaranteedState:Read (same securable as the Guardian/DEX
 /// read surface — a dedicated Network:Read perm is deferred).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "discovered_devices_model.hpp" // DiscoveredDevicesReadFn: the discovery read seam
 #include "network_api.hpp" // ADR-0031 WS-A4: the public in-process /network API seam

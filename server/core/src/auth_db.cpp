@@ -30,6 +30,7 @@
 #include "totp.hpp"
 
 #include <yuzu/log_token.hpp> // log_key_token: IdP-controlled principal in log lines
+#include <yuzu/server/auth.hpp>
 
 #include <spdlog/spdlog.h>
 

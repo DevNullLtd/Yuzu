@@ -621,7 +621,9 @@ TEST_CASE("REST offload-targets: create refuses a link-local / metadata destinat
           "destination_refused audit row",
           "[rest][offload][pg][security]") {
     OffloadHarness h;
-    for (const char* url : {"http://169.254.169.254/latest", "http://2852039166/x", "http://0/x"}) {
+    for (const char* url : {"http://169.254.169.254/latest", "http://2852039166/x", "http://0/x",
+                            "http://192.0.0.192/x", "http://[fd00:ec2::1]/x",
+                            "http://[fd20:ce::254]/x", "http://[fd00:c1::a9fe:a9fe]/x"}) {
         h.audit_log.clear();
         nlohmann::json body = {{"name", "siem"}, {"url", url}, {"batch_size", 1}};
         auto res = h.sink.Post("/api/v1/offload-targets", body.dump());

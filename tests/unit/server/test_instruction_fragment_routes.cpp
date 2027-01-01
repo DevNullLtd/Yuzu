@@ -17,7 +17,7 @@
 
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "../test_helpers.hpp"
 

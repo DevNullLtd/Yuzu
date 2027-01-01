@@ -69,7 +69,7 @@
 /// the list fragment to the same "Not available" HTML — not distinguished,
 /// matching the original inline code exactly.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 
