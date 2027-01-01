@@ -152,7 +152,7 @@ struct MembersPageSql {
 /// Row metadata for a result set (members live in a separate table).
 struct ResultSet {
     std::string id;              // "rs_<time-hex><rand-hex>", lexically sortable
-    std::string name;            // operator alias, unique per owner; may be empty
+    std::string name;            // optional owner-scoped alias, may repeat
     std::string owner_principal; // result sets are per-operator
     int64_t created_at{0};       // epoch seconds
     int64_t ttl_at{0};           // epoch seconds; GC'd when now > ttl_at AND !pinned
@@ -220,8 +220,11 @@ enum class ResultSetError {
     Pinned,
     TooManyMembers,
     DbError,
-    /// A parent intersection refused a collation mismatch, unknown actual version or invalid index.
-    OrderingUnavailable,
+    /// Distinct causes for the audit trail, all reported as RESULT_SET_ORDERING_UNAVAILABLE.
+    CollationMismatch,
+    CollationVersionUnknown,
+    InvalidParentIndex,
+    ParentCoverageMismatch,
     /// The PostgreSQL role lacks a privilege needed to read collation facts (SQLSTATE 42501).
     CatalogPermissionDenied,
     /// The set exists and is owned, but is still `pending`: it has no membership yet, and may
@@ -233,6 +236,12 @@ enum class ResultSetError {
 };
 
 const char* to_string(ResultSetError e);
+
+/// Closed audit vocabulary for inventory parent refusals. An empty cause means
+/// the error belongs to a different response path.
+[[nodiscard]] std::string_view parent_ordering_cause(ResultSetError error) noexcept;
+inline constexpr auto kParentOrderingRemediation =
+    "check database collation and parent membership, then retry only after repair";
 
 /// Parameters for creating a result set. `members` (for sync create) and
 /// `execution_id` (for async create) are supplied to the respective methods.
@@ -386,7 +395,7 @@ public:
     /// Failed respectively. Only a materialized parent can narrow scoped candidates.
     /// The caller separates matched members from evidence used only for completeness.
     /// One read-only snapshot covers the collation check, indexed pages and an independent
-    /// bytewise check of the exact intersection for nonempty candidate sets. OrderingUnavailable
+    /// bytewise check of the exact intersection for nonempty candidate sets. RESULT_SET_ORDERING_UNAVAILABLE
     /// reports a refused ordering check, invalid ID or coverage disagreement. A catalog permission
     /// error returns CatalogPermissionDenied. Other SQL errors return DbError. No partial results.
     std::expected<std::vector<std::string>, ResultSetError>

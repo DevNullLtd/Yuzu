@@ -68,6 +68,21 @@ ResultSetStatus result_set_status_from(std::string_view s) {
     return ResultSetStatus::Materialized;
 }
 
+std::string_view parent_ordering_cause(ResultSetError error) noexcept {
+    switch (error) {
+    case ResultSetError::CollationMismatch:
+        return "version_mismatch";
+    case ResultSetError::CollationVersionUnknown:
+        return "version_unavailable";
+    case ResultSetError::InvalidParentIndex:
+        return "invalid_index";
+    case ResultSetError::ParentCoverageMismatch:
+        return "coverage_mismatch";
+    default:
+        return {};
+    }
+}
+
 const char* to_string(ResultSetError e) {
     switch (e) {
     case ResultSetError::NotFound:
@@ -84,7 +99,10 @@ const char* to_string(ResultSetError e) {
         return "RESULT_SET_TOO_MANY_MEMBERS";
     case ResultSetError::CatalogPermissionDenied:
         return "RESULT_SET_CATALOG_PERMISSION_DENIED";
-    case ResultSetError::OrderingUnavailable:
+    case ResultSetError::CollationMismatch:
+    case ResultSetError::CollationVersionUnknown:
+    case ResultSetError::InvalidParentIndex:
+    case ResultSetError::ParentCoverageMismatch:
         return "RESULT_SET_ORDERING_UNAVAILABLE";
     case ResultSetError::DbError:
         return "RESULT_SET_DB_ERROR";
@@ -648,7 +666,7 @@ ResultSetStore::matching_parent_members(const std::string& id, const std::string
         }
         // Check the same database and B-tree schema that will produce these durable members.
         // A separate lease could check another host after failover.
-        const auto facts = pg::read_collation_facts(conn, "result_set_store");
+        const auto facts = pg::read_collation_facts(conn, kStoreName);
         if (!facts) {
             spdlog::error("ResultSetStore: parent intersection collation query failed: {}",
                           facts.error().message);
@@ -659,11 +677,16 @@ ResultSetStore::matching_parent_members(const std::string& id, const std::string
         const auto ordering = pg::decide_collation_verdict(*facts);
         if (ordering == pg::CollationVerdict::Mismatch ||
             ordering == pg::CollationVerdict::Unreadable) {
-            const char* reason = facts->invalid_index ? "invalid result-set index"
-                                 : !facts->actual     ? "actual version unavailable"
-                                                      : "version mismatch";
-            spdlog::warn("ResultSetStore: parent intersection refused: {}", reason);
-            failure = ResultSetError::OrderingUnavailable;
+            if (facts->invalid_index) {
+                failure = ResultSetError::InvalidParentIndex;
+                spdlog::warn("ResultSetStore: parent intersection refused: invalid result-set index");
+            } else if (!facts->actual) {
+                failure = ResultSetError::CollationVersionUnknown;
+                spdlog::warn("ResultSetStore: parent intersection refused: actual version unavailable");
+            } else {
+                failure = ResultSetError::CollationMismatch;
+                spdlog::warn("ResultSetStore: parent intersection refused: version mismatch");
+            }
             return false;
         }
         // The producer's earlier ownership check predates the inventory read. Bind
@@ -691,7 +714,7 @@ ResultSetStore::matching_parent_members(const std::string& id, const std::string
 
         const auto inconsistent = [&failure]() {
             spdlog::warn("ResultSetStore: parent intersection refused: inconsistent membership coverage");
-            failure = ResultSetError::OrderingUnavailable;
+            failure = ResultSetError::ParentCoverageMismatch;
             return false;
         };
         // pg::to_text_array drops embedded NULs. Reject them before either read so

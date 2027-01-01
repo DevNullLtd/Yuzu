@@ -135,8 +135,9 @@ The verification query may scan the entire membership table. It requires no new 
 and leaves public member cursors unchanged. Server memory holds the bounded candidates,
 their matches, one page and the verification data, independently of the parent size.
 
-Missing, repeated or unexpected IDs produce `OrderingUnavailable` and the audit reason
-`ordering_unavailable`. The producer also rejects an empty candidate ID or one containing
+Missing, repeated or unexpected IDs produce `ParentCoverageMismatch` in the store.
+REST and MCP report `RESULT_SET_ORDERING_UNAVAILABLE` without a timed retry.
+The audit reason is `ordering_unavailable` with `cause=coverage_mismatch`. The producer also rejects an empty candidate ID or one containing
 a NUL byte. If a page or the verification query fails, the store returns `DbError`.
 The producer audits these failures and catalog SQL errors as `store_degraded`.
 A catalog permission denial (SQLSTATE 42501) requires operator repair and supplies no retry hint. Both producers discard accumulated matches

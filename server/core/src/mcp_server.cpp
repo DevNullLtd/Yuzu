@@ -1,6 +1,5 @@
 #include "mcp_server.hpp"
 
-#include "device_ci_read_gate.hpp"
 #include "http_route_sink.hpp" // HttpRouteSink / HttplibRouteSink — #2542 PR-6 seam migration
 #include "mcp_server_testonly.hpp" // decls for the tool_*_for_test() defs below
 #include "approver_assurance.hpp" // #6061: approve/reject are human-session acts (typed refusal)
@@ -1900,7 +1899,7 @@ static const ToolDef kTools[] = {
      "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
      "set is partial and a NOT scope over it is refused. A failed collation check or a difference "
      "between indexed and bytewise parent membership returns "
-     "RESULT_SET_ORDERING_UNAVAILABLE (60000 ms retry hint); a failed catalog, page or verification read "
+     "RESULT_SET_ORDERING_UNAVAILABLE (check index maintenance, no retry hint); a failed catalog, page or verification read "
      "returns RESULT_SET_STORE_UNAVAILABLE (5000 ms), except catalog permission denial "
      "(RESULT_SET_CATALOG_PERMISSION_DENIED, no retry hint). REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query."
@@ -21077,15 +21076,19 @@ McpServer::HandlerFn McpServer::build_handler(
                                          -1, {}, audited), "application/json"); // retry-hint-exempt: the PostgreSQL role needs an operator grant
                             return;
                         }
-                        if (matched.error() == ResultSetError::OrderingUnavailable) {
+                        if (const auto cause = parent_ordering_cause(matched.error());
+                            !cause.empty()) {
+                            if (metrics)
+                                metrics->counter("yuzu_server_result_set_ordering_refused_total")
+                                    .increment();
                             const bool audited = yuzu::server::detail::try_persist_audit(
                                 audit_fn, req, "result_set.create", "failure", "ResultSet", "",
-                                "reason=ordering_unavailable source_kind=inventory_query");
+                                std::format("reason=ordering_unavailable source_kind=inventory_query "
+                                            "cause={}", cause));
                             res.set_content(
                                 a4_error(kInternalError, to_string(matched.error()),
-                                         "check database collation health and retry after repair",
-                                         device_ci_read_gate::kOrderingRetryAfterMs, {}, audited),
-                                "application/json");
+                                         kParentOrderingRemediation, -1, {}, audited),
+                                "application/json"); // retry-hint-exempt: requires operator investigation
                             return;
                         }
                         const bool audit_ok = yuzu::server::detail::try_persist_audit(

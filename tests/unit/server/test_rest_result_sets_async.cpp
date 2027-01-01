@@ -4567,17 +4567,20 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
                  Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
     CAPTURE(fault);
+    std::string cause;
     if (fault == Fault::MissingPayload)
         yuzu::test::lose_inventory_payload(db.dsn());
     else if (fault == Fault::Vanished)
         yuzu::test::hide_parent_in_paging_snapshot(db.dsn());
     else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
-    else if (fault == Fault::SilentOmission)
+    else if (fault == Fault::SilentOmission) {
         yuzu::test::hide_indexed_parent_members(db.dsn());
-    else if (fault == Fault::StaleOrdering)
-        yuzu::test::seed_stale_result_set_collation(db.dsn());
-    else
+        cause = "coverage_mismatch";
+    } else if (fault == Fault::StaleOrdering) {
+        const auto reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
+        cause = reason == "version mismatch" ? "version_mismatch" : "version_unavailable";
+    } else
         yuzu::test::fail_on_second_result_page(db.dsn());
 
     if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
@@ -4588,6 +4591,8 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     request["parent_id"] = parent;
     const auto body = h.post("/api/v1/result-sets/from-inventory-query", request.dump(), status);
     REQUIRE(status == (fault == Fault::Vanished ? 404 : 503));
+    CHECK(h.metrics.counter("yuzu_server_result_set_ordering_refused_total").value() ==
+          (cause.empty() ? 0.0 : 1.0));
     if (fault == Fault::Vanished) {
         CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
         REQUIRE_FALSE(h.audits.empty());
@@ -4608,9 +4613,13 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
-        CHECK(body["error"]["retry_after_ms"] == 60000);
+        const auto& detail = body["error"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "check database collation and parent membership, then retry only after repair");
+        const auto expected = "reason=ordering_unavailable source_kind=inventory_query cause=" + cause;
         REQUIRE_FALSE(h.audits.empty());
-        CHECK(h.audits.back().detail == "reason=ordering_unavailable source_kind=inventory_query");
+        CHECK(h.audits.back().detail == expected);
     } else {
         CHECK(body["error"]["message"].get<std::string>().find("parent set's members") !=
               std::string::npos);

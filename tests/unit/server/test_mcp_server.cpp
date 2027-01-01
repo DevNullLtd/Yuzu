@@ -54356,20 +54356,25 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
                  Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
     CAPTURE(fault);
+    std::string cause;
     if (fault == Fault::MissingPayload)
         yuzu::test::lose_inventory_payload(store.dsn());
     else if (fault == Fault::Vanished)
         yuzu::test::hide_parent_in_paging_snapshot(store.dsn());
     else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
-    else if (fault == Fault::SilentOmission)
+    else if (fault == Fault::SilentOmission) {
         yuzu::test::hide_indexed_parent_members(store.dsn());
-    else if (fault == Fault::StaleOrdering)
-        yuzu::test::seed_stale_result_set_collation(store.dsn());
-    else
+        cause = "coverage_mismatch";
+    } else if (fault == Fault::StaleOrdering) {
+        const auto reason = yuzu::test::seed_stale_result_set_collation(store.dsn());
+        cause = reason == "version mismatch" ? "version_mismatch" : "version_unavailable";
+    } else
         yuzu::test::fail_on_second_result_page(store.dsn());
 
+    yuzu::MetricsRegistry metrics;
     McpTestServer ts;
+    ts.metrics_for_test = &metrics;
     ts.result_set_store_for_test = store.get();
     ts.inventory_store_for_test = &inventory;
     if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
@@ -54382,6 +54387,8 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body);
     CHECK(body["error"]["code"] == (fault == Fault::Vanished ? kInvalidParams : kInternalError));
+    CHECK(metrics.counter("yuzu_server_result_set_ordering_refused_total").value() ==
+          (cause.empty() ? 0.0 : 1.0));
     if (fault == Fault::Vanished) {
         CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
         const auto denials = mcp_audit_details(ts, "result_set.access|denied");
@@ -54401,9 +54408,13 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
-        CHECK(body["error"]["data"]["retry_after_ms"] == 60000);
+        const auto& detail = body["error"]["data"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "check database collation and parent membership, then retry only after repair");
+        const auto expected = "reason=ordering_unavailable source_kind=inventory_query cause=" + cause;
         CHECK(mcp_audit_details(ts, "result_set.create|failure") ==
-              std::vector<std::string>{"reason=ordering_unavailable source_kind=inventory_query"});
+              std::vector<std::string>{expected});
     } else {
         CHECK(body["error"]["message"].get<std::string>().find("parent set's members") !=
               std::string::npos);

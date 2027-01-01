@@ -1529,13 +1529,13 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         )sql");
         const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
     }
     SECTION("a false empty page is independently checked") {
         yuzu::test::hide_indexed_parent_members(db.dsn());
         const auto intersection = store.matching_parent_members(parent->id, "alice", {"device-0000"});
         REQUIRE_FALSE(intersection);
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
     }
     SECTION("an empty candidate filter and a genuine miss both succeed") {
         for (const auto& filter : {std::unordered_set<std::string>{},
@@ -1556,7 +1556,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         )sql");
         const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
     }
     SECTION("a repeated ID cannot hide a missing device") {
         exec_sql(db.dsn(), R"sql(
@@ -1568,7 +1568,7 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         )sql");
         const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection);
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
     }
     SECTION("a coverage statement failure discards every indexed match") {
         // A single indexed page succeeds. The second statement is the independent check.
@@ -1593,14 +1593,15 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         const auto intersection =
             store.matching_parent_members(parent->id, "alice", {std::string("device-0000\0", 12)});
         REQUIRE_FALSE(intersection);
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
     }
     SECTION("a recorded collation mismatch or unreadable version refuses the intersection") {
         const auto expected_reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
         yuzu::test::LogCapture logs{spdlog::level::warn};
         const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(parent_ordering_cause(intersection.error()) ==
+              (expected_reason == "version mismatch" ? "version_mismatch" : "version_unavailable"));
         logs.stop();
         CHECK(logs.text().find("parent intersection refused: " + expected_reason) !=
               std::string::npos);
@@ -1630,7 +1631,8 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         yuzu::test::LogCapture logs{spdlog::level::warn};
         const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
         REQUIRE_FALSE(intersection.has_value());
-        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+        CHECK(intersection.error() == ResultSetError::InvalidParentIndex);
+        CHECK(parent_ordering_cause(intersection.error()) == "invalid_index");
         logs.stop();
         CHECK(logs.text().find("parent intersection refused: invalid result-set index") !=
               std::string::npos);

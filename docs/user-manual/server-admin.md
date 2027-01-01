@@ -2272,9 +2272,9 @@ After upgrading, refusals are counted by
 (`detail=reason=<reason>`) or `result_set.create|denied`
 (`detail=reason=<reason> source_kind=<kind>`). The same action's `failure` result (#4496 + follow-up, the
 `POST /api/v1/result-sets/from-inventory-query` producer and its MCP twin) carries
-`detail=reason=store_degraded|ordering_unavailable|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query` (a
-`query_truncated` row ends with `cap=row_cap` or `cap=byte_cap`) - only
-the last three are counted on `yuzu_server_dispatch_target_rejected_total`
+`detail=reason=store_degraded|ordering_unavailable|query_truncated|poison_excluded|parse_error_excluded source_kind=inventory_query`.
+Ordering refusals append `cause=<cause>`. Truncated reads append `cap=row_cap` or
+`cap=byte_cap`. Only the last three reasons count toward `yuzu_server_dispatch_target_rejected_total`
 (`route="result_set_inventory_query"`); `store_degraded` and `ordering_unavailable` describe store failures and have no series on that counter. The
 `YuzuDispatchTargetRejected` alert fires when the 15-minute increase exceeds 3 — deliberately not
 on every single refusal, because a rule that pages on one malformed request gets silenced. Use the
@@ -5240,8 +5240,19 @@ longer. A timeout returns `RESULT_SET_STORE_UNAVAILABLE` with a five-second retr
 
 There is no new index. Missing, repeated or unexpected IDs cause
 `RESULT_SET_ORDERING_UNAVAILABLE`. If the query itself fails, the producer returns
-`RESULT_SET_STORE_UNAVAILABLE`. Each refusal leaves the child uncreated. The result-set
-check has no dedicated metric or alert. Public member lists keep their existing cursors.
+`RESULT_SET_STORE_UNAVAILABLE`. Each refusal leaves the child uncreated. Public member lists keep their existing cursors.
+
+An ordering refusal has no automatic retry hint. Check `result_set.create` failures with
+`reason=ordering_unavailable`. Their `cause` is `version_mismatch`, `version_unavailable`,
+`invalid_index` or `coverage_mismatch`. Inspect the server logs and affected memberships.
+Correct the cause before retrying. If verification still fails after index maintenance,
+keep the affected sets out of dispatch and investigate the underlying membership data.
+
+Each such refusal on REST or MCP increments `yuzu_server_result_set_ordering_refused_total`.
+The sample `YuzuResultSetOrderingRefused` alert warns when the estimated increase across
+a server job exceeds three over 15 minutes. Load the sample rules and configure alert
+routing to receive notifications. Individual refusals remain visible in the audit log
+when the audit write succeeds.
 
 After a locale change, including a libc or ICU update that changes sort order, rebuild the
 affected indexes before refreshing the recorded version. An invalid index in
