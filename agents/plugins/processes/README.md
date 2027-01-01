@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | Process listing — enumerate and query running processes |
+| **What it does** | Process listing — enumerate and query running processes; inspect one process |
 | **Version** | 0.1.0 |
 | **Kind** | Collector · read-only · gathered (crossplatform.process_introspect.inspect, crossplatform.process.list, crossplatform.process.query, crossplatform.process.detail, crossplatform.process.list_hashed, crossplatform.process.list_tree, crossplatform.process.open_files) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
@@ -57,8 +57,8 @@ flowchart LR
 - **`detail` / Windows** — owner_id is the token user's SID; real_uid and controlling_tty are unsupported; CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied
 - **`detail` / macOS** — integrity_rid and elevated are unsupported; a non-root agent is refused fields of other users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a translated agent
 - **`detail` / Linux** — arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied
-- **`inspect` / Windows** — constrained: of the six facets only sched is read: the priority class and the CPU list of the process's primary processor group (nice and realtime priority read as a dash); resource_limits is not exposed for another process and sigmasks, caps, seccomp and oom have no Windows equivalent here, so each answers one unsupported status row and reads nothing; these answers and the constrained sched status are permanent, not a degraded read: do not retry or alert on them; permission_denied only when the kernel refuses the open; for sched, a supplied start_time that does not match is refused as pid_reused (the other five facets are answered before any read and never check it) and a process that exits during the read as torn_read; the read has a 5 second deadline: an unanswered call reads deadline_exceeded, while that call is still blocked the next dispatch reads abandoned_call_pending instead of starting another, and a dispatch that overlaps another's healthy read reads call_in_progress (each is one unavailable status row and no other row); the token's boot part is 00000000 and the rest is the process creation time, so two processes with one pid and one 100 ns creation time are not told apart
-- **`inspect` / macOS** — constrained: of the six facets only sched is read, and of it only the nice value (policy, realtime priority and CPU list read as a dash); resource_limits, sigmasks and oom are not exposed by libproc and caps and seccomp have no macOS equivalent, so each answers one unsupported status row and reads nothing; these answers and the constrained sched status are permanent, not a degraded read: do not retry or alert on them; a process of another account answers permission_denied unless the agent runs as root (root not measured); for sched, a supplied start_time that does not match is refused as pid_reused (the other five facets are answered before any read and never check it); both libproc calls share one 5 second deadline: an unanswered call reads deadline_exceeded, while that call is still blocked in the kernel the next dispatch reads abandoned_call_pending instead of starting another, and a dispatch that overlaps another's healthy read reads call_in_progress (each is one unavailable status row and no other row); the token folds the wall-clock start with the monotonic start stamp (one more libproc call, proc_pid_rusage(RUSAGE_INFO_V0)), so a pid recycled after a wall-clock step still reads pid_reused; the start time survives an exec, so the token does not tell a program from the one it exec'd into
+- **`inspect` / Windows** — constrained: of the six facets only sched is read: the priority class and the CPU list of the process's primary processor group (nice and realtime priority read as a dash); resource_limits is not exposed for another process and sigmasks, caps, seccomp and oom have no Windows equivalent here, so each answers one unsupported status row and reads nothing; these answers and the constrained sched status are permanent, not a degraded read: do not retry or alert on them; permission_denied only when the kernel refuses the open; for sched, a supplied start_time that does not match is refused as pid_reused (the other five facets are answered before any read and never check it) and a process that exits during the read as torn_read; the read has a 5 second deadline: an unanswered call reads deadline_exceeded, while that call is still blocked the next dispatch reads abandoned_call_pending instead of starting another, and a dispatch that overlaps another's healthy read reads call_in_progress (each is one constrained status row and no other row); the token's boot part is 00000000 and the rest is the process creation time, so two processes with one pid and one 100 ns creation time are not told apart
+- **`inspect` / macOS** — constrained: of the six facets only sched is read, and of it only the nice value (policy, realtime priority and CPU list read as a dash); resource_limits, sigmasks and oom are not exposed by libproc and caps and seccomp have no macOS equivalent, so each answers one unsupported status row and reads nothing; these answers and the constrained sched status are permanent, not a degraded read: do not retry or alert on them; a process of another account answers permission_denied unless the agent runs as root (root not measured); for sched, a supplied start_time that does not match is refused as pid_reused (the other five facets are answered before any read and never check it); both libproc calls share one 5 second deadline: an unanswered call reads deadline_exceeded, while that call is still blocked in the kernel the next dispatch reads abandoned_call_pending instead of starting another, and a dispatch that overlaps another's healthy read reads call_in_progress (each is one constrained status row and no other row); the token folds the wall-clock start with the monotonic start stamp (one more libproc call, proc_pid_rusage(RUSAGE_INFO_V0)), so a pid recycled after a wall-clock step still reads pid_reused; the start time survives an exec, so the token does not tell a program from the one it exec'd into
 - **`inspect` / Linux** — constrained: six facets (resource_limits, sigmasks, caps, seccomp, oom, sched), one facet per dispatch; numbers, masks and fixed tokens only; a supplied start_time that does not match is refused as pid_reused and a process that changed during the read as torn_read; on a /proc mounted with hidepid 2 or above a pid that is not found answers no_such_process_or_hidden (the mount table is read only then), and another account's process is hidden there only from an agent without CAP_SYS_PTRACE, which the packaged unit holds; a thread id reads that thread; an exec during the read is not detected
 - **`list` / Windows** — CONSTRAINED/PARTIAL when the OS gave no listing: processes:not_listed:<cause>
 - **`list` / macOS** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
@@ -518,7 +518,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 53a56c454793
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id; the inspect block: Windows 10.0.26300 x86_64, bare-metal, 2027-01-01, LocalSystem (elevated) · leg-hash fc0aa21a90fa
 
 ```
 == action=list
@@ -599,9 +599,15 @@ descriptor|4036|612|file|C:\Windows\System32\es.dll|linked|4d856b8a94abd0ce998e1
 descriptor|4036|672|file|C:\Windows\System32\stdole2.tlb|linked|815d6c50ad934a42800e52faef5207dd9352ab8c386793422682084c8f604c5d|none||||||||||||||
 summary||||||||||||||complete||1|0|6|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=inspect pid=4912 facet=sched
+status|inspect|constrained|windows:processes:inspect:sched:class_and_affinity
+target|4912|00000000.134432397955240434|sched
+sched|win_below_normal|-|-|0-15
+[result_status] CONSTRAINED / PARTIAL / windows:processes:inspect:sched:class_and_affinity
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder · leg-hash 53a56c454793
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder; the inspect block: macOS 27.3.1 arm64, bare-metal, 2027-01-01, euid 501 · leg-hash fc0aa21a90fa
 
 ```
 == action=list
@@ -669,9 +675,15 @@ descriptor|4466|2|file|/Users/jsmith/work/capture.log|linked|9a65281174e7c4d34f0
 descriptor|4466|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
 summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=inspect pid=98256 facet=sched
+status|inspect|constrained|macos:processes:inspect:sched:nice_only
+target|98256|774e1a60.214998440821622051|sched
+sched|-|0|-|-
+[result_status] CONSTRAINED / PARTIAL / macos:processes:inspect:sched:nice_only
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders · leg-hash 53a56c454793
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders; the inspect block: Ubuntu 26.04.1 LTS x86_64, vm, 2027-01-01, euid 0 · leg-hash fc0aa21a90fa
 
 ```
 == action=list
@@ -716,6 +728,16 @@ descriptor|2|10|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
 descriptor|2|11|socket|socket:[117510753]|linked||joined|tcp|127.0.0.1|45433|0.0.0.0|0|LISTEN||||||||
 … 12 of 15 rows shown
 [result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable,hash_budget
+
+== action=inspect pid=43 facet=caps
+status|inspect|supported|-
+target|43|81259134.181518312|caps
+cap|inheritable|0000000000000000
+cap|permitted|000001ffffffffff
+cap|effective|000001ffffffffff
+cap|bounding|000001ffffffffff
+cap|ambient|0000000000000000
+[result_status] OK / FULL
 ```
 <!-- END GENERATED -->
 
@@ -741,5 +763,5 @@ descriptor|2|11|socket|socket:[117510753]|linked||joined|tcp|127.0.0.1|45433|0.0
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/test_processes_inspect_definition.py` · `tests/test_processes_inspect_no_task_port_lexical.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_inspect_legs.cpp` · `tests/unit/test_processes_inspect_local_dispatcher.cpp` · `tests/unit/test_processes_inspect_parsers.cpp` · `tests/unit/test_processes_local_dispatcher.cpp` · `tests/unit/test_processes_open_files_answer.cpp` · `tests/unit/test_processes_open_files_rows.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/10952-processes-list-query-row-kind.fixed.md` · `changelog.d/10952-processes-stat-read-exit.fixed.md` · `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md` · `changelog.d/2026-12-22-processes-filter-judging.fixed.md` · `changelog.d/2026-12-22-processes-open-descriptors-action.added.md` · `changelog.d/2026-12-28-processes-mapped-kind.added.md` · `changelog.d/2026-12-28-processes-open-descriptors-gaps.fixed.md`
+- Changelog: `changelog.d/10952-processes-list-query-row-kind.fixed.md` · `changelog.d/10952-processes-stat-read-exit.fixed.md` · `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md` · `changelog.d/2026-12-22-processes-filter-judging.fixed.md` · `changelog.d/2026-12-22-processes-open-descriptors-action.added.md` · `changelog.d/2026-12-28-processes-mapped-kind.added.md` · `changelog.d/2026-12-28-processes-open-descriptors-gaps.fixed.md` · `changelog.d/2026-12-31-processes-inspect-action.changed.md` · `changelog.d/2026-12-31-processes-inspect-fixes.fixed.md`
 <!-- END GENERATED -->
