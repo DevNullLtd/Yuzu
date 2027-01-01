@@ -142,6 +142,8 @@ WalkCursor sample_cursor(const PlanHash& plan) {
     c.carry.kind_count = 2;
     c.carry.kinds[0] = {Stop::dir_unreadable, true, 1234, 17};
     c.carry.kinds[1] = {Stop::section_rows, false, 20000, 0};
+    c.carry.pass_entries = 0x0102030405060708ULL;
+    c.carry.pass_ms = 86000;
     c.cursor.query_hash = plan;
     c.cursor.sequence = 3;
     c.cursor.generation = 1;
@@ -256,6 +258,14 @@ TEST_CASE("components cursor: a body that is not in its one spelling is refused 
     SECTION("a short body") {
         CHECK_FALSE(reseal(body.substr(0, body.size() - 1)).has_value());
         CHECK_FALSE(reseal(body.substr(0, 3)).has_value());
+    }
+    SECTION("a body cut inside either pass total") {
+        // after the 26-byte header come two kinds of 14 bytes, then the two 8-byte totals
+        constexpr std::size_t totals_at = 1 + 16 + 4 + 2 + 2 + 1 + 2 * 14;
+        for (std::size_t cut = totals_at; cut < totals_at + 16; ++cut) {
+            INFO("cut at " << cut);
+            CHECK_FALSE(reseal(body.substr(0, cut)).has_value());
+        }
     }
     SECTION("a bit set past the last root") {
         // 10 roots: the second bitmap byte holds roots 8 and 9; bit 2 onward must be clear. The header is the

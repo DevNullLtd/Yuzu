@@ -47,6 +47,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -293,8 +294,8 @@ struct SweepAnswer {
     YuzuResultStatus status{YUZU_RESULT_STATUS_CONSTRAINED};
     YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_PARTIAL};
     std::string provenance;
-    std::size_t entries{0};
-    std::uint64_t elapsed_ms{0};
+    std::uint64_t entries{0};    // of the pass so far, this slice included
+    std::uint64_t elapsed_ms{0}; // likewise
 };
 
 /**
@@ -326,14 +327,23 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
     }
 
     SweepAnswer a;
-    a.entries = res.entries;
-    a.elapsed_ms = res.elapsed_ms;
+    PassContext* const pass = limits.pass;
+    // The two cost figures are the pass's totals: what the cursor this slice resumed from carries, plus this
+    // slice's. Nothing is added to stored state, so a cursor answered twice gives the same totals.
+    const WalkCarry* const carried = pass != nullptr && pass->previous ? &pass->previous->carry : nullptr;
+    const auto total = [](std::uint64_t before, std::uint64_t slice) {
+        return before + std::min(slice, std::numeric_limits<std::uint64_t>::max() - before);
+    };
+    a.entries = total(carried ? carried->pass_entries : 0, res.entries);
+    a.elapsed_ms = total(carried ? carried->pass_ms : 0, res.elapsed_ms);
     // A slice of a pass: a slice that goes on is no cause of the walk's own, and a pass given up with work
     // left is never complete (pass_cause).
-    PassContext* const pass = limits.pass;
     PassStep step; // finished, unless the pass goes on
     Stop shared = res.shared_stop;
     if (pass != nullptr) {
+        // sealed into the next cursor by step_pass (not read when the pass is over)
+        pass->state.next.carry.pass_entries = a.entries;
+        pass->state.next.carry.pass_ms = a.elapsed_ms;
         step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
                          res.gaps.size() + res.gaps_dropped);
         const bool work = std::ranges::any_of(pass->state.work_left, [](bool w) { return w; });

@@ -964,34 +964,40 @@ TEST_CASE(
 
 namespace {
 
-/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token. `yield_first`,
-/// when set, is the first slice's yield hook.
-std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice, const std::function<bool()>& yield_first = {}) {
+/// One slice of at most `per_slice` entries over `tree`, resumed from `token` (empty = the pass's first);
+/// `token` is left holding the next one, empty when the pass is over.
+SweepAnswer one_slice(MemTree& tree, std::size_t per_slice, std::string& token,
+                      const std::function<bool()>& yield = {}) {
     CursorKey key{};
     key.fill(0x44);
     const PlanHash plan{};
-    const SweepTargets targets = targets_of(all_kinds("/r"));
+    PassContext pass;
+    pass.plan = plan;
+    pass.key = key;
+    if (!token.empty()) {
+        pass.previous = open_cursor(token, key, plan);
+        REQUIRE(pass.previous.has_value());
+        pass.state.resume = resume_of(*pass.previous);
+    }
+    pass.state.yield = yield;
+    SweepLimits lim;
+    lim.max_entries = per_slice;
+    lim.pass = &pass;
+    SweepAnswer a = answer(tree, targets_of(all_kinds("/r")), {true, true, true, true}, lim).answer;
+    token.clear();
+    for (const auto& l : a.lines)
+        if (l.starts_with("cursor|"))
+            token = l.substr(7);
+    return a;
+}
+
+/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token. `yield_first`,
+/// when set, is the first slice's yield hook.
+std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice, const std::function<bool()>& yield_first = {}) {
     std::vector<SweepAnswer> out;
     std::string token;
     for (int n = 0; n < 50; ++n) {
-        PassContext pass;
-        pass.plan = plan;
-        pass.key = key;
-        if (!token.empty()) {
-            pass.previous = open_cursor(token, key, plan);
-            REQUIRE(pass.previous.has_value());
-            pass.state.resume = resume_of(*pass.previous);
-        }
-        if (n == 0)
-            pass.state.yield = yield_first;
-        SweepLimits lim;
-        lim.max_entries = per_slice;
-        lim.pass = &pass;
-        out.push_back(answer(tree, targets, {true, true, true, true}, lim).answer);
-        token.clear();
-        for (const auto& l : out.back().lines)
-            if (l.starts_with("cursor|"))
-                token = l.substr(7);
+        out.push_back(one_slice(tree, per_slice, token, n == 0 ? yield_first : std::function<bool()>{}));
         if (token.empty())
             break;
     }
@@ -1084,6 +1090,61 @@ TEST_CASE("sweep pass: a place one slice could not read keeps the pass from read
         for (const auto& l : a.lines)
             if (l.starts_with("coverage|"))
                 CHECK(l.starts_with("coverage|partial"));
+}
+
+TEST_CASE("sweep pass: the cycle figures of a resumed pass are the pass totals at any slice size",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    shared_root(tree);
+    tree.open_step = 100ms; // every candidate is opened once whatever the cut, so the time is the same too
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].entries == 10);
+    CHECK(whole[0].elapsed_ms == 400);
+    for (const std::size_t per_slice : {1u, 3u, 5u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = sweep_slices(tree, per_slice);
+        REQUIRE(cut.size() > 1);
+        CHECK(cut.front().entries <= per_slice); // a slice with no cursor starts from zero
+        CHECK(cut.back().entries == whole[0].entries);
+        CHECK(cut.back().elapsed_ms == whole[0].elapsed_ms);
+        CHECK(std::ranges::is_sorted(cut, {}, &SweepAnswer::entries));
+        CHECK(std::ranges::is_sorted(cut, {}, &SweepAnswer::elapsed_ms));
+    }
+}
+
+TEST_CASE("sweep pass: a cursor answered twice gives the same totals, and interleaved passes keep their own",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree a;
+    shared_root(a);
+    MemTree b;
+    shared_root(b);
+    for (int i = 0; i < 6; ++i)
+        b.add_file("/r/more/m" + std::to_string(i) + "-1.0.jar", jar());
+
+    std::string first;
+    (void)one_slice(a, 3, first);
+    REQUIRE_FALSE(first.empty());
+    std::string once = first;
+    std::string twice = first;
+    const auto one = one_slice(a, 3, once);
+    const auto again = one_slice(a, 3, twice);
+    CHECK(again.entries == one.entries);
+    CHECK(again.elapsed_ms == one.elapsed_ms);
+    CHECK(one.entries == 6);
+
+    // A's first slice, then B's first, then A's second: A's two slices, nothing of B's
+    std::string ta;
+    std::string tb;
+    (void)one_slice(a, 3, ta);
+    CHECK(one_slice(b, 5, tb).entries == 5);
+    CHECK(one_slice(a, 3, ta).entries == 6);
+    CHECK(one_slice(b, 5, tb).entries == 10);
+
+    // a cursor that is not opened resumes nothing: the refused answer carries no figures
+    const SweepAnswer refused = refusal_sweep("linux", kBadCursor);
+    CHECK(refused.entries == 0);
+    CHECK(refused.elapsed_ms == 0);
 }
 
 // ---- the slice: one at a time, the device checked first, paced, and ended by a busy device ----
