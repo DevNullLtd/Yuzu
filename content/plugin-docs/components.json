@@ -1231,6 +1231,7 @@
     ],
     "changelog": [
       "changelog.d/10390-components-shared-walker.changed.md",
+      "changelog.d/10528-components-sweep-bounds.fixed.md",
       "changelog.d/2026-11-26-components-daily-sync.added.md",
       "changelog.d/2026-11-26-native-components-on-by-default.changed.md"
     ],

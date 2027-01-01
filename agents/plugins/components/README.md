@@ -538,5 +538,5 @@ comp|node|@npmcli/package-json|5.2.0|package_json|/usr/local/lib/node_modules/np
 - Capability rows: `server/core/src/capability_decls/core_dispatch_capabilities.hpp` · `server/core/src/capability_decls/plugin_action_catalogue_components.hpp`
 - Tests: `tests/test_components_cursor_never_logged_lexical.py` · `tests/test_components_definition.py` · `tests/unit/test_components_cursor.cpp` · `tests/unit/test_components_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/10390-components-shared-walker.changed.md` · `changelog.d/2026-11-26-components-daily-sync.added.md` · `changelog.d/2026-11-26-native-components-on-by-default.changed.md`
+- Changelog: `changelog.d/10390-components-shared-walker.changed.md` · `changelog.d/10528-components-sweep-bounds.fixed.md` · `changelog.d/2026-11-26-components-daily-sync.added.md` · `changelog.d/2026-11-26-native-components-on-by-default.changed.md`
 <!-- END GENERATED -->
