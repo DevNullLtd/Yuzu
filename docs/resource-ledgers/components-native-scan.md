@@ -1,7 +1,7 @@
 # Resource Ledger: components plugin (`native` action: shared libraries, Linux and macOS legs)
 
 What the `native` action adds to `agents/plugins/components/` and to the server. It reuses
-every owner of the Java scan (`component-inventory-java-scan.md`): the directory descriptor and
+every owner of the Java scan (`components-java-scan.md`): the directory descriptor and
 `DIR*` (`ScopedDir`), the per-candidate file descriptor (`ScopedFile` inside the `FileView`), the mount
 table snapshot and the `try/catch(...)` at the plugin ABI seam. It adds no new owner of its own; every path (normal return, early return, `bad_alloc` unwind) releases exactly
 what is listed.
