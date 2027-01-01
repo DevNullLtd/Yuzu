@@ -387,6 +387,9 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
+// Outbound request packs: read the stored versions this server recorded (the bytes are REST only).
+constexpr std::string_view kOutboundPacks[] = {"list_outbound_packs", "get_outbound_pack"};
+
 // Outbound connections: the reads only. MCP has no tool that changes one.
 constexpr std::string_view kOutboundConnections[] = {
     "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
@@ -400,7 +403,7 @@ constexpr std::string_view kOutboundRequests[] = {
     "get_outbound_request",     "cancel_outbound_request",       "resolve_outbound_request",
     "preview_outbound_request", "replay_outbound_request"};
 
-constexpr std::array<ToolFamily, 45> kFamilies{{
+constexpr std::array<ToolFamily, 46> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
     {"Instructions & schedules",
@@ -563,6 +566,11 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "administrator's approval for submit, cancel, resolve, replay and "
      "preview; success means queued, not delivered)",
      kOutboundRequests},
+    {"Outbound request packs",
+     "read the stored versions of the request packs this server recorded, with each "
+     "version's definitions (recorded_by, source_ref and each definition's path are left "
+     "out; they and the exact bytes are REST only)",
+     kOutboundPacks},
 }};
 
 }  // namespace

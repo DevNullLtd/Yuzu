@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -30,7 +32,10 @@ namespace yuzu::server::outbound {
 namespace {
 
 constexpr const char* kStoreName = "outbound_pack_store";
+// How long a call waits for a connection. When every connection of the pool is already in use, the
+// pool cuts the wait to its own fast-fail limit (500 ms by default).
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
+constexpr std::chrono::milliseconds kReadTimeout{4000};
 
 /// The body of the one guard function, behind both tables' triggers. It names the statement and
 /// the table, never a row. This is the version 1 text: migration 1 creates the function from it and
@@ -110,12 +115,13 @@ const std::vector<pg::PgMigration>& migrations() {
 // --- the schema check ------------------------------------------------------------------------
 // The migration runner skips a version the store already records, so a store that lost an object
 // would open. Each probe returns one text per object found. Every expected object must be there;
-// for the trigger probe, which is exact, nothing else may be. tgtype 27 is BEFORE UPDATE OR DELETE
-// FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH STATEMENT; 'O' fires in the normal session mode,
-// 'D' is switched off, 'A' always and 'R' on a replica.
+// for the two trigger probes, which are exact, nothing else may be. tgtype 27 is BEFORE UPDATE OR
+// DELETE FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH STATEMENT; 'O' fires in the normal session
+// mode, 'D' is switched off, 'A' always and 'R' on a replica. A column also states an identity
+// ('always') or a default expression when it has one, and every other column has neither.
 
 constexpr auto kExpectedColumns = std::to_array<std::string_view>({
-    "pack.id bigint not null",
+    "pack.id bigint not null identity always",
     "pack.source text not null",
     "pack.name text not null",
     "pack.version bigint not null",
@@ -126,7 +132,7 @@ constexpr auto kExpectedColumns = std::to_array<std::string_view>({
     "pack.source_ref text not null",
     "pack.recorded_by text not null",
     "pack.recorded_build text not null",
-    "pack.recorded_at timestamp with time zone not null",
+    "pack.recorded_at timestamp with time zone not null default now()",
     "definition.pack_id bigint not null",
     "definition.definition_id text not null",
     "definition.position integer not null",
@@ -159,6 +165,15 @@ constexpr auto kExpectedTriggers = std::to_array<std::string_view>({
     "definition:definition_no_truncate:34:O:true",
 });
 
+// The four internal triggers of definition_pack_id_fkey, by table and function: the check on the
+// definition table and the no-action check on the pack table. Only 'O' fires in the normal mode.
+constexpr auto kExpectedForeignKeyTriggers = std::to_array<std::string_view>({
+    "definition:RI_FKey_check_ins:O",
+    "definition:RI_FKey_check_upd:O",
+    "pack:RI_FKey_noaction_del:O",
+    "pack:RI_FKey_noaction_upd:O",
+});
+
 constexpr const char* kTables =
     "n.nspname = 'outbound_pack_store' AND t.relname IN ('pack','definition')";
 
@@ -170,12 +185,18 @@ struct Probe {
     bool with_guard; ///< the statement takes the guard body as $1
 };
 
-const std::array<Probe, 3>& probes() {
+const std::array<Probe, 4>& probes() {
     static const std::string columns =
         std::string{"SELECT t.relname || '.' || a.attname || ' ' || format_type(a.atttypid, "
                     "a.atttypmod) || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END "
+                    "|| CASE a.attidentity WHEN 'a' THEN ' identity always' "
+                    "WHEN 'd' THEN ' identity by default' ELSE '' END "
+                    "|| CASE WHEN d.adbin IS NOT NULL THEN ' default ' || pg_get_expr(d.adbin, "
+                    "d.adrelid) ELSE '' END "
                     "FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid "
-                    "JOIN pg_namespace n ON n.oid = t.relnamespace WHERE "} +
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "WHERE "} +
         kTables + " AND a.attnum > 0 AND NOT a.attisdropped";
     // Primary and unique keys also need a valid index; checks and the foreign key must be
     // validated. A key's text is its definition without schema name or quotes.
@@ -188,11 +209,12 @@ const std::array<Probe, 3>& probes() {
         kTables +
         " AND c.contype IN ('p','u','f','c') AND c.convalidated AND (c.contype NOT IN ('p','u') "
         "OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = c.conindid AND i.indisvalid))";
-    // The last field is true when the trigger has no WHEN clause and its function is the
-    // migration's: same name, schema, language, body and pinned search_path, not SECURITY DEFINER.
+    // The last field is true when the trigger has no WHEN clause and no column list, and its
+    // function is the migration's: same name, schema, language, body and pinned search_path, not
+    // SECURITY DEFINER.
     static const std::string triggers =
         std::string{"SELECT t.relname || ':' || g.tgname || ':' || (g.tgtype & 127)::text || ':' "
-                    "|| g.tgenabled::text || ':' || (g.tgqual IS NULL AND "
+                    "|| g.tgenabled::text || ':' || (g.tgqual IS NULL AND g.tgattr::text = '' AND "
                     "p.proname = 'pack_store_refuse_change' AND p.pronamespace = t.relnamespace "
                     "AND p.prosrc = $1 AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] "
                     "AND NOT p.prosecdef AND l.lanname = 'plpgsql')::text "
@@ -201,10 +223,26 @@ const std::array<Probe, 3>& probes() {
                     "JOIN pg_proc p ON p.oid = g.tgfoid JOIN pg_language l ON l.oid = p.prolang "
                     "WHERE "} +
         kTables + " AND NOT g.tgisinternal";
-    static const std::array<Probe, 3> kProbes{{
+    // The triggers the database made for the foreign key, found through the constraint they
+    // belong to. Only the database's own foreign-key functions of pg_catalog count.
+    static const std::string foreign_key_triggers =
+        std::string{
+            "SELECT t.relname || ':' || p.proname || ':' || g.tgenabled::text "
+            "FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "JOIN pg_proc p ON p.oid = g.tgfoid AND p.pronamespace = 'pg_catalog'::regnamespace "
+            "WHERE "} +
+        kTables +
+        " AND g.tgconstraint IN (SELECT c.oid FROM pg_constraint c JOIN pg_class ct ON ct.oid = "
+        "c.conrelid JOIN pg_namespace cn ON cn.oid = ct.relnamespace WHERE cn.nspname = "
+        "'outbound_pack_store' AND ct.relname = 'definition' AND c.conname = "
+        "'definition_pack_id_fkey')";
+    static const std::array<Probe, 4> kProbes{{
         {"columns", columns.c_str(), kExpectedColumns, false, false},
         {"keys and checks", constraints.c_str(), kExpectedConstraints, false, false},
         {"triggers", triggers.c_str(), kExpectedTriggers, true, true},
+        {"foreign key triggers", foreign_key_triggers.c_str(), kExpectedForeignKeyTriggers, true,
+         false},
     }};
     return kProbes;
 }
@@ -378,6 +416,119 @@ std::optional<Look> look_up(PGconn* conn, const std::string& name, const std::st
     return look;
 }
 
+// --- reading ---------------------------------------------------------------------------------
+
+/// One column of a stored version without its bytes: the name the log gives it, and what the
+/// statements select for it.
+struct SummaryColumn {
+    std::string_view name;
+    std::string_view select;
+};
+
+/// The columns of one stored version without its bytes, in the order summary_at reads them (0 to
+/// 12). The statements' select list is built from this array, so a column's place and its name
+/// are one fact.
+constexpr std::array<SummaryColumn, 13> kSummaryColumns{{
+    {"id", "p.id"},
+    {"source", "p.source"},
+    {"name", "p.name"},
+    {"version", "p.version"},
+    {"pack_format", "p.pack_format"},
+    {"registry_version", "p.registry_version"},
+    {"digest", "encode(p.digest, 'hex')"},
+    {"size_bytes", "octet_length(p.content)"},
+    {"definition_count",
+     "(SELECT count(*) FROM outbound_pack_store.definition d WHERE d.pack_id = p.id)"},
+    {"source_ref", "p.source_ref"},
+    {"recorded_by", "p.recorded_by"},
+    {"recorded_build", "p.recorded_build"},
+    {"recorded_at", "to_char(p.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"},
+}};
+
+/// The select list of the thirteen columns.
+std::string summary_select_list() {
+    std::string list;
+    for (const auto& column : kSummaryColumns) {
+        if (!list.empty())
+            list += ", ";
+        list += column.select;
+    }
+    return list;
+}
+
+/// A whole non-negative number, or nothing.
+std::optional<std::int64_t> number_at(const pg::PgResult& res, int row, int column) {
+    const auto text = text_at(res, row, column);
+    std::int64_t value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || end != text.data() + text.size() || value < 0)
+        return std::nullopt;
+    return value;
+}
+
+/// The version at `row`, or the place in kSummaryColumns of the first column found that is not a
+/// value this table's writer makes. The table's own checks refuse most of those values, and the
+/// start check confirms that the checks exist. Two columns have no check: `id` (an identity column
+/// can be written with OVERRIDING SYSTEM VALUE) and `recorded_at` (it can be infinite, or in the
+/// year 10000 or later, which the 20-character form of the time does not fit).
+std::expected<StoredPackSummary, int> summary_at(const pg::PgResult& res, int row) {
+    // The numbers, each with the least value the table holds: a count may be 0, the rest are 1 up.
+    struct Number {
+        int column;
+        std::int64_t least;
+    };
+    constexpr std::array<Number, 6> kNumbers{{{0, 1}, {3, 1}, {4, 1}, {5, 1}, {7, 1}, {8, 0}}};
+    std::array<std::int64_t, 9> number{};
+    for (const auto& [column, least] : kNumbers) {
+        const auto value = number_at(res, row, column);
+        if (!value || *value < least)
+            return std::unexpected(column);
+        number[static_cast<std::size_t>(column)] = *value;
+    }
+    const auto source = text_at(res, row, 1);
+    if (source != "shipped" && source != "imported")
+        return std::unexpected(1);
+    if (!is_digest_hex(text_at(res, row, 6)))
+        return std::unexpected(6);
+    const auto at = text_at(res, row, 12);
+    if (at.size() != 20 || at.back() != 'Z')
+        return std::unexpected(12);
+    const auto text = [&](int column) {
+        return std::string{text_at(res, row, column)};
+    };
+    return StoredPackSummary{
+        number[0], std::string{source}, text(2), number[3], number[4], number[5], text(6),
+        number[7], number[8],           text(9), text(10),  text(11),  text(12)};
+}
+
+/// Logs a row whose column is not a value this table's writer makes, and answers Damaged. The log
+/// holds the row's id as the database gave it, only when it is a whole number, and the name of
+/// the column (`column` is its place in kSummaryColumns): no other value, so no text of the row.
+std::unexpected<PackReadError> odd_row(const char* read, const pg::PgResult& res, int row,
+                                       int column) {
+    const auto id = text_at(res, row, 0);
+    const auto digits = id.starts_with('-') ? id.substr(1) : id;
+    const bool whole = !digits.empty() && digits.size() <= 19 &&
+                       std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; });
+    const auto name = kSummaryColumns[static_cast<std::size_t>(column)].name;
+    spdlog::error("OutboundPackStore: {}: a stored row is not what this table's writer makes (id "
+                  "{}, column {})",
+                  read, whole ? id : std::string_view{"not a number"}, name);
+    return std::unexpected(PackReadError::Damaged);
+}
+
+/// The bytes of a bytea column, in either of the server's output forms.
+std::optional<std::string> bytes_at(const pg::PgResult& res, int row, int column) {
+    std::size_t length = 0;
+    const std::unique_ptr<unsigned char, void (*)(void*)> raw{
+        PQunescapeBytea(reinterpret_cast<const unsigned char*>(PQgetvalue(res.get(), row, column)),
+                        &length),
+        &PQfreemem};
+    if (!raw)
+        return std::nullopt;
+    return std::string{reinterpret_cast<const char*>(raw.get()), length};
+}
+
 } // namespace
 
 OutboundPackStore::OutboundPackStore(pg::PgPool& pool) : pool_(pool) {
@@ -498,6 +649,114 @@ OutboundPackStore::record_shipped(std::string_view file, std::string_view bytes,
     } catch (const std::exception& e) {
         spdlog::error("OutboundPackStore: {} {}: {}", record.name, version, e.what());
         return std::unexpected(Fault::Database);
+    }
+}
+
+std::expected<StoredPackList, PackReadError> OutboundPackStore::list() const {
+    if (!open_)
+        return std::unexpected(PackReadError::StoreUnavailable);
+    try {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease) {
+            spdlog::error("OutboundPackStore: list: no database connection ({})",
+                          pool_.last_error());
+            return std::unexpected(PackReadError::StoreUnavailable);
+        }
+        // The total is a scalar subquery, so it counts the table once and the rows are not
+        // buffered behind a window; it is one statement, so one snapshot.
+        const std::string sql = "SELECT " + summary_select_list() +
+                                ", (SELECT count(*) FROM outbound_pack_store.pack) FROM "
+                                "outbound_pack_store.pack p ORDER BY p.id DESC LIMIT " +
+                                std::to_string(kMaxListedPacks);
+        const pg::PgResult res =
+            pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        const int rows = res.status() == PGRES_TUPLES_OK ? PQntuples(res.get()) : -1;
+        StoredPackList out{{}, 0};
+        bool shaped =
+            rows >= 0 && rows <= static_cast<int>(kMaxListedPacks) && PQnfields(res.get()) == 14;
+        for (int row = 0; shaped && row < rows; ++row) {
+            auto summary = summary_at(res, row);
+            if (!summary)
+                return odd_row("list", res, row, summary.error());
+            const auto total = number_at(res, row, 13);
+            shaped = total && *total >= rows &&
+                     (row == 0 || (*total == out.total && summary->id < out.packs.back().id));
+            if (shaped) {
+                out.total = *total;
+                out.packs.push_back(std::move(*summary));
+            }
+        }
+        if (shaped)
+            return out;
+        spdlog::error("OutboundPackStore: {}", failure(res, "list failed"));
+    } catch (const std::exception& e) {
+        spdlog::error("OutboundPackStore: list: {}", e.what());
+    }
+    return std::unexpected(PackReadError::StoreUnavailable);
+}
+
+std::expected<StoredPack, PackReadError> OutboundPackStore::get(std::int64_t id) const {
+    using Error = PackReadError;
+    if (!open_)
+        return std::unexpected(Error::StoreUnavailable);
+    const auto unavailable = [&](const std::string& what) {
+        spdlog::error("OutboundPackStore: pack {}: {}", id, what);
+        return std::unexpected(Error::StoreUnavailable);
+    };
+    try {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease)
+            return unavailable("no database connection (" + pool_.last_error() + ")");
+        PGconn* conn = lease.get();
+        if (!command_ok(conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "begin failed"))
+            return std::unexpected(Error::StoreUnavailable);
+        pg::PgTxn txn{conn}; // one snapshot for both statements; rolls back on any return
+        const std::string sql =
+            "SELECT " + summary_select_list() +
+            ", p.content FROM outbound_pack_store.pack p WHERE p.id = $1::bigint";
+        const std::vector<std::string> key{std::to_string(id)};
+        const pg::PgResult pack = pg::exec_params(conn, sql.c_str(), key);
+        if (pack.status() == PGRES_TUPLES_OK && PQntuples(pack.get()) == 0)
+            return std::unexpected(Error::NotFound);
+        if (pack.status() != PGRES_TUPLES_OK || PQntuples(pack.get()) != 1 ||
+            PQnfields(pack.get()) != 14)
+            return unavailable(failure(pack, "read failed"));
+        auto summary = summary_at(pack, 0);
+        if (!summary)
+            return odd_row("get", pack, 0, summary.error());
+        auto content = bytes_at(pack, 0, 13);
+        if (!content || summary->id != id ||
+            static_cast<std::int64_t>(content->size()) != summary->size_bytes)
+            return unavailable(failure(pack, "the bytes read do not fit the row"));
+        const pg::PgResult rows = pg::exec_params(
+            conn,
+            "SELECT definition_id, effect, guarantee_class FROM outbound_pack_store.definition "
+            "WHERE pack_id = $1::bigint ORDER BY position",
+            key);
+        if (rows.status() != PGRES_TUPLES_OK || PQnfields(rows.get()) != 3 ||
+            PQntuples(rows.get()) != summary->definition_count)
+            return unavailable(failure(rows, "definition read failed"));
+        if (!txn.commit())
+            return unavailable(pg::query_failure_detail("commit failed", PQerrorMessage(conn)));
+        StoredPack out{std::move(*summary), {}, std::move(*content)};
+        for (int row = 0; row < PQntuples(rows.get()); ++row)
+            out.definitions.push_back({std::string{text_at(rows, row, 0)},
+                                       std::string{text_at(rows, row, 1)},
+                                       std::string{text_at(rows, row, 2)}});
+        const auto actual = sha256_bytes(out.content);
+        if (!actual)
+            return unavailable("the digest of the bytes could not be worked out");
+        const std::string actual_hex =
+            hex_text({reinterpret_cast<const char*>(actual->data()), actual->size()});
+        if (actual_hex != out.summary.digest) {
+            spdlog::error("OutboundPackStore: pack {}: the stored bytes have digest {} and the "
+                          "stored digest is {}",
+                          id, actual_hex, out.summary.digest);
+            return std::unexpected(Error::Damaged);
+        }
+        return out;
+    } catch (const std::exception& e) {
+        return unavailable(e.what());
     }
 }
 

@@ -2472,6 +2472,9 @@ if build_server
       'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
       'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
+      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names and refusals (pure, no PG)
+      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, [pg] for the real-gate cases
+      'unit/server/test_mcp_tools_outbound_packs.cpp', # outbound REST engine: list/get_outbound_pack MCP tools (no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
