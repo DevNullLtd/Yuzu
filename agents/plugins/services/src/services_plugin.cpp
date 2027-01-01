@@ -8,6 +8,8 @@
  *
  * Output is pipe-delimited via write_output():
  *   Windows: svc|name|display_name|status|startup_type
+ *            `list` with the `resolve` parameter also writes svc| rows for services the
+ *            enumeration leaves out
  *   Linux:   svc|name|status|description
  *            `list` with the `resolve` parameter also writes svc| rows for installed units
  *            list-units does not print, and alias|name|unit
@@ -850,9 +852,9 @@ private:
         }
         if (total_seen > yuzu::services::kMaxServiceRows) {
             // Honest truncation sentinel: more services qualified than the row
-            // cap kept, so the list above is incomplete. "__truncated__" in the
-            // label slot cannot collide with a real (allowlisted) launchd label,
-            // and total_seen rides in the status slot.
+            // cap kept, so the list above is incomplete. A job may be labelled
+            // "__truncated__": the cap row is told apart by its `-` startup column.
+            // total_seen rides in the status slot.
             ctx.write_output(yuzu::services::launchd_service_row("__truncated__", "-",
                                                                  std::to_string(total_seen), "-"));
         }

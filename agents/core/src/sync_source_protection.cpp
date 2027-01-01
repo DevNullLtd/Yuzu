@@ -394,7 +394,7 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
             const bool on = enabled->enabled(leg.plugin);
             LocalDispatcher::Result result;
             if (on && d != nullptr) {
-                // `services.list` is told the watched names, for the Linux leg's alias rows. The
+                // `services.list` is told the watched names, for each leg's `resolve` handling. The
                 // name grammar has no comma.
                 std::vector<std::pair<std::string, std::string>> params;
                 if (services) {

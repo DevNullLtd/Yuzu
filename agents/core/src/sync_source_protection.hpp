@@ -99,8 +99,8 @@ enum class ServiceListOs { windows, systemd, launchd };
 /// row per watched name, in `watched` order, with state `running`, `stopped` or `not_found`.
 ///   windows  `svc|<name>|<display name>|<status>|<startup>`: the name compares ignoring ASCII
 ///            case and the status is the second-to-last cell
-///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is the watched name, or the watched
-///            name plus `.service`, or the unit an `alias|<name>|<unit>` row gives for either
+///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is protection_systemd_unit(name),
+///            or the unit an `alias|<name>|<unit>` row gives for it
 ///   launchd  `svc|<label>|<pid or ->|<last exit>|<startup>`: a pid means running
 /// The launchd `svc|__truncated__|-|<total>|-` sentinel gives `constrained|agent:truncated`; a `svc` row, or a
 /// systemd `alias` row, of the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with
