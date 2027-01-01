@@ -55,6 +55,11 @@ class ProcessesInspectDefinitionColumns(unittest.TestCase):
         self.assertEqual(row_kind["values"], ROW_KINDS)
 
 
+    def test_a_degraded_answer_is_not_a_clean_non_member(self):
+        self.assertIs(_definition()["spec"]["result"].get("partialWhenConstrained"), True)
+        self.assertRegex(MATCHER_TEST.read_text(encoding="utf-8"),
+                         r'kInspectSchema =\s*R"\(\{"partialWhenConstrained":true,')
+
     def test_row_kind_is_the_row_discriminator(self):
         self.assertIs(_definition()["spec"]["result"]["columns"][0].get("discriminator"), True)
 

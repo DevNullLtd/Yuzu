@@ -1536,11 +1536,13 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
 }
 
 // The processes inspect definition: one five-column schema over rows of three widths, split on
-// every pipe by the row discriminator. A literal copy of the names;
-// tests/test_processes_inspect_definition.py pins it to the shipped definition.
+// every pipe by the row discriminator. A literal copy of the names and of
+// `partialWhenConstrained`; tests/test_processes_inspect_definition.py pins both to the shipped
+// definition.
 namespace {
 const char* kInspectSchema =
-    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"partialWhenConstrained":true,)"
+    R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
     R"({"name":"field_1"},{"name":"field_2"},{"name":"field_3"},{"name":"field_4"}]})";
 
 bool inspect_matches(const std::string& column, const std::string& value, std::string_view output,
@@ -1594,6 +1596,18 @@ TEST_CASE("matcher: without the row discriminator a processes inspect row binds 
     plain.erase(plain.find(flag), flag.size());
     CHECK_FALSE(inspect_matches("row_kind", "limit", "limit|open_files|1024|1048576|count", plain));
     CHECK_FALSE(inspect_matches("row_kind", "sched", "sched|rr|-5|10|0-15", plain));
+}
+
+TEST_CASE("matcher: a degraded processes inspect answer with no matching row is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "field_1"}, {"op", "eq"}, {"value", "open_files"}};
+    bind_declared_columns(m, kInspectSchema, "processes");
+    CHECK_FALSE(response_matches(
+        m.dump(), kOk,
+        "status|inspect|permission_denied|linux:processes:inspect:permission_denied"));
+    for (const int status :
+         {kPluginResultConstrained, kPluginResultUnavailable, kPluginResultPermissionDenied})
+        CHECK(constrained_answer_is_unresolved(m.dump(), status));
 }
 
 // device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it

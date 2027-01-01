@@ -113,6 +113,9 @@ spec:
           pattern: "^([0-9a-f]{8}\\.[0-9]{1,20})?$"
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is constrained,
+    # unavailable or permission_denied and satisfies no column matcher is counted in agents_failed.
+    partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string
