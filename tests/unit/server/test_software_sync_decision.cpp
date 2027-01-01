@@ -203,6 +203,47 @@ TEST_CASE("sync request: both spellings of an empty group name are refused with 
     CHECK(one->arm == DispatchArm::Group);
 }
 
+TEST_CASE("sync selector: the scope half accepts and refuses exactly as the whole request does",
+          "[server][software_sync]") {
+    const std::string long_id(ss::kMaxIdLen + 1, 'a'), long_expr(ss::kMaxExpressionLen + 1, 'a');
+    const json bodies[] = {
+        {{"scope", "__all__"}},
+        {{"scope", "group:finance"}},
+        {{"scope", "host-01"}},
+        {{"scope_expression", R"(ostype == "windows")"}},
+        {{"scope_expression", "__all__"}},
+        json::object(),
+        {{"scope", ""}},
+        {{"scope", "group:"}},
+        {{"scope_expression", "group:"}},
+        {{"scope", 123}},
+        {{"scope_expression", json::array({"a"})}},
+        {{"scope", "a"}, {"scope_expression", "b"}},
+        {{"scope", long_id}},
+        {{"scope_expression", long_expr}},
+        {{"scope", "a\nb"}},
+    };
+    for (const auto& body : bodies) {
+        INFO(body.dump());
+        const auto part = ss::parse_selector(body);
+        const auto whole = ss::parse_request(body);
+        REQUIRE(part.has_value() == whole.has_value());
+        if (part) {
+            CHECK(part->arm == whole->arm);
+            CHECK(part->expr == whole->expr);
+        } else {
+            CHECK(part.error() == whole.error());
+        }
+    }
+    // The other fields belong to the caller: the selector leaves them at their defaults.
+    const auto sel = ss::parse_selector(
+        json{{"scope", "__all__"}, {"confirm", true}, {"source", "protection"}});
+    REQUIRE(sel.has_value());
+    CHECK_FALSE(sel->confirm);
+    CHECK_FALSE(sel->last_synced_before.has_value());
+    CHECK(sel->source == "installed_software");
+}
+
 TEST_CASE("sync request: only a group; scope or fleet run needs the run guard", "[server][software_sync]") {
     CHECK_FALSE(ss::needs_run_guard(DispatchArm::Ids));
     CHECK(ss::needs_run_guard(DispatchArm::Group));
