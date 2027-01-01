@@ -249,7 +249,7 @@ What the check decides, as the reason `outcome_reason` shows:
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
 | `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` and `replay` are refused (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
-| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, a refused destination, this server's own addresses that could not be read, or an audit row still owed kept it from being claimed until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
+| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, or an audit row still owed kept it from being claimed, or its destination was refused or this server's own addresses could not be read, until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
 | `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
 
@@ -1092,7 +1092,8 @@ duplicate risk. What each call shows:
   request waits for you.
 - The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
   is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
-  `not_checked`. The request stays `delivered`.
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
 
 The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
 nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
@@ -1141,7 +1142,8 @@ What you see:
   request then waits for an operator: see [a request waits for its check](#a-request-waits-for-its-check).
 - The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
   is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
-  `not_checked`. The request stays `delivered`.
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
 - The circuit breaker does not count any of these, so it does not open for this cause.
 - CRL source registration uses the same reader and answers a retryable `503` (see the [server
   administration manual](user-manual/server-admin.md#registering-a-crl-source)).

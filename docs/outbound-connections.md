@@ -108,8 +108,10 @@ The destination must be a public address. The same rules apply to the token endp
   staged credential, the check of a class C request, the duplicate look of a delivered request and
   the check made when a connection is written. A send or a token request
   that finds the own addresses unknown sends nothing and ends `not_sent`; the request is tried
-  again. A credential test answers `unavailable` and the operator repeats it. A write answers
-  `503` (`own_addresses_unavailable`).
+  again. A credential test answers `unavailable` and the operator repeats it. A
+  check of a class C request is not sent and is tried again until its deadline. A duplicate look
+  reads nothing and is put off; the request stays `delivered`. A write answers `503`
+  (`own_addresses_unavailable`).
 - The time limit on the name lookup does not cover the interface read. That read is a local call
   to the operating system.
 
