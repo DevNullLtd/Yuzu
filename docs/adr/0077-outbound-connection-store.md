@@ -200,7 +200,9 @@ administrator, so it must not let the server be pointed at internal addresses.
 
     *Accepted risks (2026-12-31, accepted by the product owner).* The vendor credential is not asked for again
     when the certificate or the key name changes, because they decide what the connection shows to the vendor
-    and not who receives the credential. The key file is a plain PEM file protected by its owner and mode; it is
+    and not who receives the credential. A connection with scheme `none` has no credential, so the certificate
+    is its only authentication: a principal who can write connections can create, move or copy such a connection
+    without entering a secret. The key file is a plain PEM file protected by its owner and mode; it is
     not a Postgres column and carries no envelope, because ADR-0010 covers a secret that the database stores and
     this key never enters the database. Deleting a connection leaves the key file on disk, and a removed key may
     remain in a backup of the CA folder.
@@ -240,7 +242,7 @@ administrator, so it must not let the server be pointed at internal addresses.
   dates are judged, not those of its intermediates. A direct database edit of the certificate or the key name
   is not detected, because the credential is not bound to them. Hardware keys, keys sent over the API and
   certificate signing requests are not supported.
-- Nothing is enforced at send time by this change. The sender, when it arrives, must check the
-  allowed list and the pause flag, compare the sealed destination with the row (auditing a
-  mismatch, and a missing blob as ADR-0010 asks), vet every resolved address under the connection's
-  tier, and join before the store is destroyed.
+- The store enforces nothing at send time. The sender checks the allowed list and the pause flag,
+  compares the sealed destination with the row (auditing a mismatch, and a missing blob as ADR-0010
+  asks), vets every resolved address under the connection's tier, and joins before the store is
+  destroyed.

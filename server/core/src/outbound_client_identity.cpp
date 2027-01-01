@@ -43,6 +43,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -155,15 +156,27 @@ struct FileClientIdentitySource::ReadSlot {
     bool stuck = false;
     std::uint64_t generation = 0;
 
-    /// The worker has returned (or never started): the slot is free.
-    void release() {
-        {
-            const std::lock_guard lk(mu);
-            busy = false;
-            stuck = false;
+    /// Who holds the slot. The caller takes it and moves it into the worker; the slot is free when
+    /// the holder is destroyed: the worker has returned, or it never started.
+    class Hold {
+    public:
+        explicit Hold(std::shared_ptr<ReadSlot> slot) noexcept : slot_(std::move(slot)) {}
+        Hold(Hold&& other) noexcept = default;
+        ~Hold() {
+            if (!slot_)
+                return;
+            try {
+                const std::lock_guard lk(slot_->mu);
+                slot_->busy = false;
+                slot_->stuck = false;
+                slot_->cv.notify_all();
+            } catch (...) { // the slot then stays taken: every load is refused as a timeout
+            }
         }
-        cv.notify_all();
-    }
+
+    private:
+        std::shared_ptr<ReadSlot> slot_;
+    };
 };
 
 FileClientIdentitySource::FileClientIdentitySource(std::filesystem::path folder, ClockFn clock,
@@ -179,9 +192,9 @@ FileClientIdentitySource::read_key(std::string_view name) const {
     const auto deadline = std::chrono::steady_clock::now() + bound_;
     std::shared_ptr<ReadState> state;
     std::uint64_t generation = 0;
-    bool took_slot = false;
     try {
         state = std::make_shared<ReadState>();
+        std::optional<ReadSlot::Hold> hold; // outside the lock: freeing the slot takes it
         {
             std::unique_lock lk(slot_->mu);
             // A stuck slot ends the wait at once: the answer does not depend on the deadline. A
@@ -193,13 +206,14 @@ FileClientIdentitySource::read_key(std::string_view name) const {
                 return std::unexpected<std::string_view>("timeout");
             slot_->busy = true;
             generation = ++slot_->generation;
-            took_slot = true;
+            hold.emplace(slot_);
         }
         // The one thread of this file. It is detached because a read blocked in the file system
         // cannot be cancelled and nothing may wait for it: the caller gives up at the deadline and
         // the source may be gone by the time the read returns. It holds copies and shared owners
-        // only, so nothing it touches can be destroyed under it.
-        std::thread([reader = reader_, slot = slot_, state, key = std::string(name)] {
+        // only, so nothing it touches can be destroyed under it. It owns the slot too, which
+        // is free again once the worker is done.
+        std::thread([reader = reader_, state, key = std::string(name), slot = std::move(*hold)] {
             try {
                 std::expected<SecureBuffer, StrictKeyFault> got =
                     std::unexpected(StrictKeyFault::ReadFailed);
@@ -216,19 +230,8 @@ FileClientIdentitySource::read_key(std::string_view name) const {
                 state->cv.notify_all();
             } catch (...) { // the caller then waits for its deadline
             }
-            try {
-                slot->release();
-            } catch (...) { // the slot then stays taken: every load is refused as a timeout
-            }
         }).detach();
-    } catch (...) {
-        // Nothing was started: a worker that could not be made has no slot to keep.
-        if (took_slot) {
-            try {
-                slot_->release();
-            } catch (...) {
-            }
-        }
+    } catch (...) { // nothing was started, and the slot is free again
         return std::unexpected<std::string_view>("unreadable");
     }
 
@@ -270,17 +273,15 @@ FileClientIdentitySource::load(const TlsSettings& settings) const {
     if (now < info->not_before || now > info->not_after)
         return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);
 
-    auto bytes = read_key(settings.client_key);
-    if (!bytes)
-        return refuse(key_name, bytes.error());
-
     auto state = std::make_unique<ClientIdentityState>();
     {
+        const auto bytes = read_key(settings.client_key); // wiped when this block ends
+        if (!bytes)
+            return refuse(key_name, bytes.error());
         const BioPtr in{BIO_new_mem_buf(bytes->data(), static_cast<int>(bytes->size()))};
         if (in)
             state->key.reset(PEM_read_bio_PrivateKey(in.get(), nullptr, refuse_password, nullptr));
     }
-    bytes->wipe();
     if (!state->key)
         return refuse(key_name, "not_a_key");
 

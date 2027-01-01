@@ -406,8 +406,8 @@ MUTANTS = [
     # reported even when the key file is missing or unsafe"
     ("84-identity-expiry-judged-after-the-file-is-opened", "outbound_client_identity.cpp", [
         ('    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n\n', "\n"),
-        ("    if (!bytes)\n        return refuse(key_name, bytes.error());\n",
-         "    if (!bytes)\n        return refuse(key_name, bytes.error());\n"
+        ("        if (!bytes)\n            return refuse(key_name, bytes.error());\n",
+         "        if (!bytes)\n            return refuse(key_name, bytes.error());\n"
          '    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n')]),
     # same case, section "a second outside it, either side"
     ("85-identity-expiry-not-checked", "outbound_client_identity.cpp", [
@@ -470,7 +470,7 @@ MUTANTS = [
         ("            if (!free_or_stuck || slot_->stuck)\n", "            if (!free_or_stuck)\n")]),
     # same case: after the reader returns, the next load succeeds
     ("165-identity-slot-not-given-back-by-the-worker", "outbound_client_identity.cpp", [
-        ("            try {\n                slot->release();\n", "            try {\n                (void)slot;\n")]),
+        ("                slot_->busy = false;\n", "")]),
     # "loads that overlap and are healthy all succeed, one read at a time"
     ("166-identity-two-reads-at-once", "outbound_client_identity.cpp", [
         ("[this] { return slot_->stuck || !slot_->busy; }", "[this] { return true; }")]),
