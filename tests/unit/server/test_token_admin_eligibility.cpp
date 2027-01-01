@@ -35,6 +35,11 @@ E judge(const Token& t, const TokenAdminPolicy& policy = {}) {
 
 } // namespace
 
+static_assert(target_class_policy(make_token_admin_policy(-1)).unlimited);
+static_assert(target_class_policy(make_token_admin_policy(30)).max_lineage_secs == 30 * 86400);
+static_assert(!target_class_policy(make_token_admin_policy(30)).unlimited);
+static_assert(target_class_policy(make_token_admin_policy(0)).unlimited);
+
 TEST_CASE("token admin policy: default, days, no limit", "[token][admin][eligibility]") {
     CHECK(TokenAdminPolicy{}.max_lineage_secs == 90 * kDay);
     CHECK_FALSE(TokenAdminPolicy{}.unlimited);
