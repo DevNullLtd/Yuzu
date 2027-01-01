@@ -211,6 +211,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         const std::size_t lines_before = k.lines.size();
         const std::size_t unreadable_before = k.res.version_unreadable;
         const Stop stop_before = k.res.stop;
+        const std::size_t held = kind == Kind::java ? quota.held(c.root, c.anchor_app) : 0;
         bool full = false;
         bool bytes_full = false;
         const auto add = [&](Row&& r) {
@@ -250,10 +251,13 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             break;
         }
         if (bounded.now() >= deadline) {
-            // The walk ends here, so the shared counters and the folder quota need no rollback.
+            // The walk ends here. The shared counters are the slice's own and need no rollback; the
+            // folder's count is carried by the cursor, so it is put back.
             k.lines.resize(lines_before);
             k.res.version_unreadable = unreadable_before;
             k.res.stop = stop_before;
+            if (kind == Kind::java)
+                quota.seed(c.root, c.anchor_app, held);
             return SinkVerdict::stop_time;
         }
         return bytes_full ? SinkVerdict::bytes_full : full ? SinkVerdict::kind_full : SinkVerdict::more;

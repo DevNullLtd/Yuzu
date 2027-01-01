@@ -1202,6 +1202,40 @@ TEST_CASE("pass: a file whose read ran past the slice's deadline is read again b
     }
 }
 
+// The cursor carries the count of the folder it lies inside, so a cut archive must leave nothing in that count. The
+// first archive holds 2,999 of the folder's 3,000 rows and the deadline passes while the second is being read.
+TEST_CASE("sweep pass: an archive cut by the deadline leaves no charge in its folder's row quota",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/r/one/a-1.0.jar", fat_jar(2998));
+    tree.add_file("/r/one/b-1.0.jar", jar());
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    const auto whole_rows = comp_lines(whole[0]);
+    REQUIRE(whole_rows.size() == 3000);
+
+    tree.fail_read = [&tree](const std::string& path, std::uint64_t, std::size_t) {
+        if (path == "/r/one/b-1.0.jar")
+            tree.clock += 100s; // this read returns, and the deadline has passed
+        return false;
+    };
+    std::string token;
+    const auto first = one_slice(tree, 1000000, token);
+    REQUIRE_FALSE(token.empty());
+    tree.fail_read = {};
+    const auto second = one_slice(tree, 1000000, token);
+    CHECK(token.empty());
+
+    auto comps = comp_lines(first);
+    CHECK(comps.size() == 2999);
+    const auto late = comp_lines(second);
+    REQUIRE(late.size() == 1);
+    CHECK(late[0].find("|/r/one/b-1.0.jar|") != std::string::npos);
+    CHECK(second.status == YUZU_RESULT_STATUS_OK); // no anchor_rows cause
+    comps.insert(comps.end(), late.begin(), late.end());
+    CHECK((sorted(comps) == sorted(whole_rows))); // parenthesised: a failure does not print 3,000 rows
+}
+
 TEST_CASE("sweep pass: a place one slice could not read keeps the pass from reading complete",
           "[runtime][component_sweep][components][pass_rows]") {
     MemTree tree;
