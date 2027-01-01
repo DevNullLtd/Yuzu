@@ -1099,6 +1099,90 @@ TEST_CASE("sweep pass: a Java folder's row quota continues across the cut a slic
     }
 }
 
+// On-demand actions: the slice's deadline passes while the second file is being opened, so its reads are refused. That
+// slice keeps nothing of it, and the next one reads it again. The two Java archives share a folder whose quota is two.
+TEST_CASE("pass: a file whose read ran past the slice's deadline is read again by the next slice",
+          "[runtime][component_sweep][components][pass_rows]") {
+    struct Late {
+        std::size_t kind;
+        std::string first, first_bytes, late, late_bytes; // paths in walk order
+        std::string late_row;                             // how the late file's row begins, read in full
+    };
+    const std::vector<Late> cases{
+        {kJava, "/r/app/a-1.0.jar", jar(), "/r/app/b.jar",
+         build_zip({stored("META-INF/MANIFEST.MF", "Implementation-Version: 2.5\n")}).bytes,
+         "comp|java|b|2.5|manifest|"},
+        {kPython, "/r/a-1.0.dist-info/METADATA", kPyMeta, "/r/b-2.0.dist-info/METADATA",
+         "Metadata-Version: 2.1\nName: late\nVersion: 2.5\n\n", "comp|python|late|2.5|metadata|"},
+        {kNode, "/r/node_modules/express/package.json", kPkgJson, "/r/node_modules/zed/package.json",
+         R"({"name":"zed","version":"2.5"})", "comp|node|zed|2.5|package_json|"},
+        {kNative, "/r/liba.so.1", "x", "/r/libz.so.1", "x", "comp|native|"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.late);
+        MemTree tree;
+        tree.add_file(c.first, c.first_bytes);
+        tree.add_file(c.late, c.late_bytes);
+        Targets t;
+        t.roots = {"/r"};
+        CursorKey key{};
+        key.fill(0x44);
+        const PlanHash plan{};
+        std::vector<Answer> slices;
+        std::string token;
+        do {
+            PassContext pass;
+            pass.plan = plan;
+            pass.key = key;
+            if (!token.empty()) {
+                pass.previous = open_cursor(token, key, plan);
+                REQUIRE(pass.previous.has_value());
+                pass.state.resume = resume_of(*pass.previous);
+            }
+            const auto make_fs = [&tree, &c, first = slices.empty()](const Targets&) {
+                FsOps fs = tree.ops();
+                if (first)
+                    fs.open_file = [&tree, &c, open = fs.open_file](const std::string& path) {
+                        if (path == c.late)
+                            tree.clock += 100s;
+                        return open(path);
+                    };
+                return fs;
+            };
+            const auto pruned = [](std::string_view, std::size_t) {};
+            WalkLimits lim = c.kind == kPython ? python_limits() : c.kind == kNative ? native_limits() : WalkLimits{};
+            if (c.kind == kJava)
+                lim.max_rows_per_anchor = 2;
+            lim.pass = &pass;
+            slices.push_back(
+                c.kind == kJava     ? answer_scan("linux", t, make_fs, lim)
+                : c.kind == kPython ? answer_python("linux", t, make_fs, pruned, lim)
+                : c.kind == kNode   ? answer_node("linux", t, make_fs, pruned, lim)
+                                    : answer_native("linux", t, make_fs, lim, readers().native, readers().parse));
+            token.clear();
+            for (const auto& l : slices.back().lines)
+                if (l.starts_with("cursor|"))
+                    token = l.substr(7);
+        } while (!token.empty() && slices.size() < 3);
+
+        const auto lines_with = [&slices](std::size_t n, std::string_view prefix) {
+            std::vector<std::string> v;
+            for (const auto& l : slices[n].lines)
+                if (l.starts_with(prefix))
+                    v.push_back(l);
+            return v;
+        };
+        REQUIRE(slices.size() == 2);
+        REQUIRE(lines_with(0, "comp|").size() == 1);
+        CHECK(lines_with(0, "comp|")[0].find("|" + c.first + "|") != std::string::npos);
+        REQUIRE(lines_with(1, "comp|").size() == 1);
+        CHECK(lines_with(1, "comp|")[0].starts_with(c.late_row));
+        CHECK(lines_with(1, "comp|")[0].find("|" + c.late + "|") != std::string::npos);
+        CHECK(lines_with(1, "coverage|") ==
+              std::vector<std::string>{"coverage|complete|slices=2|prior_gaps=0|consistency=not_a_snapshot"});
+    }
+}
+
 TEST_CASE("sweep pass: a place one slice could not read keeps the pass from reading complete",
           "[runtime][component_sweep][components][pass_rows]") {
     MemTree tree;

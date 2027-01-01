@@ -330,8 +330,10 @@ struct RowBytes {
 /**
  * Walks `roots` for one kind and reads each candidate as the walk finds it: `read(c, record)` answers
  * SinkVerdict::more, or kind_full when no more rows are wanted (and `record(Stop)` takes a cause of its
- * own). A candidate found after `deadline` is not read and ends the walk. The walk's cause, when it
- * has one, is the result's `stop` and replaces what `record` took first; `stats` are the walk's.
+ * own). A candidate found after `deadline` is not read and ends the walk. In a sliced pass, a candidate
+ * whose read ran past `deadline` leaves nothing behind and the next slice reads it again. The walk's
+ * cause, when it has one, is the result's `stop` and replaces what `record` took first; `stats` are the
+ * walk's.
  */
 template <class Read>
 inline void walk_and_read(ScanResult& out, std::span<const std::string> roots, const WalkLimits& limits,
@@ -348,7 +350,26 @@ inline void walk_and_read(ScanResult& out, std::span<const std::string> roots, c
     const SharedWalkResult walked = walk_kinds(
         {&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs, deadline,
         [&](std::size_t, Candidate&& c) {
-            return fs.now() >= deadline ? SinkVerdict::stop_time : read(c, record);
+            if (fs.now() >= deadline)
+                return SinkVerdict::stop_time;
+            if (slice == nullptr) // no later slice: the row stands, and the scan's last check says budget_time
+                return read(c, record);
+            const std::size_t rows = out.rows.size();
+            const std::size_t unreadable = out.version_unreadable;
+            const Stop first = readers;
+            const auto& quota = slice->reader_rows;
+            const std::size_t held = quota.kept ? quota.kept(0, c.root, c.anchor_app) : 0;
+            const SinkVerdict verdict = read(c, record);
+            if (fs.now() < deadline)
+                return verdict;
+            // A read of this candidate may have been refused, so nothing of it is kept, the folder's count
+            // included: the cursor carries that count.
+            out.rows.resize(rows);
+            out.version_unreadable = unreadable;
+            readers = first;
+            if (quota.seed)
+                quota.seed(0, c.root, c.anchor_app, held);
+            return SinkVerdict::stop_time;
         },
         kMaxOrderedRetainedBytes, slice);
     out.stats = walked.kinds[0].stats;
