@@ -699,9 +699,27 @@ using yuzu::server::test::TestRouteSink;
 
 constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 
-/// The three routes registered on a TestRouteSink over `make_ports(runner, jobs, approvals)`: the
-/// ONE production binding. The principal the routes see is `session`, which a case may change (an
-/// engine session, another user).
+/// `make_ports(runner, jobs, approvals)` plus the three selector ports, which the server binds over
+/// its own reads: here over this stack's registry and visible set, with a fleet administrator.
+routes::Ports ports_for(Stack& fx, FileSearchJobRunner& runner) {
+    namespace software_sync = yuzu::server::software_sync;
+    routes::Ports ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+    ports.caller_unfiltered = [&fx](const yuzu::server::auth::Session&) {
+        return std::optional<bool>{!fx.visible.has_value()};
+    };
+    ports.fleet_admin = [](const yuzu::server::auth::Session&) { return std::optional<bool>{true}; };
+    ports.resolve = [&fx](const yuzu::server::auth::Session&,
+                          const software_sync::Selector& selector) {
+        software_sync::Expansion ex;
+        ex.all_ids = [&fx] { return fx.registry.all_ids(); };
+        return software_sync::resolve_targets(selector, fx.visible, ex);
+    };
+    return ports;
+}
+
+/// The three routes registered on a TestRouteSink over `ports_for`: the production binding of the
+/// job ports. The principal the routes see is `session`, which a case may change (an engine
+/// session, another user).
 struct Api {
     Stack& fx;
     yuzu::server::auth::Session session;
@@ -751,7 +769,7 @@ struct Api {
             return {.admitted = true, .scope = read_scope, .session = session};
         };
         deps.metrics = &fx.metrics;
-        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        deps.ports = ports_for(fx, runner);
         routes::register_file_search_job_routes(sink, std::move(deps));
     }
 
@@ -934,7 +952,9 @@ TEST_CASE("approval_always: an administrator is asked for an approval and the ap
     const routes::CreateAudit audit = [](std::string_view, const std::string&) { return true; };
     yuzu::server::file_search_job_api::CreateRequest request{.spec = spec(), .agent_ids = kOneAgent};
     const auto run = [&](routes::ApprovalRule rule) {
-        return routes::start(ports, &fx.metrics, rule, request, "alice", {}, audit);
+        yuzu::server::auth::Session alice;
+        alice.username = "alice";
+        return routes::start(ports, &fx.metrics, rule, request, alice, {}, audit);
     };
 
     const auto asked = run(routes::ApprovalRule::approval_always);
@@ -1377,7 +1397,7 @@ TEST_CASE("results route 4: two pages of a real job hold every stored row once, 
 
 namespace {
 
-/// The production MCP handler over the SAME `make_ports` binding the routes get.
+/// The production MCP handler over the SAME ports the routes get.
 struct Mcp {
     Stack& fx;
     yuzu::server::auth::Session session;
@@ -1395,7 +1415,7 @@ struct Mcp {
         session.auth_source = "api_token";
         session.mcp_tier = tier;
         yuzu::server::mcp::file_search_job_tools::Deps deps;
-        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        deps.ports = ports_for(fx, runner);
         deps.audit_as_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
                                    const std::string&, const std::string&, const std::string&,
                                    const std::string&, const std::string&,

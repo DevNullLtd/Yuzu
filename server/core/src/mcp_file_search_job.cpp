@@ -218,7 +218,7 @@ std::optional<Answer> create(const Deps& d, const Caller& c, const nlohmann::jso
     return guarded(d, c, routes::kCreateVerb, "", [&](Rows& rows) -> std::optional<Answer> {
         const routes::Ports& p = d.ports;
         if (!wired(d, c) || !p.precheck || !p.create || !p.find_started || !p.spend ||
-            !p.pending_count_for || !p.mint)
+            !p.pending_count_for || !p.mint || !p.caller_unfiltered || !p.fleet_admin || !p.resolve)
             return unwired();
         std::optional<Answer> out;
         if (!admit(c, rows, routes::kCreateVerb, "", out))
@@ -236,7 +236,7 @@ std::optional<Answer> create(const Deps& d, const Caller& c, const nlohmann::jso
                               ? routes::ApprovalRule::approval_always
                               : routes::ApprovalRule::role_or_approval;
         const routes::StartOutcome started = routes::start(
-            p, d.metrics, rule, *parsed, c.session.username,
+            p, d.metrics, rule, *parsed, c.session,
             routes::make_origin(d.event_for_session, c.request, c.session), audit);
         if (started.kind == routes::StartOutcome::Kind::refused)
             return refusal(started.token);

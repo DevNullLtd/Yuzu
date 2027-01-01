@@ -33,6 +33,7 @@ namespace ie = yuzu::server::instruction_execute;
 namespace mcp = yuzu::server::mcp;
 namespace oa = yuzu::test::openapi;
 namespace routes = yuzu::server::file_search_job_routes;
+namespace software_sync = yuzu::server::software_sync;
 namespace tools = yuzu::server::mcp::file_search_job_tools;
 using nlohmann::json;
 using yuzu::server::AuditEvent;
@@ -77,6 +78,12 @@ struct Rig {
     std::optional<auth::Session> second; ///< the second resolution; unset = the same session
     bool resolves = true;                ///< false: the second resolution answers nothing
     bool perm_admits = true;
+    std::optional<bool> unfiltered_answer{true};
+    std::optional<bool> fleet_admin_answer{true};
+    software_sync::Resolved resolved_answer{.status = software_sync::Resolved::Status::Ok,
+                                            .caller_unfiltered = true,
+                                            .ids = {"b2", "a1"}};
+    std::vector<software_sync::Selector> selectors; ///< what `resolve` was asked
     int gate_asks = 0;       ///< how many times the Response:Read gate was asked
     bool read_admits = true; ///< its answer
     std::vector<Row> rows;
@@ -164,6 +171,19 @@ struct Rig {
         d.ports.mint = [this](const std::string&, const std::string&) {
             calls.push_back("mint");
             return mint_answer;
+        };
+        d.ports.caller_unfiltered = [this](const auth::Session&) {
+            calls.push_back("caller_unfiltered");
+            return unfiltered_answer;
+        };
+        d.ports.fleet_admin = [this](const auth::Session&) {
+            calls.push_back("fleet_admin");
+            return fleet_admin_answer;
+        };
+        d.ports.resolve = [this](const auth::Session&, const software_sync::Selector& selector) {
+            calls.push_back("resolve");
+            selectors.push_back(selector);
+            return resolved_answer;
         };
         d.ports.view = [this](const std::string&, const std::string& actor) {
             calls.push_back("view");
@@ -473,6 +493,10 @@ TEST_CASE("mcp file search job: an unwired dependency is an internal error with 
         {"second", [](tools::Deps&, tools::Caller& c) { c.resolve_again = nullptr; }}};
     const std::vector<std::vector<std::pair<std::string, Break>>> ports{
         {{"precheck", [](tools::Deps& d, tools::Caller&) { d.ports.precheck = nullptr; }},
+         {"caller_unfiltered",
+          [](tools::Deps& d, tools::Caller&) { d.ports.caller_unfiltered = nullptr; }},
+         {"fleet_admin", [](tools::Deps& d, tools::Caller&) { d.ports.fleet_admin = nullptr; }},
+         {"resolve", [](tools::Deps& d, tools::Caller&) { d.ports.resolve = nullptr; }},
          {"create", [](tools::Deps& d, tools::Caller&) { d.ports.create = nullptr; }},
          {"find_started", [](tools::Deps& d, tools::Caller&) { d.ports.find_started = nullptr; }},
          {"spend", [](tools::Deps& d, tools::Caller&) { d.ports.spend = nullptr; }},

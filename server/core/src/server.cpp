@@ -16463,10 +16463,13 @@ private:
         return out;
     }
 
-    /// Selector -> the caller's candidate ids for a "Sync now" fleet run. Only the store reads live
-    /// here; the confinement and every fail-closed branch are software_sync::resolve_targets.
+    /// Selector -> the caller's candidate ids, for a "Sync now" fleet run and a file search job.
+    /// Only the store reads live here; the confinement and every fail-closed branch are
+    /// software_sync::resolve_targets. `ref_prefix` names the surface on the audit rows of a scope
+    /// expression that could not be evaluated.
     [[nodiscard]] yuzu::server::software_sync::Resolved
-    software_sync_resolve(const auth::Session& sess, const yuzu::server::software_sync::Selector& sel) {
+    software_sync_resolve(const auth::Session& sess, const yuzu::server::software_sync::Selector& sel,
+                          std::string_view ref_prefix = "__sync__-scope-") {
         namespace software_sync = yuzu::server::software_sync;
         software_sync::Expansion ex;
         bool partial = false; // #2673: set by the same read that lists the fleet
@@ -16486,14 +16489,14 @@ private:
             return ids;
         };
         ex.scope_matches =
-            [this, &sess](const std::string& expression)
+            [this, &sess, ref_prefix](const std::string& expression)
             -> software_sync::ScopeExpansion {
             // The same ladder a real dispatch uses (alias -> owner
             // check -> parse -> registry evaluation, fail closed).
             const std::string role = auth::role_to_string(sess.role);
             const std::string ref_id =
-                "__sync__-scope-" + auth::AuthManager::bytes_to_hex(
-                                        auth::AuthManager::random_bytes(8));
+                std::string(ref_prefix) + auth::AuthManager::bytes_to_hex(
+                                              auth::AuthManager::random_bytes(8));
             yuzu::server::ScopeLadderAudit audit;
             audit.resolution_failed = [&](const std::string& ref) {
                 audit_scope_resolution_failed(sess.username, role, ref_id, ref);
@@ -27772,8 +27775,23 @@ private:
         // runner and the approval manager: both are reset after it.
         // Shared with the MCP twins (set_file_search_job_deps below): one binding, so there is
         // one place that mints and spends.
-        const auto file_search_job_ports = yuzu::server::file_search_job_routes::make_ports(
+        auto file_search_job_ports = yuzu::server::file_search_job_routes::make_ports(
             file_search_job_runner_.get(), file_search_job_store_.get(), approval_manager_.get());
+        // A `scope` / `scope_expression` request, REST and MCP alike: the reads of the Software
+        // page's sync.
+        file_search_job_ports.caller_unfiltered =
+            [this](const auth::Session& sess) -> std::optional<bool> {
+            if (!exec_visible_reads_available(sess))
+                return std::nullopt;
+            return !derive_exec_visible(sess).has_value();
+        };
+        file_search_job_ports.fleet_admin = [this](const auth::Session& sess) {
+            return fleet_admin_grant(sess);
+        };
+        file_search_job_ports.resolve =
+            [this](const auth::Session& sess, const yuzu::server::software_sync::Selector& sel) {
+                return software_sync_resolve(sess, sel, "file-search-scope-");
+            };
         {
             HttplibRouteSink file_search_job_sink{*web_server_};
             yuzu::server::file_search_job_routes::register_file_search_job_routes(

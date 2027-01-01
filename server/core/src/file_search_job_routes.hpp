@@ -39,6 +39,14 @@
 /// for a request the runner would refuse for a reason of its own. The route writes an `attempted`
 /// row before the mint and before the spend, and a row that does not persist mints and spends
 /// nothing and answers `audit_unavailable` (ADR-0033 section 9).
+///
+/// TARGETS. A `scope` / `scope_expression` request is turned into device ids before anything is
+/// judged, minted or spent, by the rules of the Software page's sync (`software_sync`): the ids are
+/// confined to the caller's `Execution:Execute` visibility, naming all devices needs unrestricted
+/// visibility and the global `ManagementGroup:Write`, and an answer the server cannot give is
+/// `unavailable`, never all devices and never none. The job stores the ids. Membership is read at
+/// create, and again at the spend of an approval (which covers only the same set), never at
+/// dispatch.
 
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
@@ -112,6 +120,17 @@ struct Ports {
     std::function<std::expected<std::string, SubmitError>(const std::string& submitted_by,
                                                           const std::string& subject)>
         mint;
+    // A `scope` / `scope_expression` request. `make_ports` leaves these three empty: the server
+    // binds them over its session and fleet reads. nullopt = the server cannot say.
+    /// Whether the session's `Execution:Execute` visibility is unrestricted.
+    std::function<std::optional<bool>(const auth::Session& session)> caller_unfiltered;
+    /// The global `ManagementGroup:Write` answer, the other half of naming all devices.
+    std::function<std::optional<bool>(const auth::Session& session)> fleet_admin;
+    /// The devices a selector names, confined to the session's visibility
+    /// (`software_sync::resolve_targets`).
+    std::function<software_sync::Resolved(const auth::Session& session,
+                                          const software_sync::Selector& selector)>
+        resolve;
 };
 
 /// The ONE production binding of `Ports`. A null pointer leaves the ports that need it empty.
@@ -190,11 +209,13 @@ enum class ApprovalRule {
     approval_always,
 };
 
-/// The ONE create sequence: a job, or the approval mint and spend of a creator who needs one (THE
-/// APPROVAL FLOW above, and `ApprovalRule`). A null `metrics` counts nothing.
+/// The ONE create sequence: the devices the request names (TARGETS above), then a job, or the
+/// approval mint and spend of a creator who needs one (THE APPROVAL FLOW above, and
+/// `ApprovalRule`). `session` is the gated one, and the creator is its user. A null `metrics`
+/// counts nothing.
 [[nodiscard]] StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics,
                                  ApprovalRule rule, const file_search_job_api::CreateRequest& rq,
-                                 const std::string& username,
+                                 const auth::Session& session,
                                  const FileSearchJobRunner::Origin& origin, const CreateAudit& audit);
 
 /// Who asked and from where, copied from the one audit-event builder a session-bound row uses.

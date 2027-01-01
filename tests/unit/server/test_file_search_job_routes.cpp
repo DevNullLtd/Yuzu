@@ -495,6 +495,11 @@ struct Rig {
     std::expected<void, ConsumeError> spend_answer{};
     std::expected<int, StoreReadError> pending_answer{0};
     std::expected<std::string, SubmitError> mint_answer{std::string("A1B2C3D4E5F6G7H8")};
+    std::optional<bool> unfiltered_answer{true};
+    std::optional<bool> fleet_admin_answer{true};
+    software_sync::Resolved resolved_answer{.status = software_sync::Resolved::Status::Ok,
+                                            .caller_unfiltered = true,
+                                            .ids = {"b2", "a1"}};
     std::expected<FileSearchJobRunner::CancelResult, std::string> cancel_answer{
         FileSearchJobRunner::CancelResult{"cancelled", "cancelled", true}};
     std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
@@ -517,6 +522,7 @@ struct Rig {
     std::vector<std::pair<std::string, std::string>> spends; ///< approval id, consumed_by
     ConsumePrecondition precondition;
     std::vector<std::pair<std::string, std::string>> mints; ///< submitted_by, subject
+    std::vector<software_sync::Selector> selectors;         ///< what `resolve` was asked
     std::vector<std::string> cancels;
     std::vector<std::string> views;
     struct ResultsCall {
@@ -655,6 +661,19 @@ struct Rig {
             mints.emplace_back(submitted_by, subject);
             return mint_answer;
         };
+        p.caller_unfiltered = [this](const auth::Session&) {
+            calls.push_back("caller_unfiltered");
+            return unfiltered_answer;
+        };
+        p.fleet_admin = [this](const auth::Session&) {
+            calls.push_back("fleet_admin");
+            return fleet_admin_answer;
+        };
+        p.resolve = [this](const auth::Session&, const software_sync::Selector& selector) {
+            calls.push_back("resolve");
+            selectors.push_back(selector);
+            return resolved_answer;
+        };
         return p;
     }
 
@@ -760,7 +779,8 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         CHECK(rig.calls.empty());
     }
     // Each port the create sequence uses is needed by it, one by one.
-    for (const char* missing : {"precheck", "create", "find_started", "spend", "pending_count_for", "mint"}) {
+    for (const char* missing : {"precheck", "create", "find_started", "spend", "pending_count_for", "mint",
+                                "caller_unfiltered", "fleet_admin", "resolve"}) {
         Rig rig;
         auto deps = rig.deps();
         if (std::string_view(missing) == "precheck") deps.ports.precheck = nullptr;
@@ -769,6 +789,9 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         if (std::string_view(missing) == "spend") deps.ports.spend = nullptr;
         if (std::string_view(missing) == "pending_count_for") deps.ports.pending_count_for = nullptr;
         if (std::string_view(missing) == "mint") deps.ports.mint = nullptr;
+        if (std::string_view(missing) == "caller_unfiltered") deps.ports.caller_unfiltered = nullptr;
+        if (std::string_view(missing) == "fleet_admin") deps.ports.fleet_admin = nullptr;
+        if (std::string_view(missing) == "resolve") deps.ports.resolve = nullptr;
         TestRouteSink sink;
         routes::register_file_search_job_routes(sink, deps);
         INFO(missing);
@@ -1056,7 +1079,7 @@ TEST_CASE("file search job routes: under approval_always a request with no id mi
         return true;
     };
     const auto run = [&](routes::ApprovalRule rule) {
-        return routes::start(rig.ports(), &rig.metrics, rule, *request, "alice", {}, audit);
+        return routes::start(rig.ports(), &rig.metrics, rule, *request, rig.session, {}, audit);
     };
     using Calls = std::vector<std::string>;
 
@@ -1784,4 +1807,131 @@ TEST_CASE("file search job routes: a second account refused inside the results r
     CHECK(rig.audit.front().action == "file_search_job.results");
     CHECK(rig.audit.front().result == "denied");
     CHECK(rig.audit.front().detail == "reason=principal_changed now=mallory");
+}
+
+// ── a scope / scope_expression request ──────────────────────────────────────
+
+namespace {
+
+json selector_body(const char* key = "scope", const char* value = "__all__") {
+    return json{{"root", "/srv"}, {"pattern", "*.log"}, {key, value}};
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: a selector is resolved first, and the resolved ids are what the "
+          "job, the approval and the rows count",
+          "[file_search_job][routes]") {
+    using Calls = std::vector<std::string>;
+    const auto after_resolve = [](std::initializer_list<const char*> rest) {
+        Calls calls{"caller_unfiltered", "fleet_admin", "resolve"};
+        calls.insert(calls.end(), rest.begin(), rest.end());
+        return calls;
+    };
+
+    SECTION("an administrator: create gets the resolved ids") {
+        Rig rig;
+        CHECK(rig.post(selector_body())->status == 202);
+        CHECK(rig.calls == after_resolve({"create"}));
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().ids == std::vector<std::string>{"b2", "a1"});
+        CHECK(rig.creates.front().creator == "alice");
+        REQUIRE(rig.selectors.size() == 1);
+        CHECK(rig.selectors.front().arm == DispatchArm::Broadcast);
+        CHECK(rig.selectors.front().expr == "__all__");
+    }
+    SECTION("the approval request: judged and minted for the resolved ids") {
+        Rig rig;
+        rig.create_answer = std::unexpected(std::string("creator_not_administrator"));
+        CHECK(rig.post(selector_body())->status == 202);
+        CHECK(rig.calls == after_resolve({"create", "precheck", "pending_count_for", "mint"}));
+        REQUIRE(rig.audit.size() == 2);
+        CHECK(rig.audit[0].detail == "step=approval_mint targets=2");
+        CHECK(rig.audit[1].detail == "approval=A1B2C3D4 targets=2");
+    }
+    SECTION("the spend resolves again before it reads or spends anything") {
+        Rig rig;
+        auto body = selector_body();
+        body["approval_id"] = "ticket-1";
+        CHECK(rig.post(body)->status == 202);
+        CHECK(rig.calls == after_resolve({"precheck", "find_started", "spend", "create"}));
+    }
+    SECTION("an empty set goes on to the job's own judgment") {
+        Rig rig;
+        rig.resolved_answer.ids.clear();
+        rig.create_answer = std::unexpected(std::string("empty_targets"));
+        const auto res = rig.post(selector_body("scope", "group:none"));
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "empty_targets");
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().ids.empty());
+    }
+    SECTION("explicit ids ask none of the three") {
+        Rig rig;
+        CHECK(rig.post(create_body())->status == 202);
+        CHECK(rig.calls == Calls{"create"});
+    }
+}
+
+TEST_CASE("file search job routes: a selector that cannot be answered, or may not be used, reaches "
+          "neither the job nor the approval",
+          "[file_search_job][routes]") {
+    struct Case {
+        const char* name;
+        json body;
+        std::function<void(Rig&)> arrange;
+        int status;
+        const char* reason;
+        bool resolves; ///< `resolve` was asked
+    };
+    using Status = software_sync::Resolved::Status;
+    const auto group = selector_body("scope", "group:g1");
+    const auto all = selector_body();
+    const auto expr = selector_body("scope_expression", "ostype ==");
+    const std::vector<Case> cases{
+        {"visibility unknown", group, [](Rig& r) { r.unfiltered_answer.reset(); }, 503,
+         "unavailable", false},
+        {"fleet grant unknown", all, [](Rig& r) { r.fleet_admin_answer.reset(); }, 503,
+         "unavailable", false},
+        {"all devices by a filtered caller who holds the grant", all,
+         [](Rig& r) { r.unfiltered_answer = false; }, 403, "fleet_wide_required", false},
+        {"all devices without the grant", all, [](Rig& r) { r.fleet_admin_answer = false; }, 403,
+         "fleet_wide_required", false},
+        {"all devices spelled as an expression", selector_body("scope_expression", "__all__"),
+         [](Rig& r) { r.fleet_admin_answer = false; }, 403, "fleet_wide_required", false},
+        {"an expression that does not parse", expr,
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 400, "invalid_scope", true},
+        {"a group is never an invalid expression", group,
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 503, "unavailable", true},
+        {"an aborted read", group, [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503,
+         "unavailable", true},
+        {"a list that may be missing devices", all,
+         [](Rig& r) { r.resolved_answer.partial_list = true; }, 503, "unavailable", true},
+        {"the resolver saw other visibility", group,
+         [](Rig& r) { r.resolved_answer.caller_unfiltered = false; }, 503, "unavailable", true}};
+    for (const auto& c : cases) {
+        for (const char* approval : {"", "ticket-1"}) {
+            INFO(c.name << " approval=" << approval);
+            Rig rig;
+            c.arrange(rig);
+            auto body = c.body;
+            if (*approval != '\0')
+                body["approval_id"] = approval;
+            const auto res = rig.post(body);
+            CHECK(res->status == c.status);
+            CHECK(reason_of(*res) == c.reason);
+            CHECK(body_of(*res).at("error").value("permission", std::string()).empty());
+            CHECK(rig.selectors.size() == (c.resolves ? 1u : 0u));
+            CHECK(rig.calls.size() == (c.resolves ? 3u : 2u)); // nothing past the resolution
+            CHECK(has_header(*res, "Retry-After") == (c.status == 503));
+        }
+    }
+    // A filtered caller may name a group: the resolver confines it.
+    Rig rig;
+    rig.unfiltered_answer = false;
+    rig.fleet_admin_answer = false;
+    rig.resolved_answer.caller_unfiltered = false;
+    CHECK(rig.post(group)->status == 202);
+    REQUIRE(rig.selectors.size() == 1);
+    CHECK(rig.selectors.front().arm == DispatchArm::Group);
 }

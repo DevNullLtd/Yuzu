@@ -287,11 +287,12 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         p.create(rq.spec, rq.agent_ids, rq.confirm, username, rq.approval_id, origin));
 }
 
-} // namespace
-
-StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
-                   const api::CreateRequest& rq, const std::string& username,
-                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+/// The create sequence for a request that names its devices by id.
+[[nodiscard]] StartOutcome create_or_approve(const Ports& ports, yuzu::MetricsRegistry* metrics,
+                                             ApprovalRule rule, const api::CreateRequest& rq,
+                                             const std::string& username,
+                                             const FileSearchJobRunner::Origin& origin,
+                                             const CreateAudit& audit) {
     if (!rq.approval_id.empty())
         return ticket_arm(ports, rq, username, origin, audit);
     if (rule == ApprovalRule::role_or_approval) {
@@ -300,6 +301,46 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
             return from_create(std::move(made));
     }
     return mint_approval(ports, metrics, rule, rq, username, audit);
+}
+
+/// The devices a `scope` / `scope_expression` request names, or the refusal token. Runs before
+/// anything is judged, minted or spent. An answer the server cannot give is `unavailable`, never
+/// the fleet and never nobody.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+resolve_selector(const Ports& p, const auth::Session& session, const software_sync::Selector& sel) {
+    const std::optional<bool> unfiltered = p.caller_unfiltered(session);
+    const std::optional<bool> fleet_admin = p.fleet_admin(session);
+    if (!unfiltered || !fleet_admin)
+        return std::unexpected("unavailable");
+    // Who may name all devices is software sync's rule, decided before the fleet is read.
+    if (software_sync::fleet_wide_denied(sel.arm, *unfiltered, *fleet_admin))
+        return std::unexpected("fleet_wide_required");
+    software_sync::Resolved out = p.resolve(session, sel);
+    using Status = software_sync::Resolved::Status;
+    if (sel.arm == DispatchArm::Scope && out.status == Status::InvalidScope)
+        return std::unexpected("invalid_scope"); // the parser's own text is not echoed
+    // A list that may be missing devices, or a resolver that disagrees about the caller's
+    // visibility, is not a target set.
+    if (out.status != Status::Ok || out.partial_list || out.caller_unfiltered != *unfiltered)
+        return std::unexpected("unavailable");
+    return std::move(out.ids);
+}
+
+} // namespace
+
+StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
+                   const api::CreateRequest& rq, const auth::Session& session,
+                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+    if (!rq.selector)
+        return create_or_approve(ports, metrics, rule, rq, session.username, origin, audit);
+    auto ids = resolve_selector(ports, session, *rq.selector);
+    if (!ids)
+        return refused(ids.error());
+    // From here a selector request is the id request of the devices it names: the same judgment,
+    // approval subject and audit counts.
+    api::CreateRequest named = rq;
+    named.agent_ids = std::move(*ids);
+    return create_or_approve(ports, metrics, rule, named, session.username, origin, audit);
 }
 
 FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
@@ -328,7 +369,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
     detail::ensure_correlation_id(res);
     const Ports& p = d.ports;
     if (!wired(d) || !p.precheck || !p.create || !p.find_started || !p.spend || !p.pending_count_for ||
-        !p.mint)
+        !p.mint || !p.caller_unfiltered || !p.fleet_admin || !p.resolve)
         return send_unconfigured(res);
     const auto session = admit(d, req, res, kCreateVerb, true, "");
     if (!session)
@@ -350,7 +391,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
                                              kTargetType, "", detail_text);
     };
     const StartOutcome out = start(d.ports, d.metrics, ApprovalRule::role_or_approval, *parsed,
-                                   session->username, origin, audit);
+                                   *session, origin, audit);
     if (out.kind == StartOutcome::Kind::refused)
         return send_token(res, out.token);
     send_data(res, 202, api::start_json(out.kind, out.id));
