@@ -32,8 +32,9 @@
 /// Every element visited is taken from a VisitBudget that the caller shares over one response; a
 /// spent budget is Doubt. The budget is a second line of defence: a definition that passed
 /// validation reads at most kMaxConditionListsPerDefinition lists of kMaxConditionListElements
-/// each, which is the whole budget and no more. Pure: no I/O, no clock, no state, no logging. Only
-/// an allocation failure throws.
+/// each, which is the whole budget and no more. For a job, its four condition sets and the rules
+/// of its poll are counted together by validate_definitions. Pure: no I/O, no clock, no state, no
+/// logging. Only an allocation failure throws.
 
 #include <nlohmann/json.hpp>
 

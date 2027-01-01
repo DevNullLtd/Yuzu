@@ -331,8 +331,9 @@ MUTANTS = [
         (SENDER_CPP, replace_once("        wire_key_ = *wire_key;\n", ""))]),
     # 22 a check request queued as a request of its own is sent
     ("22-sender-queued-check-request-is-sent", ("sender",), T_S_QUEUED, [
-        (SENDER_CPP, replace_once("} else if (definition->matches.has_value()) {",
-                                  "} else if (false && definition->matches.has_value()) {"))]),
+        (SENDER_CPP, replace_once(
+            "} else if (definition->matches.has_value() || is_job_poll(*definition)) {",
+            "} else if (is_job_poll(*definition)) {"))]),
     # 23 more than one row does not set duplicate_found
     ("23-sender-many-rows-do-not-set-duplicate-found", ("sender",), T_S_MAP, [
         (SENDER_CPP, replace_once(

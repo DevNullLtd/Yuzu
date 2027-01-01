@@ -414,8 +414,8 @@ promote, and no call is made), `503` (the store or the audit log is unavailable,
 
 A connection that allows a class C mutation (a pack's `probe_reconcile` definition) also authorises that
 mutation's check request: the check need not be listed, and it is sent with the connection's credential to
-the connection's host. A check request cannot be submitted as a request of its own, whatever the connection
-allows.
+the connection's host. A check request, and a read that asks about a started job (a job poll), cannot be
+submitted as a request of its own, whatever the connection allows.
 
 ### The host check
 

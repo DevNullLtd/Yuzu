@@ -218,6 +218,7 @@ T_RD_FAIL = "pack store[pg]: a read that fails is StoreUnavailable and never an 
 A_ERRORS = "pack admin: every read error has a name and a refusal"
 A_LIST = ("pack admin: the list view has the fields of its audience and says when it is cut")
 A_ONE = "pack admin: one version shows its definitions, and REST also shows the path"
+A_JOB = "pack admin: a job poll's reference shows in its path, and only for REST"
 A_MCP = "pack admin: the MCP view leaves out what a person wrote and says so"
 A_DAMAGED = "pack admin: rows that are not the pack's are Damaged for either audience"
 A_NAME = ("pack admin: a name, version, pack format or registry version that is not the pack's is "
@@ -878,8 +879,11 @@ MUTANTS = [
         (ADMIN_CPP, replace_once('out += "{$wire_key}";', 'out += "{wire_key}";'))]),
     # 118 a variable of a path is shown without braces
     ("118-path-shows-a-variable-without-braces", ("admin",), A_ONE, [
-        (ADMIN_CPP, replace_once('out += "{" + variable->name + "}";',
-                                 "out += variable->name;"))]),
+        (ADMIN_CPP, replace_once('out += "{" + alternative.name + "}";',
+                                 "out += alternative.name;"))]),
+    # 118b a job reference of a path is not shown
+    ("118b-path-shows-no-job-reference", ("admin",), A_JOB, [
+        (ADMIN_CPP, replace_once('out += "{$job_ref}";', 'out += "";'))]),
     # 119 a missing version answers 404 with another status
     ("119-not-found-refusal-is-a-400", ("admin",), A_ERRORS, [
         (ADMIN_CPP, replace_once('return {404, "no stored pack has this id", true, false};',

@@ -421,6 +421,116 @@ TEST_CASE("T-0.2a classify_send_result reads a definition the validator refuses 
 
 namespace {
 
+/// create_item() that only starts a job: a 202 starts one whose reference sits at /job/id, a 200 or
+/// 201 is delivered at once. The job's poll is the read `check_job`.
+RequestDefinition start_job() {
+    auto d = create_item();
+    d.id = "start_job";
+    d.rules = {OutcomeRule{200, 201, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+               OutcomeRule{202, 202, std::nullopt, std::nullopt, RuleOutcome::JobStarted}};
+    const auto state_is = [](std::string value) {
+        Condition c;
+        c.pointer = ptr("/state");
+        c.op = ConditionOp::Equal;
+        c.values = {std::move(value)};
+        return std::vector<Condition>{std::move(c)};
+    };
+    JobDecl job;
+    job.reference = ptr("/job/id");
+    job.poll = "check_job";
+    job.interval = 30s;
+    job.max_wait = 1h;
+    job.succeeded = state_is("done");
+    job.failed = state_is("failed");
+    job.running = state_is("running");
+    d.job = std::move(job);
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+SendResult job_answer(int status, const std::string& body) {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = Reason::Complete;
+    r.core.status = status;
+    r.core.response_headers = {{"Retry-After", "30"}};
+    r.core.response_body = body;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("T-JOB classify_send_result: a definition with a job never assumes an effect",
+          "[outbound_prepare]") {
+    const auto job = start_job();
+    const auto plain = create_item();
+    for (const auto& row : kReasons) {
+        const auto result = result_of(row);
+        INFO(reason_name(row.reason));
+        const auto v = classify_send_result(job, result, ctx());
+        // By hand: nothing reached the vendor, or an unclear send, or a 2xx that did not finish
+        // (which a plain mutation reads as an assumed effect), or a complete 200 that delivers.
+        Out want = Out::Delivered;
+        switch (row.outcome) {
+        case SendOutcome::NotSent:
+            want = Out::NoEffect;
+            break;
+        case SendOutcome::Ambiguous:
+        case SendOutcome::EffectAssumed:
+            want = Out::Ambiguous;
+            break;
+        case SendOutcome::Definite:
+            want = Out::Delivered;
+            break;
+        }
+        CHECK(v.verdict.evaluation.outcome == want);
+        CHECK_FALSE(v.verdict.job.has_value());
+        // A definition without a job reads the same transport result as assumed.
+        if (row.outcome == SendOutcome::EffectAssumed)
+            CHECK(classify_send_result(plain, result, ctx()).verdict.evaluation.outcome ==
+                  Out::EffectAssumed);
+    }
+}
+
+TEST_CASE("T-JOB classify_send_result: a 202 starts a job, and a success no rule read is unclear",
+          "[outbound_prepare]") {
+    const auto job = start_job();
+    // A 202 with a readable reference: a started job, its reference kept, the Retry-After fact
+    // read.
+    const auto started =
+        classify_send_result(job, job_answer(202, R"({"job":{"id":"job-17"}})"), ctx());
+    CHECK(started.verdict.evaluation.outcome == Out::JobStarted);
+    CHECK(started.verdict.evaluation.by_rule);
+    CHECK_FALSE(started.verdict.evaluation.undecidable);
+    REQUIRE(started.verdict.job.has_value());
+    CHECK(started.verdict.job->reference == std::optional<std::string>{"job-17"});
+    REQUIRE(started.verdict.evaluation.retry_after.has_value());
+    CHECK(started.verdict.evaluation.retry_after->delay == 30s);
+    // A 202 whose reference cannot be read, or is not a job reference, is unclear and has no
+    // reference.
+    for (const char* body : {"{}", R"({"job":{"id":""}})", R"({"job":{"id":"a/b"}})", ""}) {
+        INFO(body);
+        const auto v = classify_send_result(job, job_answer(202, body), ctx());
+        CHECK(v.verdict.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.verdict.evaluation.undecidable);
+        REQUIRE(v.verdict.job.has_value());
+        CHECK_FALSE(v.verdict.job->reference.has_value());
+    }
+    // A 200 whose own reference cannot be read, and a success no rule covers, are unclear where a
+    // plain mutation assumes the effect.
+    const auto no_ref = classify_send_result(job, job_answer(200, "{}"), ctx());
+    CHECK(no_ref.verdict.evaluation.outcome == Out::Ambiguous);
+    const auto unmatched = classify_send_result(job, job_answer(204, ""), ctx());
+    CHECK(unmatched.verdict.evaluation.outcome == Out::Ambiguous);
+    CHECK_FALSE(unmatched.verdict.job.has_value());
+    CHECK(classify_send_result(create_item(), job_answer(204, ""), ctx())
+              .verdict.evaluation.outcome == Out::EffectAssumed);
+}
+
+namespace {
+
 constexpr const char* kProbeKey = "0123456789abcdef0123456789abcdef";
 
 /// GET /items?filter=<field>=<key>: the check of a class C mutation, with the reference read from
