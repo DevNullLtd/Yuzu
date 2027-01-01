@@ -2368,6 +2368,19 @@ TEST_CASE("file_search driver: more than a thousand depth gaps end partial with 
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
+TEST_CASE("file_search driver: a second cause is still named after the first fills the cap, and the dropped count is exact",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d");
+    for (std::size_t i = 0; i < fsr::kMaxGaps + 50; ++i)
+        rig.fs.add_dir(deepest + "/e" + std::to_string(i));
+    rig.fs.dangling_dir("/r/z"); // listed after the folder of the depth gaps: another cause
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(count_rows(run, "gap|") == fsr::kMaxGaps + 1);
+    CHECK(count_rows(run, "gap|/r/z|dir_unreadable") == 1);
+    CHECK(count_rows(run, "gaps_dropped|50") == 1);
+}
+
 TEST_CASE("file_search driver: a depth gap path over the row bound is counted, never emitted",
           "[file_search][file_search_driver][depth]") {
     Rig rig;
