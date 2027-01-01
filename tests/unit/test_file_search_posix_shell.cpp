@@ -1035,7 +1035,7 @@ TEST_CASE("file_search posix: a share's Data spelling is named only where it is 
     fs::create_directories(tmp.path);
     const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
     const std::string data = "/System/Volumes/Data";
-    // case bit 0: the directory is there; bit 1: a partly verified firmlink list, no pair of which covers the share
+    // case bit 0 clear: the directory is there; bit 1: a partly verified firmlink list with no pair over the share
     for (const int variant : {0, 1, 2, 3}) {
         const bool listed = (variant & 1) == 0;
         CAPTURE(listed, variant);
