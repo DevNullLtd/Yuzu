@@ -3733,11 +3733,13 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39,
     // + 1 (OutboundConnection) = 40,
     // + 1 (OutboundRequest, PR 1.8) = 41,
-    // + 1 (OutboundRequestAll) = 42.
-    CHECK(rbac_securables_for_test().size() == 42);
-    // OutboundRequestAll is in the mirror by name, and appears once.
+    // + 1 (OutboundRequestAll) = 42,
+    // + 1 (OutboundPack) = 43.
+    CHECK(rbac_securables_for_test().size() == 43);
+    // OutboundRequestAll and OutboundPack are in the mirror by name, and appear once.
     const auto securables = rbac_securables_for_test();
     CHECK(std::count(securables.begin(), securables.end(), "OutboundRequestAll") == 1);
+    CHECK(std::count(securables.begin(), securables.end(), "OutboundPack") == 1);
 }
 
 TEST_CASE("MCP 2383: three-way dispatch classifier — knownness decides first", "[mcp][2g]") {
@@ -46266,6 +46268,11 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"submit_outbound_request",
          nlohmann::json::parse(
              R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
+        // The batch submit has the same pair, so it is gated the same way; the ticket flow is
+        // covered by test_mcp_tools_outbound.cpp ("outbound batch ticket[pg]").
+        {"submit_outbound_request_batch",
+         nlohmann::json::parse(
+             R"({"items":[{"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"}]})")},
         // The supervised tier tickets every non-read pair (the single rule in requires_approval()),
         // so each of these is gated too; a minimal instance per tool, accepted by its schema.
         {"rotate_api_token", nlohmann::json::parse(R"({"token_id":"t1"})")},

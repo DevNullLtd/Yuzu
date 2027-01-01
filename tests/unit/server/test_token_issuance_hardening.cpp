@@ -1248,11 +1248,18 @@ TEST_CASE("issuance: a bearer that may not carry administrator authority cannot 
         CHECK(store.sso_admin_token_policy_wired());
         CHECK(mint_as(bearer, now + 30 * kDay).has_value());
     }
-    SECTION("authority switched off: create keeps the default rule") {
-        const ApiToken bearer = seed_token(store, principal, "bearer", 0);
+    SECTION("authority switched off: no bearer creates a plain token, whatever either lifetime") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        const ApiToken longer = seed_token(store, principal, "longer", now + 91 * kDay);
+        const ApiToken shorter = seed_token(store, principal, "shorter", now + 30 * kDay);
         store.set_sso_admin_token_policy(make_token_admin_policy(-1));
-        refused_and_nothing_written(bearer, now + 30 * kDay);
-        CHECK(mint_as(bearer, now + 91 * kDay).has_value());
+        for (const ApiToken* bearer : {&perpetual, &longer, &shorter}) {
+            refused_and_nothing_written(*bearer, now + 1 * kDay);
+            refused_and_nothing_written(*bearer, now + 91 * kDay);
+            refused_and_nothing_written(*bearer, 0);
+        }
+        CHECK(mint_as(shorter, now + 7 * kDay, "", "readonly").has_value());
+        CHECK(mint_as(shorter, now + 7 * kDay, "payments").has_value());
     }
     SECTION("the configured limit applies to both the target and the bearer") {
         const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
@@ -1341,6 +1348,41 @@ TEST_CASE("issuance: a bearer cannot rotate its way to a later-expiring administ
     }
     SECTION("a later expiry asked for on itself") {
         refused(bearer.token_id, now + 60 * kDay);
+    }
+    SECTION("authority switched off: a never-expiring sibling") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(perpetual.token_id, std::nullopt);
+    }
+    SECTION("authority switched off: a later expiry asked for on itself") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(bearer.token_id, now + 200 * kDay);
+    }
+    SECTION("authority switched off: itself, expiry unchanged, still rotates") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        CHECK(rotate_as_bearer(bearer.token_id, std::nullopt).has_value());
+    }
+    SECTION("authority switched off: re-serving an in-flight successor that expires later") {
+        const ApiToken sibling = seed_token(store, principal, "sibling", now + 30 * kDay);
+        set_instants(pool, bearer.token_id, now, now, now + 30 * kDay);
+        set_instants(pool, sibling.token_id, now, now, now + 30 * kDay);
+        REQUIRE(store
+                    .rotate_token(sibling.token_id, 7 * kDay, now_s(), principal, "", "",
+                                  now + 200 * kDay)
+                    .has_value());
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(sibling.token_id, std::nullopt);
+    }
+    SECTION("authority switched off: a later tiered sibling still rotates") {
+        const ApiToken tiered =
+            seed_token(store, principal, "tiered", now + 60 * kDay, "", "supervised");
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        CHECK(rotate_as_bearer(tiered.token_id, std::nullopt).has_value());
+    }
+    SECTION("authority switched off: a later sibling over the default limit") {
+        const ApiToken later = seed_token(store, principal, "later", now + 200 * kDay);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(later.token_id, std::nullopt);
     }
     SECTION("itself, expiry unchanged") {
         CHECK(rotate_as_bearer(bearer.token_id, std::nullopt).has_value());

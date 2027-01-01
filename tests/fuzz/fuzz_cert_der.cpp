@@ -5,9 +5,9 @@
 // file, so each function must be total (never read out of range, never throw) and what it returns must stay
 // inside its input (the harness aborts otherwise).
 //
-// It includes no libcrypto header: the container build (.clusterfuzzlite/build.sh) compiles harnesses
-// directly with no dependency manager and has no OpenSSL. decode_x509 (cert_x509.hpp) is libcrypto's and is
-// covered by a truncate-and-flip sweep in the unit suite instead.
+// It includes no libcrypto header: this target's closure is the STL only. decode_x509 (cert_x509.hpp) is
+// libcrypto's: the unit suite covers it with a truncate-and-flip sweep, and the whole-file certificate targets
+// reach it through decode_object.
 //
 // The first input byte modulo 5 picks the target, the rest is its input: 0 the object framing, 1 the whole
 // certificate walk, 2 PEM framing over the bytes as text (and the windows of a body it names oversize, which must hash to its id), 3 the small value decoders (the second byte picks

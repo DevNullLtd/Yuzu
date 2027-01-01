@@ -38,7 +38,8 @@
  *
  * Deliberately conservative: a receipt that resolves to anything other than
  * Committed holds its application's generation until a genuine recovery (a late
- * success the runtime adopts) or a fresh successful application replaces it,
+ * success the runtime adopts, or a commit of the agent's own retry of a congestion
+ * expiry, #10874) or a fresh successful application replaces it,
  * exactly like the pre-PR-2 synchronous behavior. There is no escape hatch: rung
  * 9c PR-5e's K-bound waiver (acknowledge a Wedged-only failure set after K
  * identical re-applies) was removed by #5459 because acknowledging a still-hung
@@ -116,6 +117,37 @@ inline constexpr std::size_t kWedgeSuppressMaxDecisions = 10;
 /// this age every push is a Reapply.
 inline constexpr std::chrono::seconds kWedgeSuppressMaxAge{270};
 
+/// #10874: the bounds of the agent's own re-arm of a rule whose arm expired behind
+/// congestion. Attempt k (1-based) is due 2^(k-1) drain ticks after the tick that observed
+/// the expiry (+1, +2, +4, +8, +16), never twice in one tick, never less than
+/// kArmRetryFloor after the previous attempt (the first one: after the observation), and at
+/// most kArmRetryMaxPerTick rules are taken in one tick, earliest due first.
+inline constexpr std::size_t kArmRetryMaxAttempts = 5;
+inline constexpr std::chrono::seconds kArmRetryFloor{10};
+inline constexpr std::size_t kArmRetryMaxPerTick = 32;
+/// Once one tick's retries have taken this long on the ack clock, no further rule is taken.
+inline constexpr std::chrono::seconds kArmRetryMaxTickTime{1};
+
+/// #10874: the ONE statement of which failed arms the agent re-arms by itself. Only an arm
+/// whose claim expired while still queued (it never reached the backend) is in scope.
+/// Exhaustive switch, no `default`: GCC and Clang warn on a new ReceiptStatus here
+/// (MSVC does not by default).
+[[nodiscard]] constexpr bool retry_scope_admits(GuardianSparkRuntime::ReceiptStatus status) {
+    using S = GuardianSparkRuntime::ReceiptStatus;
+    switch (status) {
+    case S::CongestionExpired:
+        return true;
+    case S::Pending:
+    case S::Committed:
+    case S::Failed:
+    case S::Wedged:
+    case S::Withdrawn:
+    case S::Stopped:
+        return false;
+    }
+    return false;
+}
+
 /// Content identity for a push: a rule_id, its enabled flag, enforcement_mode,
 /// version, and its spark/assertion/remediation GuardianSpecBlocks (type +
 /// params, each params map canonicalized by sorted key - proto's own
@@ -191,7 +223,9 @@ public:
     /// restarts at 0 (AC-11 (4): alternating applications give no per-wedge elapsed-time
     /// bound). If one id sits in more than one of the old application's sets (a drain that
     /// threw between its insert and its erase leaves that shape), exactly one source is
-    /// carried, in the order sync_failed_ids, failed_ids, failed_receipts, pending.
+    /// carried, in the order sync_failed_ids, failed_ids, failed_receipts, pending. A retried
+    /// arm in flight (#10874) is the exception: it is in failed_ids and in pending, and is
+    /// carried in both, with its retry state.
     /// The new application is built in full before current_ is assigned; any throw (including
     /// the test hook) leaves the open application, its obligations and its suppress budget
     /// exactly as they were. Not noexcept.
@@ -287,6 +321,11 @@ public:
     /// this into `arm_failures_` itself - the ledger has no engine pointer of its
     /// own and must not gain one.
     ///
+    /// #10874: each call is one tick of the retry schedule. It first starts watching any
+    /// receipt note_retry_attach() holds that `pending` lacks. A committed arm of a rule with
+    /// retry state removes its counted failure, and a retried arm that wedges MOVES from
+    /// failed_ids to failed_receipts without being counted again.
+    ///
     /// #5547: the drain is TRANSACTIONAL and idempotent per receipt. For each resolved
     /// non-Committed receipt the fallible set insertion happens first, and resolved_failed,
     /// `*failed_out` and `*boot_origin_failed` move ONLY when that insertion added a new
@@ -305,7 +344,8 @@ public:
     /// (option D): there is NO wedge escape any more - an outstanding wedge, a
     /// compensation-pending wedge, and every ordinary failure all hold the
     /// generation until a genuine recovery decrements resolved_failed (the runtime
-    /// adopted a late success) or a fresh successful application replaces this one.
+    /// adopted a late success, or the agent's own retry of a congestion expiry commits,
+    /// #10874) or a fresh successful application replaces this one.
     /// False, not vacuously true, when there is no current application at all
     /// (nothing to advance FOR is not the same question as "may advance").
     ///
@@ -364,7 +404,8 @@ public:
     std::vector<GuardianSparkRuntime::ReceiptStatus> resolved_statuses_for_test() const;
 
     /// TEST-ONLY (#5547): which of the per-rule sets (an id is meant to be in at most one of
-    /// them) the current application holds `rule_id` in; if an id is in several, the first
+    /// them; a retried arm in flight, #10874, is in failed_ids and pending) the current
+    /// application holds `rule_id` in; if an id is in several, the first
     /// match in the order SyncFailed, FailedId, FailedReceipt, Pending is reported. None when
     /// there is no current application or the id is in none of them.
     enum class ObligationForTest { None, Pending, FailedReceipt, FailedId, SyncFailed };
@@ -505,6 +546,47 @@ public:
     /// after the call.
     [[nodiscard]] std::optional<ValveForce> last_valve_force() const { return last_valve_force_; }
 
+    /// #10874: what a retry of one rule did (note_retry_result()).
+    enum class RetryResult {
+        Armed,     ///< committed synchronously: the failure is over
+        Accepted,  ///< dispatched or queued: the drain resolves it
+        Failed,    ///< a refusal that is not a wedged key: stop retrying, keep the failure
+        KeyWedged, ///< refused behind another rule's retained wedge: temporary, keep retrying
+        NoRule,    ///< no enabled rule is stored under the id: stop retrying, keep the failure
+        Inert,     ///< the rule arms on no backend: stop retrying, keep the failure
+        Unread,    ///< no outcome (a read of the rule or baseline failed, or a throw): keep
+                   ///< retrying; a throw after note_retry_attach() held a receipt is not
+                   ///< reported as exhausted, the drain resolves it
+    };
+
+    /// #10874: the rule ids to re-arm on THIS tick (the tick is the number of drain_locked()
+    /// calls so far), at most `max`, earliest due first. A rule is due when its failure is
+    /// still in failed_ids (not a retained wedge, a synchronous failure or a boot-origin
+    /// one), no arm of it is pending, attempts remain, and the schedule and time floor have
+    /// passed (see kArmRetryMaxAttempts). The attempt is counted here, so a caller that
+    /// cannot then act on an id cannot loop on it. May throw (allocation), in which case
+    /// nothing is counted.
+    [[nodiscard]] std::vector<std::string> take_due_retries(std::size_t max);
+
+    /// #10874: what a retried rule's attach_rule() returned, recorded as soon as it returns, so
+    /// that a later throw (add_pending() included) cannot lose it on the last attempt. Armed
+    /// clears the counted failure; Accepted holds the receipt until the next drain_locked()
+    /// watches it. Never starts an attempt. A no-op for an id with no retry state.
+    void note_retry_attach(const std::string& rule_id,
+                           const GuardianSparkRuntime::ArmOutcome& outcome) noexcept;
+
+    /// #10874: record the outcome of a retry taken by take_due_retries(). Armed clears the
+    /// counted failure; Failed, NoRule and Inert drop the retry state (the failure stays
+    /// counted); Accepted, KeyWedged and Unread keep it. A no-op for an id with no retry state.
+    void note_retry_result(const std::string& rule_id, RetryResult result) noexcept;
+
+    /// #10874: the clock the retry schedule reads.
+    [[nodiscard]] std::chrono::steady_clock::time_point now() const { return clock_(); }
+
+    /// TEST-ONLY (#10874): attempts taken for `rule_id`; nullopt when it has no retry state.
+    [[nodiscard]] std::optional<std::size_t>
+    retry_attempts_for_test(const std::string& rule_id) const;
+
     /// Stop-time: drop the current application without resolving it further.
     /// Its receipts' claims remain the runtime's own problem exactly as
     /// §R5.5 already describes (in-flight workers finish on their own
@@ -514,6 +596,17 @@ public:
     void retire();
 
 private:
+    /// #10874: the retry bookkeeping of one rule whose arm expired behind congestion.
+    struct RetryState {
+        std::size_t attempts{0};
+        std::uint64_t observed_tick{0};
+        std::uint64_t next_due_tick{0};
+        std::uint64_t last_attempt_tick{0};
+        std::chrono::steady_clock::time_point last_attempt_at{};
+        /// The receipt of a retried arm not yet watched through `pending` (note_retry_attach).
+        std::optional<GuardianSparkRuntime::ArmReceipt> held_receipt{};
+    };
+
     struct Application {
         std::uint64_t generation{0};
         std::string content_id;
@@ -595,8 +688,16 @@ private:
         /// which is a failure raised by THIS application. Cleared only by
         /// discharge_inherited_latch().
         bool inherited_latch{false};
+        /// #10874: rule id -> retry state, created when a new failure that
+        /// retry_scope_admits() is recorded. Erased when the rule arms or when retrying
+        /// stops; an exhausted entry stays, so the same failure gets no fresh budget. A
+        /// delta carries the entry of a carried failure; a full application starts empty.
+        std::map<std::string, RetryState> retries;
     };
     std::unique_ptr<Application> current_;
+    /// #10874: drain_locked() calls so far; the unit of the retry schedule. Outside
+    /// Application so a carried entry's ticks stay meaningful.
+    std::uint64_t tick_{0};
     RuntimeClock clock_{[] { return std::chrono::steady_clock::now(); }};
     std::optional<ValveForce> last_valve_force_;
     std::function<void(BeginFaultSite)> begin_fault_hook_;

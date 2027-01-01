@@ -86,8 +86,7 @@ bool is_safe_identifier(std::string_view s) {
     // token into `last -y -1 {user}` / `dscl` argument lists, and an option-like
     // account name (`-foo`) would otherwise be misread as a flag by `last`
     // (argument injection — no command injection, the allowlist below still
-    // blocks every shell metacharacter, but wrong/empty output). Mirrors the
-    // certificates plugin's is_valid_username first-character rule.
+    // blocks every shell metacharacter, but wrong/empty output).
     if (s.front() == '-' || s.front() == '.')
         return false;
     for (char c : s) {

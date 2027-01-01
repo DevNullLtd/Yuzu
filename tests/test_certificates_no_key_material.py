@@ -97,9 +97,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   9c. every `base64_decode` call in a scanned file spells the SecretBytes instantiation, so a decoded body is held in
      the wiping type from its first byte; a file that decodes no secret is named, with its reason, in BASE64_ALLOWED;
   9d. a plain copy out of the wiping type: no scanned file builds a std::string or std::vector from the `.view()` of
-     one except the two sites of COPY_OUT_SITES (`public_text` in certificates_discover.hpp, the one copy of public file
-     structure: the headers of a signed PE or Mach-O image and the Linux account list, and the blob of an accepted SSH key
-     in cert_ssh_blob.hpp);
+     one except the one site of COPY_OUT_SITES (`public_text` in certificates_discover.hpp, the one copy of public file
+     structure: the headers of a signed PE or Mach-O image and the Linux account list). The plain copies of an accepted
+     SSH key's public blob are the key decoder's `KeyFacts::plain_blob` and `ca_plain_blob` (cert_ssh_blob.hpp);
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
@@ -766,6 +766,28 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
     LAYER_HEADER: (
         ("ReadSmall::bytes", re.compile(r"\bstruct\s+ReadSmall\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
     ),
+    "cert_openpgp.hpp": (
+        ("PgpCertBytes::bytes", re.compile(r"\bstruct\s+PgpCertBytes\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+        ("the certificate being split `cur`", re.compile(r"\bsplit_openpgp_keyring\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretBytes\s+cur\s*;")),
+        ("the reassembled packet `buf`", re.compile(r"\bpgp_fingerprint\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretOctets\s+buf\s*;")),
+    ),
+    "cert_keybox.hpp": (
+        ("KeyboxCert::bytes", re.compile(r"\bstruct\s+KeyboxCert\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+    ),
+    "cert_ssh.hpp": (
+        ("SshObject::blob", re.compile(r"\bstruct\s+SshObject\s*\{"), re.compile(r"\bSecretBytes\s+blob\s*;")),
+        ("the name prefix `lead`", re.compile(r"\btoken_leads_with_name\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretBytes\s+lead\s*;")),
+    ),
+    "cert_ssh_blob.hpp": (
+        ("ReadKey::blob", re.compile(r"\bstruct\s+ReadKey\s*\{"), re.compile(r"\bSecretBytes\s+blob\s*;")),
+    ),
+    "cert_jwk.hpp": (
+        ("JwkKey::canonical", re.compile(r"\bstruct\s+JwkKey\s*\{"), re.compile(r"\bSecretBytes\s+canonical\s*;")),
+        ("KeyFacts::canonical", re.compile(r"\bstruct\s+KeyFacts\s*\{"), re.compile(r"\bSecretBytes\s+canonical\s*;")),
+    ),
 }
 
 
@@ -846,6 +868,27 @@ def profile_wipe_findings(name: str, src: str) -> list[str]:
         elif not need.search(body):
             out.append(f"{name}: {what} is not held in yuzu::shared::SecretBytes (the plaintext of a profile is owned by the "
                        "wiping type from its first byte)")
+    return out
+
+
+XML_GUARD_FILE = "protocols_parsers_servers.hpp"
+XML_GUARD_DTOR = re.compile(r"~XmlDocGuard\s*\(\s*\)\s*\{")
+
+
+def xml_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: an XML document's text and attribute values are overwritten before it is freed. xmlFreeDoc is
+    named only in ~XmlDocGuard, after overwrite_xml_text, and every xmlReadMemory asks for XML_PARSE_NODICT (a value
+    the dictionary owns is not overwritten)."""
+    ident = lexh.lex(src, keep_strings=False)
+    out = [f"{name}: an xmlReadMemory call without XML_PARSE_NODICT"
+           for m in re.finditer(r"\bxmlReadMemory\s*\(", ident)
+           if "XML_PARSE_NODICT" not in ident[m.end():_matching_paren(ident, m.end() - 1)]]
+    frees = len(re.findall(r"\bxmlFreeDoc\b", ident))
+    if name != XML_GUARD_FILE:
+        return out + [f"{name}: names xmlFreeDoc (a document is owned by XmlDocGuard)"] * bool(frees)
+    body = _function_body(ident, XML_GUARD_DTOR)
+    if frees != 1 or not re.search(r"\boverwrite_xml_text\s*\(\s*d\s*\)\s*;\s*xmlFreeDoc\s*\(\s*d\s*\)", body):
+        out.append(f"{name}: ~XmlDocGuard does not call overwrite_xml_text(d) just before the one xmlFreeDoc(d)")
     return out
 
 
@@ -937,11 +980,12 @@ def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str, l
     return out
 
 
-# The route of the four paged actions: one table names each action's slot, trailer kind and body, `run_action` takes the
+# The route of the paged actions: one table names each action's slot, trailer kind and body, `run_action` takes the
 # slot from its descriptor BEFORE the body parses a request (an action answers `busy` ahead of any request parse), and
 # `execute` reaches an action only through the table.
 PAGED_ACTION_ROWS = (
     ("discover", "certificates_discover", "discover", "run_discover"),
+    ("login_keychain", "certificates_discover", "discover", "run_login_keychain"),
     ("scan", "certificates_scan", "discover", "run_scan"),
     ("walk", "certificates_walk", "discover", "run_walk"),
     ("protocols", "certificates_protocols", "protocols", "run_protocols"),
@@ -1291,15 +1335,13 @@ COPY_OUT_SITES = {  # file -> the one plain copy it may make out of the wiping t
     # public_text: the headers of a signed PE or Mach-O image (RangeReader::read) and the account list (read_small_file),
     # which are public file structure
     "certificates_discover.hpp": "bytes.view()",
-    # the blob of an accepted SSH key, reached only after decode_key_blob accepted it
-    "cert_ssh_blob.hpp": "blob->view()",
 }
 
 
 def copy_out_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c: a std::string or std::vector built from the view of a wiping type is a plain copy the type does not
-    wipe. The two sites in COPY_OUT_SITES are the only ones, each listed in the plugin README under "What is wiped, and
-    what is not"; a third copy, or a second of the same shape, is named. A comment, a string and an `#if 0` branch are
+    wipe. The one site in COPY_OUT_SITES is listed in the plugin README under "What is wiped, and
+    what is not"; a second copy, of the same shape or another, is named. A comment, a string and an `#if 0` branch are
     not live text."""
     code = lexh.live_text(src)
     site = COPY_OUT_SITES.get(name)
@@ -1314,7 +1356,7 @@ def copy_out_findings(name: str, src: str) -> list[str]:
             site = None  # the one site is used: a second copy of the same shape is a third copy
         else:
             out.append(f"{name}: copies `{inner}` out of a wiping type into a plain buffer (the type does not wipe the "
-                       "copy: only the two sites of COPY_OUT_SITES make one)")
+                       "copy: only the site of COPY_OUT_SITES makes one)")
     if site is not None:
         out.append(f"{name}: holds no `{site}` copy (moved? update this gate)")
     return out
@@ -1452,13 +1494,12 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
 
 
 # ---- the read budget is built only at the named containers (ADR-3010 D7) ----
-# One container is one budget: a file, an image, the login keychain export, a firmware variable, a protocols file and
+# One container is one budget: a file, an image, a firmware variable, a protocols file and
 # the decode of one delivered row each build exactly one, and a decoder takes the caller's. A call anywhere else is a
 # second budget over a read that already has one, and a call that has gone from a named file means a container lost its
 # budget: either way this table is the thing to update, with the ADR-3010 D7 container list.
 BUDGET_SITES = {
     "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
-    "certificates_discover_macos.cpp": 1,  # the login keychain export
     "certificates_delete.hpp": 2,          # a file's parse, and the framing check that reads the same bytes once more
     "certificates_firmware.hpp": 1,        # one firmware variable
     "protocols_action.hpp": 1,             # the protocols file
@@ -1521,6 +1562,7 @@ def scan() -> list[str]:
         out.extend(hand_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(copy_out_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(xml_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
@@ -2062,6 +2104,7 @@ def self_check() -> list[str]:
         "}\n"
         "constexpr ActionDescriptor kPagedActions[] = {\n"
         "    {\"discover\", yuzu::agent::ActionSlotId::certificates_discover, \"discover\", &run_discover},\n"
+        "    {\"login_keychain\", yuzu::agent::ActionSlotId::certificates_discover, \"discover\", &run_login_keychain},\n"
         "    {\"scan\", yuzu::agent::ActionSlotId::certificates_scan, \"discover\", &run_scan},\n"
         "    {\"walk\", yuzu::agent::ActionSlotId::certificates_walk, \"discover\", &run_walk},\n"
         "    {\"protocols\", yuzu::agent::ActionSlotId::certificates_protocols, \"protocols\", &run_protocols},\n"
@@ -2384,7 +2427,25 @@ def self_check() -> list[str]:
                  "  const SecretArray<32> seal_key{hmac_sha256_raw(a, label)};\n"
                  "  const SecretArray<32> pad{hmac_sha256_raw(k, m)};\n"
                  "}\n")
+    pgp_good = ("struct PgpCertBytes {\n  SecretBytes bytes;\n};\n"
+                "inline OpenPgpSplit split_openpgp_keyring(std::span<const unsigned char> in, Budget& budget) {\n"
+                "  SecretBytes cur;\n}\n"
+                "inline bool pgp_fingerprint(std::span<const unsigned char> bytes, std::string& hex_out) {\n"
+                "  SecretOctets buf;\n}\n")
+    keybox_good = "struct KeyboxCert {\n  SecretBytes bytes;\n};\n"
+    ssh_good = ("struct SshObject {\n  SecretBytes blob;\n};\n"
+                "inline bool token_leads_with_name(std::string_view token, std::string_view name) {\n  SecretBytes lead;\n}\n")
+    ssh_blob_good = "struct ReadKey {\n  yuzu::shared::SecretBytes blob;\n};\n"
+    jwk_good = ("struct JwkKey {\n  yuzu::shared::SecretBytes canonical;\n};\n"
+                "struct KeyFacts {\n  yuzu::shared::SecretBytes canonical; int bits;\n};\n")
     for file, good, swaps in (
+            ("cert_openpgp.hpp", pgp_good, (("SecretBytes bytes", "std::string bytes"), ("SecretBytes cur", "std::string cur"),
+                                            ("SecretOctets buf", "std::vector<unsigned char> buf"))),
+            ("cert_keybox.hpp", keybox_good, (("SecretBytes bytes", "std::string bytes"),)),
+            ("cert_ssh.hpp", ssh_good, (("SecretBytes blob", "std::string blob"), ("SecretBytes lead", "std::string lead"))),
+            ("cert_ssh_blob.hpp", ssh_blob_good, (("yuzu::shared::SecretBytes blob", "std::string blob"),)),
+            ("cert_jwk.hpp", jwk_good, (("canonical;\n};", "canonical_text;\n};"),
+                                        ("yuzu::shared::SecretBytes canonical; int", "std::string canonical; int"))),
             (HMAC_FILE, hmac_good, (("SecretArray<kSha256BlockBytes> k{}", "std::array<unsigned char, 64> k{}"),
                                     ("SecretArray<kSha256BlockBytes> ipad", "std::array<unsigned char, 64> ipad"),
                                     ("SecretArray<kSha256BlockBytes> opad", "std::array<unsigned char, 64> opad"),
@@ -2399,9 +2460,8 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {old!r} -> {new!r} in {file}")
         if not holder_type_findings(file, "#if 0\n" + good + "#endif\n"):
             errs.append(f"self-check: the {file} holders were read out of a decoy")
-    # a plain copy out of the wiping type: the two named sites pass, any other is named
-    copy_good = {"certificates_discover.hpp": "return std::string(bytes.view());\n",
-                 "cert_ssh_blob.hpp": "out.key = ReadKey{a, std::string(t), std::string(blob->view())};\n"}
+    # a plain copy out of the wiping type: the named site passes, any other is named
+    copy_good = {"certificates_discover.hpp": "return std::string(bytes.view());\n"}
     for file, good in copy_good.items():
         site = COPY_OUT_SITES[file]
         if copy_out_findings(file, good):
@@ -2455,6 +2515,19 @@ def self_check() -> list[str]:
     for file, bad in profile_bad:
         if not profile_wipe_findings(file, bad):
             errs.append(f"self-check: did not flag a mutated profile shape of {file}: {bad!r}")
+    xml_good = ("~XmlDocGuard() { if (d != nullptr) { overwrite_xml_text(d); xmlFreeDoc(d); } }\n"
+                "auto g = xmlReadMemory(p, n, a, b, XML_PARSE_NONET | XML_PARSE_NODICT);\n")
+    if xml_wipe_findings(XML_GUARD_FILE, xml_good):
+        errs.append(f"self-check: flagged the good XML guard shape: {xml_wipe_findings(XML_GUARD_FILE, xml_good)}")
+    for bad in (xml_good.replace("overwrite_xml_text(d); ", ""),                                       # no overwrite
+                xml_good.replace("overwrite_xml_text(d); xmlFreeDoc(d);", "xmlFreeDoc(d); overwrite_xml_text(d);"),
+                xml_good.replace("overwrite_xml_text(d); ", "// overwrite_xml_text(d);\n"),             # a comment only
+                xml_good + "void f(xmlDocPtr x) { xmlFreeDoc(x); }\n",                                 # a second free
+                xml_good.replace(" | XML_PARSE_NODICT", "")):
+        if not xml_wipe_findings(XML_GUARD_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated XML guard shape: {bad!r}")
+    if not xml_wipe_findings("elsewhere.hpp", "void f(xmlDocPtr x) { xmlFreeDoc(x); }\n"):
+        errs.append("self-check: did not flag xmlFreeDoc outside the guard's file")
     # no hand-wipe guard and no hand cleanse: each spelling is named in live code, and is not named in a
     # comment, a string or an `#if 0` branch (the decoy); the two cleansing sites of the keystore file are the only ones
     for guard in ("WipeOnExit", "WipeBytesOnExit", "WipeObjectsOnExit", "WipePemBodiesOnExit", "WipePemBodiesOnThrow",

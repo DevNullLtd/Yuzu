@@ -1,6 +1,6 @@
 ## Certificate Definitions
-## `security.certificates.discover`, `protocols`, `scan`, `walk` and `delete` are the five actions of the
-## certificates plugin, one definition each.
+## `security.certificates.discover`, `login_keychain`, `protocols`, `scan`, `walk` and `delete` are the six
+## actions of the certificates plugin, one definition each.
 ##
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
@@ -8,6 +8,9 @@
 ## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
 ## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
 ## the cursor row. It carries the certificates-by-issuer chart.
+##
+## `security.certificates.login_keychain` (plugin action `login_keychain`, macOS) reads the certificates of a
+## signed-in user's login keychain in that user's session (ADR-3003), with discover's rows, filters and cursor.
 ##
 ## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
 ## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
@@ -196,8 +199,9 @@ metadata:
     profile whose stores the Users location did not carry in one row, partial with user_stores_absent;
     Linux, the distribution trust directories and
     p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
-    search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
-    system and admin domains, and /private/etc/ssh; Windows also reads the SSH directory under
+    search lists and of /Library/Keychains, and the trust settings of the
+    system and admin domains, and /private/etc/ssh (a login keychain is reported not_attempted with
+    needs_user_session here: the login_keychain action reads the signed-in user's); Windows also reads the SSH directory under
     ProgramData. Linux also reads the UEFI Secure Boot variables (PK, KEK, db and dbx) and the shim's MOK
     lists (MokListRT and MokListXRT), each by one bounded read of the variable, as sources of the kind
     firmware: every certificate in a signature list is a cert row whose occurrence is the variable and whose
@@ -520,6 +524,303 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
+  id: security.certificates.login_keychain
+  displayName: Read Login Keychain Certificates
+  version: 1.0.0
+  description: >
+    Reads the certificates of a signed-in user's login keychain on a macOS device and reports each with
+    discover's rows: subject, issuer, validity, serial, key and signature algorithms, every extension,
+    every name and subject alternative name, the exact encoded bytes, and where it was found. The read
+    runs in the user's own session, in the user-session helper, never in the agent daemon: each session
+    the call reaches answers with a user row and a session row written by the agent, then that user's
+    rows. discover and walk report mac:login as not_attempted with needs_user_session: this action reads it.
+    Only the login keychain is read, as one source (mac:login, kind user): not other keychains of
+    the search list, not the user trust domain. No unlock dialog is raised: a keychain that cannot be
+    read is named in its coverage row, never an empty success. No private key is parsed or returned.
+    Read-only: nothing is changed. Nobody signed in, or no session helper installed, is answered
+    status|not_reachable; a busy helper status|busy; a call whose time ran out status|timeout.
+    One call is one slice of at most 896 KiB of rows: repeat the call with the token of the cursor row,
+    naming the same session_user, until a slice answers without one. A slice reads for at most 60
+    seconds. Filters are discover's, run on the device, and only narrow what is reported.
+    What it stores is readable only with a global Forensics:Read, as is every certificates action's
+    stored result. Certificate subjects and keychain labels can name people and machines; the answer is
+    personal data to the extent they do.
+  tags: [security, certificates, inventory, compliance, forensics]
+
+spec:
+  type: question
+  platforms: [darwin]
+
+  execution:
+    plugin: certificates
+    action: login_keychain
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      source_kinds:
+        type: string
+        displayName: Source Kinds
+        description: >
+          Optional comma-separated list of the source kinds to read, from machine, user, service,
+          policy, enterprise, trust and firmware. This action has one source, of the kind user: a list
+          without it reads nothing and is not an error. Empty reads it. A name outside the list is
+          refused with bad_source_kinds.
+        validation:
+          maxLength: 128
+      session_user:
+        type: string
+        displayName: Session User
+        description: >
+          Reach only the signed-in account with this name, as the device names it, compared without
+          regard to ASCII case. Omit to reach every user on the console; a session that is not on the
+          console is reached only by naming its account. An account that is not signed in is answered
+          status|not_reachable.
+        maxLength: 256
+      where:
+        type: string
+        displayName: Where Filter
+        description: >
+          Optional device-side filter: key op value items separated by a semicolon, all of which
+          must hold for a certificate and one of its places. Operators are exists, absent, eq,
+          contains, lt, gt and in; the value is the rest of the item after the operator and one
+          space, %XX escapes a byte, and in takes a comma-separated list. Keys are the field and
+          property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
+          name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
+          win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches
+          (ssh.principal eq alice returns the SSH certificates valid for alice; openpgp.user_id contains @example.org returns the OpenPGP keys with a matching user id). At most 16
+          predicates in all, counting the convenience parameters. A refused filter answers invalid
+          with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
+          bad_escape, bad_value, operator_not_for_type, where_too_long).
+        validation:
+          maxLength: 4096
+      as_of:
+        type: string
+        displayName: As Of
+        description: >
+          The instant the age and expiry parameters are measured from, as seconds since the epoch or
+          as RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ). Required with expires_within_days, age_over_days
+          or a where predicate on x509.age_days or x509.expires_in_days (as_of_required otherwise),
+          because the device is never asked what time it is for a fleet-wide comparison.
+        validation:
+          maxLength: 20
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same read; leave empty for the
+          first slice. A cursor is valid only in the helper process that issued it, for this request
+          (source kinds, filters and as_of): resume with the same session_user, and soon, because an
+          idle helper exits after 60 seconds. A token the helper did not issue, one from before the
+          helper restarted and one carried to a changed request are refused with bad_cursor before
+          any certificate is read.
+        validation:
+          maxLength: 12288
+      issuer:
+        type: string
+        displayName: Issuer Contains
+        description: Keep certificates whose issuer name contains this text (x509.issuer_name contains).
+        validation:
+          maxLength: 1024
+      subject:
+        type: string
+        displayName: Subject Contains
+        description: Keep certificates whose subject name contains this text (x509.subject_name contains).
+        validation:
+          maxLength: 1024
+      san:
+        type: string
+        displayName: SAN Contains
+        description: Keep certificates with a subject alternative name that contains this text (x509.san contains).
+        validation:
+          maxLength: 1024
+      sig_alg:
+        type: string
+        displayName: Signature Algorithm Contains
+        description: Keep certificates whose signature algorithm name contains this text, for example sha1 (x509.sig_alg.name contains).
+        validation:
+          maxLength: 1024
+      key_alg:
+        type: string
+        displayName: Key Algorithm Contains
+        description: Keep certificates whose public key algorithm name contains this text, for example rsa or ec (x509.key.alg contains).
+        validation:
+          maxLength: 1024
+      key_bits_below:
+        type: int32
+        displayName: Key Bits Below
+        description: Keep certificates whose public key is smaller than this many bits (x509.key.bits lt).
+        validation:
+          minimum: 0
+          maximum: 999999999
+      expires_within_days:
+        type: int32
+        displayName: Expires Within Days
+        description: >
+          Keep certificates that expire within this many days of as_of, including those already
+          expired (x509.expires_in_days lt the value plus one). Needs as_of.
+        validation:
+          minimum: 0
+          maximum: 999999999
+      age_over_days:
+        type: int32
+        displayName: Age Over Days
+        description: Keep certificates issued more than this many days before as_of (x509.age_days gt). Needs as_of.
+        validation:
+          minimum: 0
+          maximum: 999999999
+      validity_over_days:
+        type: int32
+        displayName: Validity Over Days
+        description: Keep certificates whose validity period is longer than this many days (x509.validity_days gt).
+        validation:
+          minimum: 0
+          maximum: 999999999
+      ca:
+        type: string
+        displayName: Is CA
+        description: Keep certificates whose basic constraints say they are (true) or are not (false) a certificate authority.
+        validation:
+          enum: ["true", "false"]
+      self_signed:
+        type: string
+        displayName: Is Self-Signed
+        description: Keep certificates whose issuer and subject are the same name (true), or the others (false); no signature is verified.
+        validation:
+          enum: ["true", "false"]
+      eku:
+        type: string
+        displayName: Extended Key Usage
+        description: >
+          Keep certificates that list this extended key usage: a name (serverauth, clientauth,
+          codesigning, emailprotection, timestamping, ocspsigning, anyextendedkeyusage) or a dotted OID.
+        validation:
+          maxLength: 1024
+      fingerprint:
+        type: string
+        displayName: Fingerprint
+        description: >
+          Keep the certificate with this fingerprint of its encoded bytes: SHA-256 (64 hex digits),
+          SHA-1 (40) or MD5 (32), upper or lower case, with or without colons. The length picks the
+          hash.
+        validation:
+          maxLength: 1024
+      serial:
+        type: string
+        displayName: Serial Number
+        description: Keep certificates with this serial number, in hex, with or without colons and leading zeros.
+        validation:
+          maxLength: 1024
+      kind:
+        type: string
+        displayName: Object Kind
+        description: Keep objects of this kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk).
+        validation:
+          enum: ["x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"]
+      key_present:
+        type: string
+        displayName: Key Associated
+        description: >
+          Keep certificates a store says a private key is associated with (true or present), says
+          none is (false or none), or cannot say (unknown). The answer is the store's metadata; no
+          key is opened to give it, and the key may since have been deleted.
+        validation:
+          enum: ["true", "false", "present", "none", "unknown"]
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, cursor, discover, user, session, status]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (the login keychain), cursor (the token to continue), discover (the last row of every slice), and three the agent writes itself: user (the account of a session the call reached), session (that session) and status (why a session gave no rows, or why none was reached).'
+        example: cert
+        platforms: [darwin]
+      - name: field_1
+        type: string
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error. user: the account name. session: the session id. status: not_reachable, busy, timeout or error.'
+        example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
+        platforms: [darwin]
+      - name: field_2
+        type: string
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-". status: the reason of an error.'
+        example: x509
+        platforms: [darwin]
+      - name: field_3
+        type: string
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). discover: seq=<n>, the slice number.'
+        example: ok
+        platforms: [darwin]
+      - name: field_4
+        type: string
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        example: CN=Example Root CA,O=Example
+        platforms: [darwin]
+      - name: field_5
+        type: string
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        example: CN=Example Root CA,O=Example
+        platforms: [darwin]
+      - name: field_6
+        type: string
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
+        example: "2024-01-09T00:00:00Z"
+        platforms: [darwin]
+      - name: field_7
+        type: string
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
+        example: "2034-01-09T00:00:00Z"
+        platforms: [darwin]
+      - name: field_8
+        type: string
+        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.'
+        example: rsaEncryption
+        platforms: [darwin]
+      - name: field_9
+        type: string
+        description: 'cert: the public key size in bits, or "-". name: the length of the value in the object, or "-". occ: the label or alias the store gives the place, or "-".'
+        example: "2048"
+        platforms: [darwin]
+      - name: field_10
+        type: string
+        description: 'cert: the signature algorithm, or "-". occ: the ordinal of the place within its source.'
+        example: sha256WithRSAEncryption
+        platforms: [darwin]
+      - name: field_11
+        type: string
+        description: 'cert: notes about the object, comma-joined, or "-" (v1, negative_serial, empty_serial, ber, trailing_bytes, duplicate_extension, value_unlocated). occ: the offset of the object within the file it was found in, or "-".'
+        example: "-"
+        platforms: [darwin]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "Read login keychain certificates (session_user=${session_user}, where=${where})"
+
+  gather:
+    ttlSeconds: 300
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [certificates]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
   id: security.certificates.protocols
   displayName: Report Certificate Protocols
   version: 1.0.0
@@ -650,7 +951,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
+        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way); a value withheld for naming a PIN is a dash and appends ;value_withheld=pin_name. binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: http
         platforms: [windows, linux, darwin]
       - name: field_8

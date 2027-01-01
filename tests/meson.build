@@ -519,6 +519,7 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
+    'unit/test_certificates_login_keychain.cpp',  # certificates.login_keychain: the pure keychain page mapping (certificates_keychain_page.hpp)
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -721,10 +722,16 @@ agent_test_exe = executable(
     'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
     'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files.cpp',              # mapped files: the distinct-file account and caps (agents/shared/mapped_files.hpp), portable; [mapped_files][agent]
+    'unit/test_mapped_files_linux.cpp',        # mapped files: a /proc maps line and one Linux process over an injected source (agents/shared/mapped_files_linux.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_macos.cpp',        # mapped files: one macOS process over mirrors of the libproc region answers (agents/shared/mapped_files_macos.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_read.cpp',          # mapped files: the bounded call (agents/core mapped_file_read.hpp), a stalled reader through the test seam, and one real listing of this process; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptor_hash.cpp',      # open descriptors: the bounded hash call (agents/core open_descriptor_hash.hpp): deadline and byte clamps, a stalled body through the test seam, the field mapping and the deadline function; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_hash.cpp',          # mapped files: the digest of the file at a listed path while it is still the listed one, and the stalled body through the seam; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_win.cpp',          # mapped files: the Windows image walk, the name bracket around the identity read, the name predicate and decode (agents/shared/mapped_files_win.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_hash.cpp',     # open descriptors: the decisions of hashing the file behind a descriptor over fixtures (agents/shared/open_descriptors_hash.hpp), portable; [open_descriptors][open_descriptors_hash][agent]
     'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
@@ -1387,6 +1394,24 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── Certificate walks under allocation failure (separate binary, deliberately) ──
+# test_cert_alloc.cpp replaces the global operator new/delete, as the SMBIOS budget binary above does.
+if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
+  cert_alloc_exe = executable(
+    'yuzu_cert_alloc_tests',
+    files('unit/test_cert_alloc.cpp'),
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
+    dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep, libxml2_dep, spdlog_dep],
+  )
+  test(
+    'certificate allocation failure',
+    cert_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
+
 # ── Plugin ABI containment under allocation failure (separate binary, deliberately) ──
 # test_plugin_abi_oom_containment.cpp replaces the global operator new/delete and defines the
 # yuzu_ctx_* host entry points itself (the real ones allocate), so it is not a source of
@@ -1596,10 +1621,10 @@ endif
 # SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
 # (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
 # a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
-# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
-# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# otherwise take). It holds the five cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the Windows store page and the row rule), and the cases that
 # read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
-# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# tests/unit/test_certificates_discover.cpp): 23 cases. A new case that reads an object of 16 MiB, or that
 # reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
 # per-leg figures, with their case counts and the commit they were measured at, belong in
 # docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
@@ -1823,6 +1848,18 @@ if host_machine.system() != 'windows'
     'processes open_files descriptor count',
     agent_test_exe,
     args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# Its Windows twin, over the handle count: the same reason to run alone. Windows only.
+if host_machine.system() == 'windows'
+  test(
+    'processes open_files handle count',
+    agent_test_exe,
+    args: ['[open_files_handles]', '--durations=yes'],
     suite: 'agent',
     timeout: 60,
     depends: agent_shard_deps,
@@ -2202,6 +2239,10 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
+      'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
+      'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
+      'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
@@ -2221,6 +2262,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_device_cookie.cpp',    # #8307: what a known-device cookie verify refuses (pure, no PG)
       'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
@@ -2424,11 +2466,16 @@ if build_server
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
       'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
+      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
+      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names and refusals (pure, no PG)
+      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, [pg] for the real-gate cases
+      'unit/server/test_mcp_tools_outbound_packs.cpp', # outbound REST engine: list/get_outbound_pack MCP tools (no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
@@ -2462,6 +2509,8 @@ if build_server
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
+      'unit/server/test_outbound_submit_batch.cpp', # outbound REST engine: batch shape and runner over fakes; repeat, order and caps on PG
+      'unit/server/test_outbound_submit_batch_ticket.cpp', # outbound REST engine: batch ticket subject and gate checks (pure, no PG)
       'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
@@ -5913,6 +5962,15 @@ test('outbound REST engine pack content lexical gate (PR 1.11)',
   timeout: 60,
 )
 
+# The shipped outbound packs' digest list: every content/packs file is listed with its name, version
+# and SHA-256. The comparison with the base branch runs in docs-lint. Carries its own self-tests.
+test('outbound REST engine pack digest list',
+  _python3_test,
+  args: [files('test_outbound_pack_digests.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # Outbound REST engine (PR 2.1): the quota engine stays pure of I/O, clock and threads, calls nothing
 # out under its one lock, names no vendor rate-limit header (the sender included), keeps its three
 # counters label-safe and documented, and holds the table bounds and the 72 hour cap. Lexical;
@@ -5996,6 +6054,16 @@ test('account name read lexical gate',
 test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
+)
+
+# The mapped-file units (agent core) name what a process has mapped and read no memory of it: the one
+# libproc flavour, the one Windows process right, one checked open per hash leg, pure headers with no
+# OS call and no plugin naming a seam are pinned in source text. Carries its own mutation self-test.
+test('mapped files lexical gate',
+  _python3_test,
+  args: [files('test_mapped_files_lexical.py')],
   suite: 'agent',
   timeout: 120,
 )
@@ -7436,11 +7504,11 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# The six certificate actions (discover, login_keychain, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
 # ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
 # and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
 # place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
-# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# and actions() lists exactly the six. The self-test plants each forbidden spelling, each second definition and each
 # second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,

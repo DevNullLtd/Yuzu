@@ -208,6 +208,32 @@ struct PemScan {
     bool cut{false}; ///< the budget refused: the blocks before the refusal are kept and the rest of the text was not framed
 };
 
+/// True when the BEGIN marker at `at` of `text` starts a line: the one line rule of the PEM readers and of the sniff
+/// that decides whether a file is read at all. The offset behind a UTF-8 byte order mark is the start of the first line.
+[[nodiscard]] inline bool pem_line_start(std::string_view text, std::size_t at) noexcept {
+    return at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r' || (at == 3 && text.starts_with("\xEF\xBB\xBF"));
+}
+
+/// True when `head` opens with the byte order mark of UTF-16 text, of either order.
+[[nodiscard]] inline bool utf16_bom(std::string_view head) noexcept {
+    return head.starts_with("\xFF\xFE") || head.starts_with("\xFE\xFF");
+}
+
+/// The text behind that mark as one byte per 16-bit unit, for the PEM readers: an ASCII unit keeps its byte, and every
+/// other unit (a surrogate half included) becomes 0x01, which is no line break, no white space and no base64 character, so
+/// a line of prose in any script is passed over and a block with such a unit inside its own lines is refused as any
+/// malformed block is. An odd trailing byte is left out. Offset n of the result is offset 2 + 2n of `file`.
+[[nodiscard]] inline SecretBytes narrow_utf16(std::string_view file) {
+    const std::size_t low = file.starts_with("\xFF\xFE") ? 0 : 1; // where the low octet of a unit stands
+    SecretBytes out;
+    out.reserve(file.size() / 2);
+    for (std::size_t i = 2; i + 1 < file.size(); i += 2) {
+        const auto unit = static_cast<unsigned char>(file[i + low]);
+        out.push_back(file[i + 1 - low] == 0 && unit < 0x80 ? static_cast<char>(unit) : '\x01');
+    }
+    return out;
+}
+
 namespace detail {
 
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
@@ -223,7 +249,7 @@ inline constexpr std::size_t kMaxPemLabel = 64;
 [[nodiscard]] inline std::size_t next_begin(std::string_view text, std::size_t from) noexcept {
     for (std::size_t at = text.find(kPemBegin, from); at != std::string_view::npos;
          at = text.find(kPemBegin, at + 1)) {
-        if (at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r')
+        if (pem_line_start(text, at))
             return at;
     }
     return std::string_view::npos;

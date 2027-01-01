@@ -123,6 +123,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Packs](#outbound-packs)
   - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
@@ -325,7 +326,7 @@ Every request is checked against a per-route body-size cap **before authenticati
 | Status | Meaning |
 |---|---|
 | `413` | The body's **declared `Content-Length`** exceeds the resolved cap for this route's class. |
-| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Eleven classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections` and `outbound_requests`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
+| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Twelve classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections`, `outbound_requests` and `outbound_requests_batch`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
 | `415` | The request carries a `Content-Encoding` header set to anything other than `identity` (case-insensitive). Refused **unconditionally, on every route class, regardless of `requires_measurable`** — unlike the framing rule above, this does not depend on a per-class opt-in. Why: this build compiles `CPPHTTPLIB_BROTLI_SUPPORT`, httplib decompresses transparently and enforces only its 100 MiB global limit against the **decompressed** size, so `Content-Length` on a compressed body measures the wrong thing and a sub-cap compressed body can expand to ~100 MiB before anything downstream sees it. No Yuzu route accepts a compressed request body today, so this costs a conforming client nothing — send the body identity-encoded by **omitting `Content-Encoding` entirely**. An explicit `Content-Encoding: identity` is admitted by this gate and, on cpp-httplib 0.59, passed through unchanged by httplib's body reader (through 0.37.1 httplib answered it with a bare `415` of its own). Omitting the header remains the plainest way to send an identity-encoded body. |
 
 All three responses use the standard [A4 error envelope](#json-envelope) with a `remediation` hint (no `permission` field — the request is rejected before any principal is resolved) — **except the `scim` class**, which publishes SCIM's own RFC 7644 §3.12 error shape (`schemas`/`status`/`detail`) on `application/scim+json` instead of the generic envelope (`scim::error()`, `scim_json.hpp:192`; wired into all three status codes above in `server.cpp`'s pre-routing handler). This gate is separate from, and runs *before*, any route-local body check a handler may also carry (e.g. the SCIM/response-template 64 KiB checks below) — those still exist for defense-in-depth if a future edit widens this table's entry, but on the current table this pre-routing gate rejects first. **This is not purely a timing change for every affected class.** For most (response templates, CA import), an earlier rejection at the same byte count is the entire effect. SCIM is **no longer** an exception to that either (fixed as part of this change, D7): the pre-routing rejection's SCIM shape matches the wording of the handler's own (now-superseded, and unreachable — the pre-routing cap and the handler check the identical 64 KiB threshold, so the pre-routing gate always wins first) `413` check exactly, and extends the same shape to the `411`/`415` cases the handler-level check never covered.
@@ -336,7 +337,7 @@ All three responses use the standard [A4 error envelope](#json-envelope) with a 
 
 ### Post-Read Backstop (#2407)
 
-The pre-routing gate above is what stops an oversized body from being buffered at all — but it can only act on a **declared** size. Its structural limit, recorded in `body_cap_policy.hpp`'s KNOWN LIMITATION paragraph: on the 36 of 47 classes (distinct `path_class` labels, the catch-all `default` included) below that don't set `requires_measurable`, a genuine chunked (or otherwise undeclared) body is not size-checked by the pre-routing gate at all — it is admitted, up to httplib's own 100 MiB backstop, without that table's cap being consulted.
+The pre-routing gate above is what stops an oversized body from being buffered at all — but it can only act on a **declared** size. Its structural limit, recorded in `body_cap_policy.hpp`'s KNOWN LIMITATION paragraph: on the 36 of 48 classes (distinct `path_class` labels, the catch-all `default` included) below that don't set `requires_measurable`, a genuine chunked (or otherwise undeclared) body is not size-checked by the pre-routing gate at all — it is admitted, up to httplib's own 100 MiB backstop, without that table's cap being consulted.
 
 A second stage, installed by `server.cpp` through `PostReadStageRegistry` and run by the route sink (`HttplibRouteSink` wraps every handler it registers on the web server), closes that gap from the other side. It runs **after** httplib's `read_content` has consumed the body off the socket into `req.body`, and after the route has matched, but **before the route's own handler runs**. It is deliberately not `Server::set_pre_request_handler`: from cpp-httplib v0.47.0 that handler runs *before* the body is read, where `req.body` is empty and a size check on it can never fire. At that point the body's actual size is known, so this stage resolves the SAME `kBodyCapTable`/`resolve_body_cap` the pre-routing gate uses (no forked table) and, if the now-fully-read body is over the class's cap, refuses with the same `413` A4/SCIM envelope shape and the same 1-in-100 per-reason log throttle as the pre-routing gate (tagged `[#2407 post-read]` in the journal rather than `[#2407]`). The rejection reason is a new value, `over_cap_post_read`, on `yuzu_body_cap_rejected_total{path_class,reason}` — pre-seeded at 0 for every class, unconditionally, unlike `unmeasurable`; see `docs/user-manual/metrics.md`'s `yuzu_body_cap_rejected_total` row for the full description.
 
@@ -357,7 +358,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 
 | Method | Path prefix | Cap | `path_class` | Notes |
 |---|---|---|---|---|
-| any | `/mcp/` | 4 MiB | `mcp` | One of eleven classes with `requires_measurable=true` — see the 411 row above. |
+| any | `/mcp/` | 4 MiB | `mcp` | One of twelve classes with `requires_measurable=true` — see the 411 row above. |
 | POST | `/api/v1/bundles` | 70 MiB | `bundles` | Sized to the live-query bundle route's own computed 64 MiB parameter-byte floor plus JSON overhead headroom. |
 | any | `/api/v1/uploads` | 8 MiB | `upload_session` | The second `requires_measurable=true` class. Exact mirror of the PR1.6a chunked-receive protocol's own `kDefaultChunkMaxBytes` (`upload_grant_parsers.hpp`), bound to it by a `static_assert` in `file_retrieval_routes.cpp` so the two cannot drift. Any method — the session-open POST, chunk PUT, status GET and cancel DELETE share this class (the commit POST is carved out into `upload_commit`, below); only the chunk PUT carries a large body, but scoping to PUT alone would silently drop the sibling verbs to the 4 MiB catch-all. |
 | POST | `/api/v1/uploads/` | 4 KiB | `upload_commit` | The seventh `requires_measurable=true` class: the upload commit (`POST /api/v1/uploads/{id}/commit`), whose body is `{"sha256": "<hex>"}`. Its own class because the `/api/v1/uploads` row admits 8 MiB of chunk bytes for any method and matches by prefix, so the commit's JSON body would otherwise be parsed under that cap with no value budget; at 4 KiB the tree is about 100 KB. The chunk `PUT` and the session open keep the 8 MiB row. Like that row it sets `requires_measurable=true`, so a chunked or undeclared commit body is refused `411` before it is buffered. |
@@ -405,14 +406,15 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
-| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
+| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret, at most 256 definition references and, on a create or replace, TLS settings (a CA bundle of up to 24 KiB and 8 pins); 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
 | any | `/api/v1/outbound/requests` | 1 MiB | `outbound_requests` | The eleventh `requires_measurable=true` class: the outbound request routes (see [Outbound Requests](#outbound-requests)). A submit body holds the variables of one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text per byte), so 1 MiB mirrors the handler's `kSubmitBodyMaxBytes`, derived there by a `static_assert` from those limits; the value budget of 1,000 mirrors `kSubmitBodyMaxJsonValues` (a legal body holds about 40). Any method: the list and get `GET`s carry no body. |
+| any | `/api/v1/outbound/requests/batch` | 1 MiB | `outbound_requests_batch` | The twelfth `requires_measurable=true` class: the batch submit (see [Outbound Requests](#outbound-requests)). Its body is capped at the same 1 MiB as a single submit, and its own class carries a value budget of 5,000 (`kBatchBodyMaxJsonValues`): the server counts the `[`, `{` and `,` outside strings, a legal item of 32 variables and six fields counts 38, or 39 with the comma that separates it from the next, and 100 such items count 3,902 with the envelope, so a legal batch is never refused. A longer prefix than the row above, so it wins for this path only, by whole path segments: `/api/v1/outbound/requests/batchevil` stays on the `outbound_requests` row. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
 † = a reasoned margin over a real, cited handler-level check — the pre-routing gate sees the RAW body while the handler checks a DECODED/PARSED value (form-decoded, JSON-unescaped, or multipart-extracted), so the two numbers are never expected to match exactly. Reasoned headroom, not a measured worst case; getting the margin wrong rejects legitimate traffic (the `echo_dashboard_sql`/`echo_result_set_sql` history above is a shipped example).
 ‡ = a generous, explicit, judgment-call bound because no aggregate size contract exists for that class yet, reasoned against that class's OWN realistic scale rather than copy-pasted from a sibling — **not** a fixed multiple below httplib's 100 MiB backstop: it ranges from ~12.5× for the 8 MiB `nvd_match` entry (just over one order of magnitude) down to 6.25× for the five 16 MiB entries (under one order of magnitude) — none of the ‡ entries reach two orders of magnitude. Do not read either footnote as license to invent a number for a different route — see the header block of `body_cap_policy.hpp`.
 
-Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **51 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections`, `outbound_requests` and `guardian_baseline`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **47 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
+Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **52 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections`, `outbound_requests`, `outbound_requests_batch` and `guardian_baseline`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **48 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
 
 ### JSON value budget (#2146)
 
@@ -1668,7 +1670,7 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | `expires_at` is not a JSON integer (`"7"`, `5.5`, `1e3`, `true`, `null`, `18446744073709551615`) | `400`: `expires_at must be a JSON integer (unix epoch seconds)` |
 | `expires_at` is negative, or a positive epoch that is not in the future | `400`: `expires_at must be 0 (never expires) or a unix epoch second in the future` |
 | Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active` (one message for every cause); audited as `api_token.create` with outcome `denied` and `detail=issuance_refused` |
-| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
+| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would. With `--sso-admin-token-max-lifetime-days=-1`, any create by a token of an `oidc:` token with no scope or MCP tier | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
 | The issuance check or the store write could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2`, `retry_after_ms: 2000` in the body and a fixed message (no database detail): retry; audited as `api_token.create` with outcome `failure` and `detail=store_unavailable` |
 | The database rejected the insert with a permanent SQLSTATE (class 22, 23 or 42: a data, integrity or schema fault) | `500` with a fixed message (`token store rejected the request`), no `Retry-After` and no `retry_after_ms`: do not retry, an operator must repair the store; audited as `api_token.create` with outcome `failure` and `detail=store_rejected` |
 | A store-side validation error the checks above did not catch | `400` with the store's message; not audited |
@@ -1775,7 +1777,7 @@ A repeat by a different operator is refused with 409 (see Errors).
 | `overlap_secs` present in the body but not a JSON integer (a string, float, boolean, `null`, or a value above 9223372036854775807) | `400`: `overlap_secs must be an integer (seconds)` |
 | A non-blank body that is not a JSON object (truncated, array, string, number, `null`); an empty or whitespace-only body keeps the default | `400`: `request body must be a JSON object` |
 | Overlap window below the 24h floor, or above the 10-year ceiling | `400` |
-| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
+| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token (with `-1`, any `oidc:` successor with no scope or MCP tier that would expire later) | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
 | Issuance refused: the calling token has been revoked or has expired, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active`; audited as `api_token.rotate` with outcome `denied` and `detail=issuance_refused` |
 | The issuance check could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body: retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_unavailable` (the same row for every `503` the issuance call itself answers, whatever the cause: the check, the lock or the write; a `503` from the lookup before it is not audited, and a read-back failure after the mint is audited `partial`) |
 | The database rejected the successor insert with a permanent SQLSTATE (class 22, 23 or 42) | `500` with a fixed message (`token store rejected the request`), no `Retry-After`: do not retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_rejected` |
@@ -2313,7 +2315,7 @@ curl -s -X POST \
 
 `audit_emitted` and the `Sec-Audit-Failed: true` header have the same semantics as the session-revoke routes above — `false` means the unlock completed but the audit row was lost, degrading the CC6.3 evidence chain for that request.
 
-**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 58 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
+**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 59 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
 
 **Audit:** a successful unlock emits `auth.lockout.cleared` with `result=ok`, `target_type=User`, `target_id=<username>`, `detail=admin_unlock`. The same transaction also lifts the second-factor (MFA) failure lock. A failed write emits the same verb with `result=error`. Note that a lockout cleared automatically (no operator action) emits `auth.lockout.cleared` with `result=ok` and `detail=reset_on_successful_login scope=source source=<key>` when the user next logs in successfully; the threshold crossing itself emits `auth.lockout.applied`. These two verbs are the durable CC6.3 evidence; blocked-while-locked attempts are tracked only via the `yuzu_auth_lockout_blocked_total` metric (no per-attempt audit row **or** analytics event) to avoid amplification under a sustained brute-force.
 
@@ -6798,9 +6800,9 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
+`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover`, `protocols` and `login_keychain` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover`, `protocols` or `login_keychain`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token
@@ -13441,7 +13443,7 @@ Queue a push of the active rule set to scoped agents. Returns `202 Accepted` —
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `scope` | string | No | Scope DSL selector. Empty = all agents. A value that is present and not a JSON string (a number, `null`, an array) is refused with `400`. |
-| `full_sync` | boolean | No | If `true`, agents replace their rule set; otherwise (the default, so a request that omits it) they merge. A merge push does not retry a rule it omits that is still unresolved on the agent (the agent holds its policy generation instead); only a full push, or a push that names the rule, does. See [Guaranteed State](guaranteed-state.md). |
+| `full_sync` | boolean | No | If `true`, agents replace their rule set; otherwise (the default, so a request that omits it) they merge. A merge push does not retry a rule it omits that is still unresolved on the agent (the agent holds its policy generation instead); a full push, or a push that names the rule, does, and the agent also retries a congestion expiry itself (#10874). See [Guaranteed State](guaranteed-state.md). |
 | `emit_verdicts` | boolean | No | Default `false`. If `true`, each agent that receives the push sends a fresh verdict (`guard.compliant` or `drift.detected`) for every healthy, unchanged rule the push would otherwise leave untouched, so census rows lost with the server's state are written again (the census resync). Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per in-scope agent, is meant to be sent once and never automated. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Per push and never stored; the heartbeat reconcile and a Baseline deploy or delete never set it. A value that is present and not a JSON boolean (a string, a number, `null`, an array) is refused with `400`, never read as `false`. Read the result with `GET /api/v1/guaranteed-state/rules/{rule_id}/status`, not the fleet status counts. See "Resyncing the compliance census" in [Guaranteed State](guaranteed-state.md). With an empty or omitted `scope` (the whole fleet) it is refused with `400` unless `acknowledge_fleet_wide` is `true`. On the Spark path the flag also restarts the retry policy of an enforced Registry or Service rule, so a rule that had given up may write again. |
 | `acknowledge_fleet_wide` | boolean | No | Default `false`. Must be `true` to send `emit_verdicts: true` with an empty or omitted `scope`, which asks every connected agent for a verdict burst; ignored otherwise. A value that is present and not a JSON boolean is refused with `400`. |
 | `acknowledge_empty_rule_set` | boolean | No | Default `false`. Must be `true` to send `full_sync: true` when no enabled rule with a structured spec is a member of a deployed Baseline (no rules, no deployed Baseline, a deployed Baseline whose snapshot is empty or malformed, no rule that is a member of one, only disabled members, only members the builder drops for an invalid `rule_id` or a `spec_json` nested past the depth cap, only members with no structured spec, or only members whose spark `type` is not one the server publishes (`registry-change`, `file-change` or `service-status-change`, exact match), whose assertion `type` is not one the server publishes (`registry-value-equals`, `file-exists`, `file-hash-equals`, `service-running` or `service-stopped`, exact match) or whose assertion does not fit its spark; a member with no structured spec, an unrecognised spark or assertion type or an assertion that does not fit its spark is sent, arms nothing and is not counted in the effective set), which converges every agent in scope to zero guards; ignored otherwise (a delta push reads neither the rules nor the deployed set for this check). The count is the deliverable rules that carry a structured spec (a spark and an assertion, each with a `type` that is one of the recognised tokens above, the assertion fitting its spark). Authoring now refuses an unpublished `spark.type` or `assertion.type` and a pair that does not fit (`this spark type and assertion type cannot be armed together`), but a rule stored by an older build can still hold one, and it is caught here, at push time. It does not test the assertion's parameters (authoring validates them for the published assertion types) or the agent's OS support for a recognised pair (it tests the two `type` tokens and their fit only and does not know the agent's platform), it does not apply the per-agent OS-target and scope filters, and it is read separately from the fan-out's own read. A Baseline deploy or delete fires its own fleet-wide `full_sync` that does not use this field: a deploy that arms nothing and the delete of a deployed Baseline carry their own `acknowledge_empty_rule_set` (see "Deploying and deleting Baselines over the API" in [Guaranteed State](guaranteed-state.md)). The field is the one `POST /api/v1/guaranteed-state/policy-generation/raise` takes, but the test is wider here: that route still refuses only when there is no rule row or no deployed Baseline. A value that is present and not a JSON boolean is refused with `400`. |
@@ -14558,7 +14560,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/recovery-codes`** — Regenerate the 10 recovery codes.
 
 - **Permission:** Admin only. The route does not itself check that the account has an enrolled factor: for an account with no MFA enrolled it writes a set of 10 codes that no sign-in can redeem (redeeming a recovery code requires an enrolled factor).
-- **Step-up:** one of the 60 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 61 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** Atomic DELETE + 10×INSERT inside a Postgres transaction, serialized on the caller's `auth.users` row (`SELECT … FOR UPDATE`) so two concurrent regenerations cannot interleave (#3779). All prior codes (consumed and unconsumed) are invalidated. If the account has been deactivated, the codes are **not** reissued and the request fails.
 - **Response (200):** HTML fragment with the fresh 10 codes as a one-time reveal. Same `Cache-Control: no-store` headers.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (compared under the account's row lock, in the same transaction as the write). Nothing was regenerated and the committed code set is untouched; the fragment asks the user to reload, and the session is not ended. Counted `yuzu_auth_mfa_factor_changed_total{route="recovery_codes"}`.
@@ -14568,7 +14570,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/disable`** — Clear MFA state for the logged-in admin.
 
 - **Permission:** Admin only.
-- **Step-up:** one of the 60 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 61 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** ONE Postgres transaction (`MfaDisableOwner`, #6079) serialised on the caller's `auth.users` row (`SELECT ... FOR UPDATE`), where the factor generation the step-up check admitted is compared (a different value is the `409` below and clears nothing). In that one transaction: UPDATE users (clears `mfa_totp_secret`, `mfa_enrolled_at`; stamps `mfa_disabled_at`), DELETE `mfa_recovery_codes`, DELETE every durable session of the account (with the session write-generation bump) and INSERT the outcome audit row. They all commit or all roll back. **Self-target guard (PR 3):** while `--mfa-enforcement` protects the caller's role (`required` → all roles; `admin-only` → admins), the disable is refused - the operator cannot strip the MFA that policy requires of them. After a successful disable every session of the account is ended, the caller's included, because any of them may hold an MFA proof made under the factor just cleared. API tokens are not ended.
 - **Response (200):** on success an empty body with the `yuzu_session` cookie cleared and `HX-Redirect: /home` (the same exit as logout; the user signs in again). When the self-target guard fires, the unchanged "Enabled" fragment with an inline "MFA is required by policy" message. This route has no REST v1 or MCP twin yet (ledgered exception #6325, `scripts/ci/api-parity/auth-mfa.json`): the self-target-guard refusal is HTTP 200 `text/html` with no machine-readable marker, so an automated caller must read the audit row to tell it from success. There is no longer a cleared-but-sessions-live outcome: a clear whose sessions cannot be ended rolls back whole (see the `503` below for the one lost-COMMIT exception). **Cancel setup** on an enrolment that was never verified clears no usable factor, so it ends no session and does not redirect: the not-enrolled fragment is returned.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (an enrolled account was re-enrolled, or an un-enrolled one finished enrolling, so a cancel cannot strip a factor that did not exist when it was requested). Nothing was cleared and no session was ended; the fragment asks the user to reload. Counted `yuzu_auth_mfa_factor_changed_total{route="disable"}`.
@@ -14909,7 +14911,11 @@ prefix or vendor text is returned. How the figures are built:
 
 One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
-id, the client secret or an access token.
+id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
+min_version, client_cert_pem, client_certificate, client_key}` (the settings are public, `ca_certificates`
+lists each certificate's `sha256` and `not_after`, and `client_certificate` is `null` or `{sha256, not_before,
+not_after}` for our own certificate; `client_key` is the key's name, never the key). `ca_certificates` and
+`client_certificate` are read-only: leave both out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
@@ -14928,13 +14934,35 @@ client id is not compared, so a token path that holds a tenant or client id is a
 secret is held there is `next_unusable` for a promote and a test. Fields and rules:
 [OAuth 2.0 client credentials](outbound-connections.md#oauth-20-client-credentials).
 
+An optional `tls` object holds the TLS trust settings of the connection: `ca_pem` (PEM text of up to 12
+certificate authority certificates, 24 KiB at most, the only trust for this connection), `spki_pins` (up to
+8 Base64 SHA-256 pins of the server certificate's public key, checked in addition to the chain and host name)
+and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one must differ from its default
+(`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
+value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
+bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
+another host or port gets the version floor alone. `client_cert_pem` (our certificate, then its
+intermediates: certificate blocks only, with no text between them and no key; at most 4 certificates and
+12 KiB) and `client_key` (the name of a key file in the server's `outbound-client-keys` folder: 1 to 64
+characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit; never a path or the key) are set
+together or not at all, and both empty means no certificate. A pair that names a client certificate is loaded
+once on the server that takes the call, before anything is stored: a certificate that is not allowed for client
+use is `400` `bad_body`, and one that is out of date, a key that cannot be used, a pair not usable by the TLS library with this
+certificate (an intermediate with an RSA key under 2048 bits, for one), or a key not read in time is `400` `bad_client_key`. A weak or unsupported key in our certificate, or a certificate of the chain that is not self-signed and carries a SHA-1 or MD5 signature, is `400` `bad_body` naming `tls.client_cert_pem`. The
+check covers only the server that answered. The token endpoint gets the client certificate only when it is at
+the connection's own host and port. Fields and rules:
+[TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file).
+
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
 **Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`: `400`, send the credential again. A replace that keeps the stored credential keeps a staged
+to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
+for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
+`tls_required`. A replace that names a client certificate needs a pair that loads, so an expired certificate or a missing key file refuses it (`400` `bad_client_key`) even when the edit is to something else; pause, resume and delete are not affected. Both members empty removes the certificate, and `"tls": null` does when nothing else is set. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -14967,9 +14995,9 @@ committed) when that read failed or does not show them. Errors: `400` (a body th
 credential the scheme does not take or that fails its rules; this is judged before the numbers are
 compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
 `current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
-was staged", the current credential is missing, does not open or was sealed for another destination, so
+was staged", the current credential is missing, does not open or was sealed for another destination, CA bundle or key pins, so
 after a KEK rotation on another server restart this one with the new key file in its keys directory, and
-otherwise check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+otherwise check the host, the token endpoint, the CA bundle and the key pins, the last two against a trusted source before the credential is sent again, and replace the connection with its credential: [how](../outbound-runbook.md#before-you-send-the-credential-again)), `411` and `413` from the
 pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
 after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
 `current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
@@ -14999,7 +15027,7 @@ write rules, sealed again as the current credential and the staged one is cleare
 `next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
 numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
 `next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: rule
-out a key rotation this server did not see, then check the host and token endpoint and stage it again or discard it), `503` (as for stage). `error.reason` holds the
+out a key rotation this server did not see, then check the host, the token endpoint, the CA bundle and the key pins before the credential is sent again, and stage it again or discard it), `503` (as for stage). `error.reason` holds the
 token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
 `new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
 promotes.
@@ -15027,14 +15055,16 @@ lifetime, scope, client id or secret, exact status, text from the endpoint or ad
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
 (`changed`; `next_missing`; `next_unusable`, one answer for every cause, with no call made; `test_not_supported`,
-the scheme is not `oauth2_client_credentials`), `429` (`test_too_soon`: this connection was tested in the last 60
+the scheme is not `oauth2_client_credentials`; `client_key_unavailable` or `client_certificate_expired`, for a
+connection that names a client certificate whose token endpoint is at its own host and port: the key cannot be
+used, or the certificate is out of date, and nobody is contacted), `429` (`test_too_soon`: this connection was tested in the last 60
 seconds or is being tested), `503` (`test_busy`: two tests are running; or the store or the audit log is unavailable,
 or the server is stopping; `test_failed` for an unexpected error, with no detail). The `429`, the `503` for
 `test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the
 time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
 and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
 `ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. The
-outcome is also `failure`, with a `reason=`, for `next_unusable`, `test_failed`, a store error or a stopping server
+outcome is also `failure`, with a `reason=`, for `next_unusable`, `client_key_unavailable`, `client_certificate_expired`, `test_failed`, a store error or a stopping server
 ([audit log](audit-log.md)). If the outcome
 row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
 From an MCP client, call this route with an ordinary API token that holds `OutboundConnection:Write`, not with the
@@ -15071,6 +15101,7 @@ number you sent, the call was not applied and sending it again is safe. A commit
     "auth_scheme": "bearer_static",
     "api_key_header": "",
     "quota_group": "",
+    "tls": null,
     "has_credential": true,
     "has_next_credential": false,
     "next_staged_at": null,
@@ -15085,6 +15116,168 @@ number you sent, the call was not applied and sending it again is safe. A commit
 }
 ```
 
+### Outbound Packs
+
+The request packs stored in this server's database, read only. A pack is the file that names the
+definitions a connection may allow; the list shows every stored version and one read shows the
+definitions of a version, which is how an operator finds a definition id for a connection's
+allowed list (see [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack)).
+The server records the packs it ships; a version of an imported pack would show `source`
+`imported`, and this server records none. The reads change nothing, and no route writes, imports or
+removes a pack.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}/content` | none | `OutboundPack:Read` |
+
+**Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
+floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
+refused. A successful read writes no audit row (as the connection reads); a caller refused
+`OutboundPack:Read` gets the usual `auth.permission_required` row. The routes send
+`Cache-Control: no-store, private`.
+
+#### `GET /api/v1/outbound/packs`
+
+The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
+`total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
+`id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
+(the digest column as stored, in hex: the list does not read the bytes, so the list does not compare it with them
+and `GET /api/v1/outbound/packs/{id}` does), `size_bytes`, `definition_count`, `source_ref` (the content
+file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
+`recorded_at` (UTC). `recorded_at` and `recorded_build` are the time and the build with which this database
+first recorded the version, not when it was first shipped. A snapshot when read. A row with a value that
+this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`, a version, pack
+format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a recording time
+that is not an ordinary date) makes the list answer `500` (`damaged`) instead of a partial list; the server log
+names the row's id and the column.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
+```
+
+```json
+{
+  "data": {
+    "packs": [
+      {
+        "id": 1,
+        "source": "shipped",
+        "name": "servicenow_table",
+        "version": 3,
+        "pack_format": 1,
+        "registry_version": 6,
+        "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+        "size_bytes": 3361,
+        "definition_count": 2,
+        "source_ref": "servicenow-table.json",
+        "recorded_by": "",
+        "recorded_build": "0.17.0",
+        "recorded_at": "2026-12-30T21:04:05Z"
+      }
+    ],
+    "total": 1,
+    "truncated": false
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+#### `GET /api/v1/outbound/packs/{id}`
+
+One stored version, with the fields of a list entry and:
+
+| Field | Meaning |
+|---|---|
+| `readable` | `true` when the server's pack parser accepts the stored bytes |
+| `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
+| `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
+
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
+is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
+`path` and `variables` are `null`. A version that states a registry version below the lowest
+one that the server accepts reads that way (`fault.code` `registry_version_too_old`); that is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
+The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
+version, pack format or registry version differ from the stored columns, or its definitions differ from the stored
+definition rows in count, order, id, effect or class, or when a stored value is one this store never writes (as
+for the list). `recorded_at` and `recorded_build` are the time and the build with which this
+database first recorded the version, not when it was first shipped. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server. An answer that is not an error is not proof that the row is
+unaltered; [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged) lists what the checks cover and what they do not.
+
+```json
+{
+  "data": {
+    "id": 1,
+    "source": "shipped",
+    "name": "servicenow_table",
+    "version": 3,
+    "pack_format": 1,
+    "registry_version": 6,
+    "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+    "size_bytes": 3361,
+    "definition_count": 2,
+    "source_ref": "servicenow-table.json",
+    "recorded_by": "",
+    "recorded_build": "0.17.0",
+    "recorded_at": "2026-12-30T21:04:05Z",
+    "readable": true,
+    "fault": null,
+    "definitions": [
+      {
+        "id": "create_incident",
+        "effect": "mutation",
+        "guarantee_class": "none",
+        "method": "post",
+        "path": "/api/now/table/incident",
+        "variables": [
+          { "name": "short_description", "type": "string", "data_class": "personal" }
+        ]
+      }
+    ]
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+(The example shows one definition and one variable; a real answer lists all of them.)
+
+#### `GET /api/v1/outbound/packs/{id}/content`
+
+The exact bytes of the stored version, as an attachment (`Content-Disposition: attachment;
+filename="outbound-pack-<id>.json"`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only: the bytes carry the same
+author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
+against the stored digest and, when they parse as a pack, the stored name, version, pack format, registry
+version and definition rows against the pack's, before it answers, and answers `500` (`damaged`) and no bytes
+when they disagree or a stored value is one this store never writes (see the Errors table below and
+[the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)). Bytes that the pack
+parser refuses are served. The content route has no MCP twin: that is an exception recorded in the ADR-1005 ledger
+(#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
+  "$YUZU_URL/api/v1/outbound/packs/1/content"
+sha256sum servicenow_table-3.json
+```
+
+#### Errors
+
+| Status | When |
+|---|---|
+| `401` | no valid credential |
+| `403` | no `OutboundPack:Read`, or a service-scoped token |
+| `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
+| `500` | `damaged`: the rows of the version do not agree: the stored bytes do not match the stored digest, or the pack's name, version, pack format or registry version differ from the stored columns, or the definition rows differ from the pack's; the list and one version answer it for a row with a value this store never writes. The answer is not retryable, and nothing returns a partial answer. It shows that the rows disagree, not why, and an answer that is not an error is not proof that a row is unaltered: see the runbook |
+| `503` | `store_unavailable`: no database connection for the read, a statement failed, an answer had the wrong shape or the server's own parser failed while it checked the bytes. `retry_after_ms` is 5000. A route that is not wired answers `503` with no reason and no retry hint |
+
+`error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
+
+For a `damaged` answer see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
+
 ### Outbound Requests
 
 Submit and read the queue of outbound requests. Background, limits and who can submit are in
@@ -15095,6 +15288,7 @@ service-scoped token are refused.
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
+| `POST /api/v1/outbound/requests/batch` | `submit_outbound_request_batch` | `OutboundRequest:Execute` |
 | `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
@@ -15107,7 +15301,7 @@ service-scoped token are refused.
 Queue one request. **Permission:** `OutboundRequest:Execute`, MFA step-up on a browser session. An
 API token skips MFA and needs no approval: protect it like an administrator credential. A token of
 the supervised tier is refused with `403` `approval_required`; the message names
-`submit_outbound_request` and the caller key. Operator and readonly tier tokens are refused by the tier policy. The body (at most 1 MiB, strict JSON, every value a
+`submit_outbound_request` and `submit_outbound_request_batch` and the caller key. Operator and readonly tier tokens are refused by the tier policy. The body (at most 1 MiB, strict JSON, every value a
 string; an unknown or repeated key is refused):
 
 | Field | Required | Notes |
@@ -15147,6 +15341,83 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 
 The retry values are fixed, not computed. A queue held by stuck requests needs an operator, not a
 retry. Audited as `outbound.request.submit`.
+
+#### `POST /api/v1/outbound/requests/batch`
+
+Queue up to 100 requests in one call. **Permission:** `OutboundRequest:Execute`, MFA step-up on a browser session,
+and the same checks in the same order as `POST /api/v1/outbound/requests` (a supervised-tier token is refused `403`
+`approval_required` with the same message, which names both MCP tools). An API token skips MFA and needs no
+approval: protect it like an administrator credential. The body (at most 1 MiB, strict JSON; an unknown or repeated key
+is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `items` | yes | 1 to 100 objects. Each has the fields of the single submit above (`connection_id`, `pack`, `definition_id`, `variables`, `caller_key`, `ordering_key`) and the same value rules, except that `caller_key` is **required**. An item holds neither `ttl_seconds` nor `approval_id` |
+| `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours: one lifetime for every item |
+
+The names and values of all the variables of all the items together are at most 1 MiB (`batch_too_large`, which only MCP can meet, because a REST body is capped at 1 MiB). A name or value over a length limit in one item refuses the whole call at the shape check, where a single submit refuses only itself. Two items may not share the same
+connection id, definition id and caller key, even when their payloads are equal (the pack is not compared). The same
+caller key on another connection or definition is allowed. The body is also limited to 5,000 structural JSON values
+(a single submit body: 1,000).
+
+A call with a shape fault is refused whole, with nothing queued: `400` with the `reason` and a fixed `message` that starts
+`item N: ` (counted from 1) when it names an item, such as `too_many_items` or `duplicate_caller_key`, or `bad_body` for a
+body that is not one JSON object with unique keys, or `413` for a body over 1 MiB. The route writes one `denied` row,
+`outbound.request.submit_batch` with the target id `new`, for a `400`; a `413` writes no row and is only counted. Otherwise the items are submitted one at a time, in order, each as a single submit, and the answer is `200`.
+`data` is:
+
+```json
+{
+  "queued": 2, "existing": 1, "refused": 1, "not_attempted": 1, "unknown": 0,
+  "items": [
+    {"result": "queued", "request_id": "...", "state": "pending"},
+    {"result": "existing", "request_id": "...", "state": "delivered"},
+    {"result": "refused", "reason": "connection_paused", "message": "...", "remediation": "..."},
+    {"result": "queued", "request_id": "...", "state": "pending"},
+    {"result": "not_attempted", "reason": "queue_full", "retry_after_ms": 30000}
+  ]
+}
+```
+
+with one entry for each item, in order, and `audit_persisted: false` (and `Sec-Audit-Failed: true`) only when a row
+owed for the call was not stored: the opening row, the closing row or the `success` row of an item (a lost `failure` row
+of an item does not set it). When one of the rows of the call was not stored, the header is also set on the `429` or `503` below. A `refused` entry is the refusal a single submit gives for an item's own fault; a
+`not_attempted` entry has a closed `reason` and `retry_after_ms` when waiting helps, and means that this call did not
+queue the item (an earlier call may have stored it); an `unknown` entry means the commit of
+that item was lost, so it may or may not be queued: send the batch again. An `existing` entry holds the request in
+whatever state it is in now, `expired`, `cancelled` and `dead` included.
+
+A server fault (queue full, store or audit store unavailable or busy, a stored connection row that cannot be decoded) stops the batch: the item that met it and every later one
+are `not_attempted`. A lost commit makes its item `unknown` and stops the batch. No item is started once the batch has run
+15 seconds (`batch_time_limit`), but the first is always started. A server that is stopping stops it too: the item
+before which that is seen and every later one is `not_attempted` with `server_stopping` and no hint. After a stop every
+later item carries the reason of the stop, keyed items too. An item that has an ordering key is `not_attempted`
+(`earlier_item_not_queued`) when an earlier item of the same connection and ordering key was not queued, and the
+batch goes on. When the first item
+meets a server fault, or the first audit row of the call cannot be stored, nothing has a result and the call is answered
+as the single submit would answer that error: `429` with `Retry-After: 30`, or `503` with `Retry-After: 5`, or `503`
+`outcome_unknown` with no hint. The same batch can be sent again with the same caller keys, never new ones: a stored
+item answers `existing`. A paused or deleted
+connection refuses even an item that is stored, and an item stored under another version of its pack answers `refused`
+`key_conflict`. A closed client connection or a proxy time-out does not stop a batch; set a proxy time-out of at least 60 seconds.
+The steps after a stop or a lost answer are in
+[After a stopped batch or a lost answer](outbound-requests.md#after-a-stopped-batch-or-a-lost-answer).
+
+| Status | When |
+|---|---|
+| `200` | the items were tried; read each entry (a batch whose items were all refused for their own faults is `200` too) |
+| `400` | a shape fault (see above) or a malformed body (`bad_body`) |
+| `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
+| `413` | the body is over 1 MiB, or holds more than 5,000 JSON values |
+| `411`, `415` | from the pre-routing body cap |
+| `429`, `503` | the first item (or the first audit row) met a server fault: the same answers and hints as the single submit |
+| `503` | the request store or the batch runner is not open or wired: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+The per-source rate limit counts the call once, however many items it holds. Not one transaction: a queued item stays queued
+whatever happens to a later one. Audited as `outbound.request.submit_batch` (target id `batch`: an `attempted` row before the first
+item and a closing `success` or `failure` row with the counts and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`), and each item that passes the service's checks writes the rows of a
+single submit marked `item=N/M`. A `failure` on the closing row does not mean that nothing was queued. See
+[Outbound requests](outbound-requests.md#submitting-many-requests-at-once).
 
 #### `GET /api/v1/outbound/requests`
 
@@ -17908,11 +18179,12 @@ username=admin&password=secretpass
 
 | Status | Condition | Body |
 |---|---|---|
-| `200` + `Set-Cookie: yuzu_session=…` | Credentials valid; user has no MFA enrolled and no enforcement applies | `{"status":"ok"}` |
+| `200` + `Set-Cookie: yuzu_session=…` (and normally a second `Set-Cookie` for the [known-device cookie](authentication.md#known-device-sign-ins-during-a-login-flood)) | Credentials valid; user has no MFA enrolled and no enforcement applies | `{"status":"ok"}` |
 | `202` (`mfa_required`) | Credentials valid; user **has** TOTP MFA enrolled | `{"status":"mfa_required","mfa_pending_token":"<opaque>","expires_in":120}` — complete the challenge by posting the pending token + TOTP code (or recovery code) to `POST /login/mfa` |
 | `202` (`mfa_enrollment_required`) | Credentials valid; user is **un-enrolled** and `--mfa-enforcement` (`admin-only` for admins / `required` for all) requires MFA | `{"status":"mfa_enrollment_required","mfa_pending_token":"<opaque>","otpauth_uri":"otpauth://...","secret_base32":"...","qr_svg":"<inline SVG, or empty>","expires_in":120}` — show the QR/secret and complete enrollment via `POST /login/mfa/enroll` |
 | `401` | Invalid credentials — also a locked account, a password over 1024 bytes (rejected without hashing; no setting site accepts one), and an enforced user's enrolment bootstrap whose password was changed or reset while the provisional secret was being issued (#5342 — nothing revealed, no pending token; audited `mfa.enroll.failed` detail `credential_changed`, not `auth.login_failed`, and no lockout strike). Under `--auth-mode=sso-only` the same `401` also answers every name except an armed break-glass account, and it answers a break-glass account whose arm state could not be read and a request refused by a full break-glass lane; see [Authentication](authentication.md) | `{"error":{"code":401,"message":"Invalid username or password"}}` |
-| `429` + `Retry-After: 2` | A concurrency limit refused the request before any password was hashed or counted: a hashing lane is full (unauthenticated, per source address or authenticated; every login attempt takes a slot, including a password over 1024 bytes; the break-glass lane is the exception: it answers the generic `401`, see the `401` row). Identical for a locked, unlocked or unknown account. A busy break-glass lane is answered with the generic `401`, never a `429`, so the status does not depend on the name. `--auth-pbkdf2-per-source-cap` tunes the per-address share; see [Authentication](authentication.md#second-factor-failure-budget) | A4 envelope, `retry_after_ms: 2000` |
+| `429` + `Retry-After: 1` | The login rate limit (`--login-rate-limit`) refused the request: the address's bucket is empty and there is no valid known-device cookie, or the cookie's own bucket is empty too, or only the cookie's bucket had a token and the submitted username is not the cookie's account with its password unchanged (the same answer whether or not the name exists) | A4 envelope, `retry_after_ms: 1000` |
+| `429` + `Retry-After: 2` | A concurrency limit refused the request before any password was hashed or counted: a hashing lane is full (unauthenticated, per source address or authenticated; every login attempt takes a slot, including a password over 1024 bytes; the break-glass lane is the exception: it answers the generic `401`, see the `401` row). Identical for a locked, unlocked or unknown account. A busy break-glass lane is answered with the generic `401`, never a `429`, so the status does not depend on the name. A request carrying a valid known-device cookie for the submitted account may instead take a slot in the known-device lane. `--auth-pbkdf2-per-source-cap` tunes the per-address share; see [Authentication](authentication.md#second-factor-failure-budget) | A4 envelope, `retry_after_ms: 2000` |
 | `503` + `Retry-After: 2` | The password could not be **verified** (#5342, #5274): reading the account from the auth store failed, or its stored password changed while it was being checked (a concurrent change or reset). Nothing was guessed, so no `auth.login_failed` row is written and nothing counts toward lockout (before this release a store read failure answered `401` and counted a strike) | `{"error":{"code":503,"message":"authentication store is temporarily unavailable","retry_after_ms":2000},"meta":{"api_version":"v1"}}` — retry. A store read failure increments `yuzu_auth_read_degrade_total{route="login",reason="query_error"}` and `yuzu_auth_secret_unavailable_total{route="login"}`; a concurrent change increments `yuzu_auth_credential_changed_during_verify_total` |
 | `503` | Enforcement applies but the auth store is unavailable (fail-closed; no session minted) | `{"error":{"code":503,"message":"MFA enrollment is required but the authentication store is unavailable"}}` |
 | `503` | The in-memory pending-challenge map is at capacity (server under a `/login` flood; transient load-shed) | `{"error":{"code":503,"message":"too many pending authentications, retry shortly"}}` — retry after a short back-off; emits `yuzu_auth_mfa_pending_load_shed_total` |
@@ -17940,9 +18212,10 @@ The endpoint distinguishes TOTP from recovery by code shape — exactly 6 ASCII 
 
 | Status | Condition | Body |
 |---|---|---|
-| `200` + `Set-Cookie: yuzu_session=…` | Code accepted | `{"status":"ok"}` |
+| `200` + `Set-Cookie: yuzu_session=…` (and normally the known-device cookie; [exceptions](authentication.md#known-device-sign-ins-during-a-login-flood)) | Code accepted | `{"status":"ok"}` |
 | `401` | Invalid or expired pending token, or rejected code | `{"error":{"code":401,"message":"Invalid verification code"}}` — the wire body is identical for all failure modes so an attacker cannot distinguish "this pending token is valid; my code was wrong" from "this pending token is unknown" (this concerns status, body and headers; for a holder of a break-glass pending token see [Authentication](authentication.md), "What the MFA step shows a caller who holds a pending token for the break-glass user"). The distinguishing detail is in the audit `detail` column only (an account locked by the failure budget is the same `401`, audit `mfa.login.failed` with detail `mfa locked (failure budget exhausted)`). Under `--auth-mode=sso-only` a break-glass login is refused with this same `401` when the arm was removed (or this server read it as not armed during the login), its window ended, or the arm state could not be read: before a code is verified (audit `mfa.login.failed`, detail `break-glass no longer armed: disarmed`, `break-glass no longer armed: window ended` or `break-glass arm state unreadable (nothing verified or spent)`; in the last case the pending token is kept while it is within its lifetime) or after it (audit `auth.login` `failure`, detail `reason=break_glass_disarmed_before_mint`, `reason=break_glass_window_ended_before_mint` or `reason=break_glass_arm_state_unreadable_before_mint`, followed by `;method=password+totp` or `;method=password+recovery`). |
-| `429` | A recovery code was submitted while the process-wide PBKDF2 budget was full (nothing was verified or counted, and the pending token is kept while it is within its lifetime, so the retry can use it). Carries `Retry-After: 2` and `retry_after_ms`. | A4 envelope |
+| `429` + `Retry-After: 1` | The login rate limit refused the request: as for `POST /login`, except that a request only the known-device cookie's bucket admitted is judged on the pending sign-in's account (an unknown pending token, a forced-enrollment or a break-glass pending login is refused). The pending token is not taken. | A4 envelope, `retry_after_ms: 1000` |
+| `429` | A recovery code was submitted while the process-wide PBKDF2 budget was full, and no known-device lane slot applied (nothing was verified or counted, and the pending token is kept while it is within its lifetime, so the retry can use it). Carries `Retry-After: 2` and `retry_after_ms`. | A4 envelope |
 | `503` | The failed-attempt budget could not be written (`Retry-After: 2`). **Nothing was verified** and no session is minted; audit `mfa.login.failed` detail `mfa attempt could not be counted (fail-closed, nothing verified, no session minted)`. | A4 envelope |
 | `503` | The user's MFA secret could not be read/decrypted (PG outage mid-read, tamper, an unresolvable/rotated KEK, or a corrupt blob) | `{"error":{"code":503,"message":"auth_db unavailable"}}` |
 
@@ -17968,7 +18241,8 @@ Only a 6-digit TOTP code is accepted (recovery codes do not exist until enrollme
 
 | Status | Condition | Body |
 |---|---|---|
-| `200` + `Set-Cookie: yuzu_session=…` | Code accepted; enrollment complete, session minted | `{"status":"ok","recovery_codes":["XXXX-XXXX-XXXX-XXXX", … 10 total]}` — revealed **once**; save them |
+| `200` + `Set-Cookie: yuzu_session=…` (and normally the known-device cookie; [exceptions](authentication.md#known-device-sign-ins-during-a-login-flood)) | Code accepted; enrollment complete, session minted | `{"status":"ok","recovery_codes":["XXXX-XXXX-XXXX-XXXX", … 10 total]}` — revealed **once**; save them |
+| `429` + `Retry-After: 1` | The login rate limit refused the request. A known-device cookie buys nothing on this route. | A4 envelope, `retry_after_ms: 1000` |
 | `401` | Invalid/expired pending token, wrong token type, malformed or rejected code, attempts exhausted, **the account's password was changed or reset after the login that issued the token** (#5342 — audit detail `credential_changed`; nothing enrolled, token spent), **or the auth store is not configured at all** (null DB) | `{"error":{"code":401,"message":"Invalid verification code"}}` (uniform body; discriminator in the audit `detail`) |
 | `503` | Auth store reachable but the secret could not be verified — decrypt/store failure (e.g. KEK unresolvable) | `{"error":{"code":503,"message":"authentication store is temporarily unavailable"}}` |
 | `409` | The account was already enrolled by a concurrent verify before this pending token committed — a benign race, not a rejected code | `{"error":{"code":409,"message":"MFA is already enrolled on this account"}}` — no session minted; complete login normally |
@@ -18021,11 +18295,11 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 60 named high-risk routes (listed below; 58 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 60 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 61 named high-risk routes (listed below; 59 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 61 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
-- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 58 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 60 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 60 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
+- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 59 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 61 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 61 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
 - **Binding (#6079).** For an MFA-enrolled local session the check also reads the proof stored with the session and requires it to belong to the factor enrolled now. A session with no stored proof, a proof with no factor generation, and a proof of a factor that has since been replaced (MFA disabled and enrolled again) each get the `401` step-up envelope; the `mfa.step_up.required` audit detail carries `reason=mfa_proof_missing`, `reason=proof_factor_unbound` or `reason=proof_factor_mismatch`. The window is also applied on the database clock to the millisecond, for a local session. This check is skipped while `--mfa-step-up-window-secs` is `0` or less (except on the two factor-credential rows). See [Authentication](authentication.md).
 - **Factor-credential rows (#6079).** `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` accept only a local session: an API-token or MCP-token session, an OIDC session and a SAML session are refused `403` (message `managing an account's second factor requires a local interactive session`, audit `reason=factor_credential_requires_local_session`, no `challenge_url`). They use the approver window, `min(--mfa-step-up-window-secs, 300)` seconds and 300 when that is `0` or less, and are never switched off by the hatch. The factor generation the check admitted is compared again, inside the mutation's own transaction under the account's row lock, so a factor change between the check and the write is refused `409` with nothing written (below).
 - `503` when the server has no wired authentication store (for any caller, including a token caller and a disabled window), or when the store cannot be read or the stored second factor cannot be decrypted (for a local session; API-token and MCP-token callers pass before any store read, and an OIDC session is judged on its identity-provider assertion), or, for an enrolled local session, when its stored proof cannot be read (`reason=mfa_proof_unavailable`: a read fault, the session store's rebind guard not in force, or an account whose factor generation is not positive) or the binding trigger is not observed in force (`reason=mfa_binding_unenforced`). The plain `503` (message "authentication store is temporarily unavailable") still carries `meta.mfa_step_up_required: true`, with no `challenge_url`; the binding `503` that carries a `reason` (message "this account's second-factor state cannot be verified") carries `meta.mfa_step_up_required: false`. Proving again cannot clear either, so a client prompts for a code only on a `401` and treats a `503` as "retry shortly" only when `error.retry_after_ms` is `5000` (a failed read of the enrolment status or of the stored proof). `retry_after_ms: null` means no retry hint, and a client must stop retrying and follow the runbook rather than loop. It is what the refusals an operator must repair carry: an account whose factor generation is not positive (only `yuzu-server --mfa-reset` clears it), and a stored-proof binding the session store reports untrusted. It is also what the unenforced trigger carries, because the gate cannot tell a trigger seen not in force (restart the server per the runbook) from a validation that could not run (which clears by itself); `--mfa-reset` does not repair either. The unwired-store, unsupported-class and internal-fault `503`s carry `null` too, and their remediation reads `contact an administrator`, with no retry advice. Every refusal of the central check carries the `retry_after_ms` key (`null` when it has no hint). Any other failure to read the enrollment state of a local session is a `401` whose remediation names the store.
@@ -18055,6 +18329,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
+- `POST /api/v1/outbound/requests/batch` (queue up to 100 outbound requests in one call)
 - `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request, or release a keyed `dead` one)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `POST /api/v1/outbound/requests/{id}/replay` (send a `dead` outbound request again)

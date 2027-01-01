@@ -39,7 +39,8 @@
  *                       masks it) or cannot be examined, or the descriptor is on another filesystem
  *   too_large           more than kMaxEfiVariableBytes of data
  *   failed              any other failure of the open, a descriptor that is not a regular file, a failed read, or a
- *                       file too short to hold the attribute octets
+ *                       file too short to hold the attribute octets. EAGAIN from the non-blocking open or read is this,
+ *                       by intent: efivarfs does not answer it in normal operation and the call does not retry it
  *   unsupported         this OS has no read
  *
  * RESIDUALS. fstatfs judges the descriptor after the open, so an open that the filesystem itself blocks holds this
@@ -110,7 +111,8 @@ namespace detail {
 /// variable" (the defect platform_security_linux.cpp records). ENOENT with no efi directory is absent when
 /// /sys/firmware is sysfs (the kernel shows no efi interface: no UEFI firmware as this process sees it) and
 /// surface_unavailable when it is not or cannot be examined (a container runtime that masks /sys/firmware with its
-/// own filesystem). Any other errno is failed.
+/// own filesystem, or a system with no /sys/firmware at all: by intent the same answer, since nothing there shows that
+/// the kernel has no efi interface). Any other errno is failed, EAGAIN included.
 /// RESIDUAL: `absent` takes the kernel's word: a sysfs /sys/firmware with no `efi` directory.
 [[nodiscard]] constexpr EfiVariableStatus classify_open_failure(int open_errno, bool efi_dir_exists,
                                                                 bool efivars_is_efivarfs,

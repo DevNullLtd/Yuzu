@@ -322,7 +322,8 @@ BaselineReadOutcome read_baseline_record(IJournalStore& kv, const std::string& r
 /// reconcile_rule_locked passes it.
 std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::string& rule_id,
                                                    const std::string& fingerprint,
-                                                   BaselineReadOutcome* outcome = nullptr) {
+                                                   BaselineReadOutcome* outcome = nullptr,
+                                                   bool arms_without_it = true) {
     BaselineRecord rec;
     const BaselineReadOutcome read = read_baseline_record(kv, rule_id, rec);
     if (outcome)
@@ -331,9 +332,10 @@ std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::
     case BaselineReadOutcome::Absent:
         return std::nullopt; // genuinely no baseline yet - first-ever arm for this rule_id
     case BaselineReadOutcome::ReadError:
-        spdlog::error("Guardian: baseline lookup for rule '{}' failed (KV read error) - "
-                     "arming as if no baseline is on record",
-                     log_id_token(rule_id));
+        spdlog::error("Guardian: baseline lookup for rule '{}' failed (KV read error) - {}",
+                     log_id_token(rule_id),
+                     arms_without_it ? "arming as if no baseline is on record"
+                                     : "not arming on this retry");
         return std::nullopt;
     case BaselineReadOutcome::Malformed:
         spdlog::error("Guardian: baseline record for rule '{}' is malformed (bad JSON or hash) "
@@ -1354,6 +1356,7 @@ void GuardianEngine::sync_with_server() {
 }
 
 void GuardianEngine::stop() {
+    stop_requested_.store(true, std::memory_order_release); // #10874: ends a retry batch
     // #4045: mark the start of this stop BEFORE waiting for mtx_, not after: the shutdown
     // deadline (agent.cpp kShutdownDeadlineGrace) started ticking when AgentImpl::stop() armed
     // it, and an apply_rules in flight can hold mtx_ for a long time (one synchronous KV write
@@ -1970,6 +1973,11 @@ void GuardianEngine::journal_maintenance_tick() {
         }
         if (drain_threw)
             return; // the pre-#5547 posture: a throwing drain ends this tick's ack work
+        // #10874: re-arm rules whose arm expired behind congestion, before the advance
+        // check so a synchronous success is acknowledged on this tick. Not while the boot
+        // application is open: an arm added then would be tagged boot-origin.
+        if (!boot_app_open_)
+            retry_expired_arms_locked();
         if (ack_ledger_->can_advance()) {
             // #5513: any application that can advance is a clean one, the boot application
             // included (a latched or failed one cannot reach here), so the boot re-arm is
@@ -2014,6 +2022,117 @@ void GuardianEngine::journal_maintenance_tick() {
     } catch (...) {
         ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void GuardianEngine::retry_expired_arms_locked() {
+    const bool was_retry = repush_is_retry_;
+    GuardianRollback restore;
+    restore.fn = [this, was_retry] {
+        repush_is_retry_ = was_retry;
+        tick_retry_ = false;
+    };
+    std::chrono::steady_clock::time_point started{};
+    // One id per take, so a batch that ends early has charged no rule it did not try.
+    for (std::size_t n = 0; n < kArmRetryMaxPerTick; ++n) {
+        if (stop_requested_.load(std::memory_order_acquire))
+            return;
+        std::vector<std::string> due;
+        try {
+            const auto now = ack_ledger_->now();
+            if (n == 0)
+                started = now;
+            else if (now - started >= kArmRetryMaxTickTime)
+                return;
+            due = ack_ledger_->take_due_retries(1);
+        } catch (...) {
+            ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (due.empty())
+            return;
+        if (n == 0) {
+            // A retry is the agent's own, like a server retry of an unchanged push: it must
+            // not restart a given-up fix policy, and it carries no forced rebuild cause of a
+            // past push.
+            forced_rebuilds_.clear();
+            repush_is_retry_ = true;
+            tick_retry_ = true;
+        }
+        try {
+            if (!retry_one_arm_locked(due.front()))
+                return;
+        } catch (...) {
+            ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool GuardianEngine::retry_one_arm_locked(const std::string& rule_id) {
+    using Result = GuardianArmAckLedger::RetryResult;
+    gpb::GuaranteedStateRule rule;
+    bool have_rule = false;
+    // get_entry, not get: a read that fails says nothing about whether the rule is stored.
+    const auto raw = kv_->get_entry(kKvNamespace, make_rule_key(rule_id));
+    if (!raw) {
+        spdlog::warn("Guardian: arm retry for rule '{}' could not read the stored rule: {}",
+                     yuzu::log_id_token(rule_id), raw.error().message);
+        ack_ledger_->note_retry_result(rule_id, Result::Unread);
+        return false;
+    }
+    if (raw->has_value()) {
+        bool parsed = false;
+        try {
+            parsed = json_to_rule(nlohmann::json::parse(**raw), rule);
+        } catch (const nlohmann::json::exception&) {
+        }
+        if (!parsed) // neither the parse error nor the stored text is logged
+            spdlog::warn("Guardian: the stored rule '{}' cannot be parsed - its arm is not "
+                         "retried",
+                         yuzu::log_id_token(rule_id));
+        have_rule = parsed && rule.enabled();
+    }
+    if (!have_rule) {
+        ack_ledger_->note_retry_result(rule_id, Result::NoRule);
+        return true;
+    }
+    // A refusal behind another rule's retained wedge is temporary; only the runtime's own
+    // count tells it apart from every other refusal. Both reads are under mtx_, which every
+    // attach is made under.
+    const auto wedged_before = spark_runtime_->wedged_refusals();
+    retry_seed_unread_ = false;
+    ReconcileOutcome outcome{ReconcileOutcome::Inert};
+    try {
+        outcome = reconcile_rule_locked(rule, /*emit_verdicts=*/false);
+    } catch (...) {
+        arm_retries_.fetch_add(1, std::memory_order_relaxed);
+        // Like an unread attempt, unless note_retry_attach() already recorded the arm: an
+        // inline commit ended the retrying, and an accepted arm is left to the drain (which
+        // also says if it was the last one).
+        ack_ledger_->note_retry_result(rule_id, Result::Unread);
+        throw;
+    }
+    if (retry_seed_unread_) { // nothing was attempted, so it is not counted
+        ack_ledger_->note_retry_result(rule_id, Result::Unread);
+        return false;
+    }
+    arm_retries_.fetch_add(1, std::memory_order_relaxed);
+    Result result{Result::Inert};
+    switch (outcome) {
+    case ReconcileOutcome::Armed:
+        result = Result::Armed;
+        break;
+    case ReconcileOutcome::Accepted:
+        result = Result::Accepted;
+        break;
+    case ReconcileOutcome::Failed:
+        result = spark_runtime_->wedged_refusals() > wedged_before ? Result::KeyWedged
+                                                                    : Result::Failed;
+        break;
+    case ReconcileOutcome::Inert:
+        break;
+    }
+    ack_ledger_->note_retry_result(rule_id, result);
+    return true;
 }
 
 void GuardianEngine::page_journal() {
@@ -2137,6 +2256,17 @@ std::size_t GuardianEngine::ack_pending_count_for_test() const {
 std::size_t GuardianEngine::ack_failed_receipt_count_for_test() const {
     std::lock_guard lock(mtx_);
     return ack_ledger_->failed_receipt_count_for_test();
+}
+
+std::optional<std::size_t>
+GuardianEngine::ack_retry_attempts_for_test(const std::string& rule_id) const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->retry_attempts_for_test(rule_id);
+}
+
+std::size_t GuardianEngine::ack_sync_failed_count_for_test() const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->sync_failed_count_for_test();
 }
 
 bool GuardianEngine::ack_boot_origin_for_test(const std::string& rule_id) const {
@@ -2318,6 +2448,7 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
     s.rules_skipped = rules_skipped();
     s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     s.valve_forced_reapplies = valve_forced_reapplies();
+    s.arm_retries = arm_retries();
     return s;
 }
 
@@ -4019,7 +4150,8 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // capture was never persisted before a crash reads the same way, so a lost capture of
         // that kind moves no signal (documented gap).
         BaselineReadOutcome seed_outcome = BaselineReadOutcome::Ok;
-        if (auto seeded = guardian_seed_baseline(*kv_, rule.rule_id(), fingerprint, &seed_outcome))
+        if (auto seeded = guardian_seed_baseline(*kv_, rule.rule_id(), fingerprint, &seed_outcome,
+                                                 /*arms_without_it=*/!tick_retry_))
             assertion->expected_hash = *seeded;
         else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Absent)
             boot_rebaselined_.fetch_add(1, std::memory_order_relaxed);
@@ -4029,6 +4161,14 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             boot_unreadable_.fetch_add(1, std::memory_order_relaxed);
         if (seed_read_hook_for_test_)
             seed_read_hook_for_test_(rule.rule_id());
+        // #10874: the agent's own retry does not arm when reading the stored baseline fails,
+        // which would accept whatever the file holds now. Nothing has been armed or withdrawn
+        // yet. An absent or malformed record still arms and captures, and a push and the boot
+        // walk arm as before, a read error included.
+        if (tick_retry_ && seed_outcome == BaselineReadOutcome::ReadError) {
+            retry_seed_unread_ = true;
+            return ReconcileOutcome::Inert;
+        }
     }
 
     // spark_availability_ is set exactly once by wire_spark_engine() and never
@@ -4113,6 +4253,9 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 /*emit_compliant_edge=*/true,
                 emit_verdicts ? GuardianSparkRuntime::VerdictResync::Yes
                               : GuardianSparkRuntime::VerdictResync::No);
+            // #10874: first thing, so that nothing that throws below can lose a retry's arm.
+            if (tick_retry_ && res)
+                ack_ledger_->note_retry_attach(rule.rule_id(), *res);
             // TEST-ONLY: the fence (baseline_fence) is still held here, after attach_core's
             // staged read; pins that it spans the whole attach, not just the seed read.
             if (post_attach_hook_for_test_)
@@ -4144,7 +4287,7 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 return ReconcileOutcome::Failed;
             }
             // #4415: the runtime skipped this rule (healthy and unchanged, or an identical arm
-            // already in flight). Recorded here, on the apply_rules thread under mtx_, never in
+            // already in flight). Recorded here, on the reconciling thread under mtx_, never in
             // the runtime's mechanism path; apply_rules logs the aggregate after the rule loop.
             // A skip that is still Pending (Accepted) is NOT a confirmed arm: it is reported
             // separately so the reader keeps waiting for its outcome (R5.7 completeness).
@@ -4168,7 +4311,7 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 // after a scoped detach, the kept rule's attach sees KeyBusy (io-class mechanism,
                 // disarm still queued) or FirstAttach (inline type, or disarm complete) depending
                 // on timing, never the key's faulted/dead/unknown cause. Same thread and lock as
-                // the preserved tally above (apply_rules or start_local under mtx_). note() with
+                // the preserved tally above (apply_rules, start_local or the tick retry, under mtx_). note() with
                 // None is a no-op, so a wedge re-observation (reason None) appears in neither
                 // line. A skipped outcome is never noted here: it is the preserved tally's.
                 // The override is consulted ONLY when attach_rule reported a reason: a wedge

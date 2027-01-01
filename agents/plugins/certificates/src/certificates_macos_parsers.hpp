@@ -8,10 +8,9 @@
 //
 // Everything here is pure: decisions over already-captured inputs. Nothing execs a process, touches the
 // filesystem or reads the OS -- certificates_plugin.cpp owns all of that and hands these helpers the captured
-// exit code, termination text and uid. That is what makes them fixture-testable on every CI host, macOS box or
+// exit code and termination text. That is what makes them fixture-testable on every CI host, macOS box or
 // not, and why the header is included unconditionally.
 
-#include <charconv>
 #include <chrono>
 #include <format>
 #include <string>
@@ -53,44 +52,7 @@ inline std::chrono::milliseconds clamp_to_action_budget(
     return remaining_ms < per_call_cap ? remaining_ms : per_call_cap;
 }
 
-// ── Console-owner recheck and capture detail ────────────────────────────────
-
-/// Whether a post-action recheck of the console-session owner found the same
-/// uid still logged in, a DIFFERENT uid (the session changed out from under
-/// the action -- e.g. a fast-user-switch), or the recheck itself could not be
-/// trusted. Fails closed by construction: every input shape that isn't a
-/// clean, in-range, all-digit comparison lands on kUnknown, never
-/// kUnchanged.
-enum class ConsoleOwnerRecheck { kUnchanged, kChanged, kUnknown };
-
-/**
- * Pure comparison for a console-owner recheck: `stat_ok` is whether the
- * console device could be stat'd at all; `current_uid` is the uid the action
- * started against; `resolved_uid` is the freshly re-resolved console owner's
- * uid as text. `resolved_uid` must be a non-empty run of ASCII digits (same
- * rule as macos_console_user.hpp's is_valid_uid, reproduced inline here
- * rather than including that header) and parse without overflow, or the
- * result is kUnknown rather than a guess.
- */
-inline ConsoleOwnerRecheck classify_console_owner_recheck(bool stat_ok,
-                                                          unsigned long long current_uid,
-                                                          std::string_view resolved_uid) {
-    if (!stat_ok)
-        return ConsoleOwnerRecheck::kUnknown;
-    if (resolved_uid.empty())
-        return ConsoleOwnerRecheck::kUnknown;
-    for (char c : resolved_uid) {
-        if (c < '0' || c > '9')
-            return ConsoleOwnerRecheck::kUnknown;
-    }
-
-    unsigned long long parsed = 0;
-    auto [ptr, ec] =
-        std::from_chars(resolved_uid.data(), resolved_uid.data() + resolved_uid.size(), parsed);
-    if (ec != std::errc{} || ptr != resolved_uid.data() + resolved_uid.size())
-        return ConsoleOwnerRecheck::kUnknown; // overflow or trailing garbage
-    return parsed == current_uid ? ConsoleOwnerRecheck::kUnchanged : ConsoleOwnerRecheck::kChanged;
-}
+// ── Capture detail ──────────────────────────────────────────────────────────
 
 /**
  * Render a one-line reason a bounded subprocess capture is not usable
