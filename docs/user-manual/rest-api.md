@@ -10307,7 +10307,7 @@ Omit `name` and `agent_id` for a fleet-wide scan. A parameter that is not valid 
        "install_location": "", "instance_key": "3f1c9a0e5b7d2c48a1e6f0d9b4c7a2e5d8f1b3c6a9e2d5f8b1c4e7a0d3f6b9c2",
        "purl": "pkg:rpm/fedora/bash@5.2.21-3.fc40?arch=x86_64&distro=fedora-40", "package_id": ""},
       {"agent_id": "agent-002", "name": "bash", "version": "5.2.26", "publisher": "via:brew",
-       "install_date": "1767225600", "kind": "pkg", "ecosystem": "brew", "epoch": "",
+       "install_date": "2026-01-01", "kind": "pkg", "ecosystem": "brew", "epoch": "",
        "release": "", "arch": "", "signature_status": "", "distro_id": "", "distro_version": "",
        "source": "pkg_inventory.packages",
        "hostname": null, "last_seen": 1767139200, "status": "unconfirmed",

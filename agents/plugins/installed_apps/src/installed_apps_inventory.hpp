@@ -28,15 +28,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <ctime>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <dpkg_status_parsers.hpp> // yuzu::shared::DpkgPackage
-#include <rpmdb_parsers.hpp>       // yuzu::shared::RpmPackage, rpm_date_c_locale
+#include <iso_date.hpp>            // yuzu::shared::iso_date_from_epoch_utc
+#include <rpmdb_parsers.hpp>       // yuzu::shared::RpmPackage
 
 namespace yuzu::installed_apps::inventory {
 
@@ -49,10 +48,8 @@ struct InvRecord {
     std::string version;      // upstream version, release/revision stripped
     std::string publisher;    // rpm VENDOR>PACKAGER / deb Maintainer / Windows Publisher /
                               // macOS signer; empty = unlabelled (see the table above)
-    std::string install_date; // human-readable per ecosystem, EXCEPT macos_pkgutil,
-                              // whose receipts store only a UNIX epoch-seconds
-                              // integer -- carried through verbatim rather than
-                              // reformatted into a shape the receipt never had
+    std::string install_date; // YYYY-MM-DD (iso_date.hpp; a UNIX time gives its UTC
+                              // date), or empty. dpkg records no install time.
     std::string kind;         // "package" | "app" | "pkg" (macOS pkgutil receipt)
     std::string ecosystem;    // rpm|deb|apk|pacman|windows|macos|macos_pkgutil
     std::string epoch;
@@ -231,17 +228,15 @@ inline std::string parse_os_release(std::string_view content, std::string_view k
     return (v == "(none)" || v.starts_with("%{")) ? std::string{} : std::string{v};
 }
 
-// One installed rpm package -> its `inv|` record. `to_local_tm` turns the stored INSTALLTIME into a
-// broken-down local time (localtime_r in the plugin, gmtime in a test), so the date renders exactly as
-// rpm's `%{INSTALLTIME:date}` did in the C locale and the formatter owns no timezone.
+// One installed rpm package -> its `inv|` record. The date is the UTC calendar date of the stored
+// INSTALLTIME.
 //
 //   epoch     the decimal EPOCH, or empty when the tag is absent (rpm printed "(none)")
 //   publisher the declared VENDOR, else PACKAGER (a person, kept only as the fallback), else empty
 //   signature "signed" when SIGPGP (payload) or RSAHEADER (header) holds bytes, else "unsigned" --
 //             the STORED tags only, never a live verification (modern RHEL/Fedora/SUSE packages are
 //             frequently header-signed only, so SIGPGP alone would mislabel them; PR #1804 parity)
-[[nodiscard]] inline InvRecord inv_record_from_rpm(const yuzu::shared::RpmPackage& p,
-                                     const std::function<std::tm(std::int64_t)>& to_local_tm) {
+[[nodiscard]] inline InvRecord inv_record_from_rpm(const yuzu::shared::RpmPackage& p) {
     InvRecord r;
     r.name = p.name;
     if (p.epoch)
@@ -253,7 +248,7 @@ inline std::string parse_os_release(std::string_view content, std::string_view k
     if (r.publisher.empty())
         r.publisher = rpm_text_or_empty(p.packager);
     if (p.install_time)
-        r.install_date = yuzu::shared::rpm_date_c_locale(to_local_tm(static_cast<std::int64_t>(*p.install_time)));
+        r.install_date = yuzu::shared::iso_date_from_epoch_utc(static_cast<std::int64_t>(*p.install_time));
     r.signature_status = (p.sigpgp || p.rsaheader) ? "signed" : "unsigned";
     r.kind = "package";
     r.ecosystem = "rpm";
