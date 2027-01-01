@@ -797,7 +797,7 @@ this is the agent's side.
   when the settings arrive.
 - **How a name matches.** Windows: the service name, not the display name, without regard to case.
   A watched service the agent may not query is left out of the enumeration, so the plugin opens each
-  listed name the enumeration lacks; one that cannot be read leaves the section unanswered rather
+  listed name the enumeration lacks; one that cannot be read leaves the section `unavailable` rather
   than `not_found`. Linux: the unit's own name as `systemctl list-units --type=service` prints it
   (`systemd-journald`, say) or an alias of that unit, with or without `.service`: on Debian and
   Ubuntu the SSH server's unit is `ssh.service`, and `sshd` reads its state while that unit is
