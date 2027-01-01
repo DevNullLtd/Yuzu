@@ -4414,6 +4414,15 @@ void cut_after(Rig& r, int stamps) {
     };
 }
 
+/// A slice and a write's batch small enough for a few files to fill, in the proportion of
+/// kSliceEntries to kPurgeBatchRows.
+constexpr std::size_t kSmallSlice = 16;
+constexpr std::int64_t kSmallBatch = 20;
+void small_batches(Rig& r) {
+    r.boundary.slice_entries = kSmallSlice;
+    r.boundary.purge_batch_rows = kSmallBatch;
+}
+
 /// The count the coverage row of `reason` on `path` holds, "none" without a row.
 std::string counted(Rig& r, std::string_view reason, std::string_view path) {
     const std::string sql = "SELECT COALESCE((SELECT entries FROM coverage WHERE reason = '" + std::string{reason} +
@@ -4594,8 +4603,9 @@ TEST_CASE("imprint baseline: a directory replaced while a change lists it leaves
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
+    small_batches(r);
     r.listing_ids["/r/d"] = 5;
-    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+    for (std::uint64_t i = 0; i < kSmallSlice + 2; ++i)
         r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     walked_from(r);
@@ -4616,17 +4626,18 @@ TEST_CASE("imprint baseline: a change listing that starts again drops its own he
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
+    small_batches(r);
     r.listing_ids["/r/big"] = 5;
     r.add_file("/r/a/gone", 11);
     r.add_file("/r/a/kept", 12);
-    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+    for (std::uint64_t i = 0; i < kSmallSlice + 2; ++i)
         r.add_file("/r/big/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     walked_from(r);
     r.remove("/r/a/gone");
     r.remove("/r/big/f1000");
     journal.queue({{"big", false}, {"a", false}}, "p1"); // `a` is listed first
-    cut_after(r, 100); // part way through big: each listing holds a name it lacks
+    cut_after(r, 6); // part way through big: each listing holds a name it lacks
     (void)r.step();
     REQUIRE(position_of(r, r.unit.volume_key) == "p0");
     r.add_file("/r/big/f1000", 100); // the name is there again
@@ -4643,18 +4654,19 @@ TEST_CASE("imprint baseline: a directory replaced below a subtree listing starts
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
+    small_batches(r);
     r.listing_ids["/r/top/b"] = 5;
     r.add_file("/r/top/a/gone", 11);
     r.add_file("/r/top/a/kept", 12);
     r.add_file("/r/top/a/back", 13);
-    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+    for (std::uint64_t i = 0; i < kSmallSlice + 2; ++i)
         r.add_file("/r/top/b/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     walked_from(r);
     r.remove("/r/top/a/gone");
     r.remove("/r/top/a/back");
     journal.queue({{"top", true}}, "p1");
-    cut_after(r, 100); // a is listed and holds the name it lacks; the slice ends inside b
+    cut_after(r, 4); // a is listed and holds the name it lacks; the slice ends inside b
     (void)r.step();
     REQUIRE(position_of(r, r.unit.volume_key) == "p0");
     r.add_file("/r/top/a/back", 14); // the name is there again before the listing starts again
@@ -4672,7 +4684,7 @@ TEST_CASE("imprint baseline: a listing a replaced directory starts again a fourt
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < kSliceEntries; ++i)
+    for (std::uint64_t i = 0; i < 8; ++i)
         r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     walked_from(r);
@@ -4680,11 +4692,11 @@ TEST_CASE("imprint baseline: a listing a replaced directory starts again a fourt
     std::uint64_t id = 5;
     for (int restart = 0; restart < kNotifyStuckSteps; ++restart) {
         r.listing_ids["/r/d"] = ++id;
-        cut_after(r, 100); // listed from its start, cut part way
+        cut_after(r, 2); // listed from its start, cut part way
         (void)r.step();
         CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
         r.listing_ids["/r/d"] = ++id;
-        cut_after(r, 100); // resumed on another directory: it starts again
+        cut_after(r, 2); // resumed on another directory: it starts again
         (void)r.step();
     }
     CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
@@ -4694,7 +4706,8 @@ TEST_CASE("imprint baseline: held names past one write's worth are all dropped b
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    constexpr int kFiles = 2 * static_cast<int>(kPurgeBatchRows) + 100;
+    small_batches(r);
+    constexpr int kFiles = 2 * static_cast<int>(kSmallBatch) + 4;
     for (int i = 0; i < kFiles; ++i)
         r.add_file(std::format("/r/d/f{:05}", i), static_cast<std::uint64_t>(100 + i));
     Journal journal{r};
@@ -4707,10 +4720,10 @@ TEST_CASE("imprint baseline: held names past one write's worth are all dropped b
     (void)r.step();
     (void)r.step();
     const auto held = [&] { return r.text("SELECT count(*) FROM held_names"); };
-    REQUIRE(held() == std::to_string(2 * kPurgeBatchRows));
+    REQUIRE(held() == std::to_string(2 * kSmallBatch));
     r.tree.list_step = {};
     // The first and the last held name are there again: a name left held would still be removed.
-    r.tree.dirs.at("/r/d") = {entries.front(), entries[2 * kPurgeBatchRows - 1]};
+    r.tree.dirs.at("/r/d") = {entries.front(), entries[2 * kSmallBatch - 1]};
 
     const int way = GENERATE(0, 1, 2, 3); // how the batch in hand is given up
     CAPTURE(way);
@@ -4737,7 +4750,8 @@ TEST_CASE("imprint baseline: held names past one write's worth are all dropped b
         (void)r.step();
     CHECK(held() == "0");
     CHECK(position_of(r, r.unit.volume_key) == (way == 3 ? "none" : "p1"));
-    CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "f00000,f00999");
+    CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") ==
+          std::format("f00000,f{:05}", 2 * kSmallBatch - 1));
 }
 
 TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
@@ -4780,6 +4794,7 @@ TEST_CASE("imprint baseline: a directory listed by the walk and again for a chan
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
+    small_batches(r);
     r.tree.add_file("/r/d/a_bad", ""); // no stamp: entry_unreadable
     r.tree.add_file("/r/d/z_bad", "");
     r.add_file("/r/d/b", 11);
@@ -4796,7 +4811,7 @@ TEST_CASE("imprint baseline: a directory listed by the walk and again for a chan
         journal.queue({{"d", false}}, "p1");
     }
     SECTION("a change, then the walk") {
-        for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        for (std::uint64_t i = 0; i < kSmallSlice + 2; ++i)
             r.add_file("/r/a" + std::to_string(1000 + i), 100 + i);
         (void)r.step(); // the walk has not reached d
         journal.queue({{"d", false}}, "p1");
@@ -4812,8 +4827,9 @@ TEST_CASE("imprint baseline: a change in the directory the walk is inside counts
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
+    small_batches(r);
     r.tree.add_file("/r/d/a_bad", "");
-    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+    for (std::uint64_t i = 0; i < kSmallSlice + 2; ++i)
         r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
     r.tree.add_file("/r/d/z_bad", "");
     Journal journal{r};
@@ -4831,9 +4847,11 @@ TEST_CASE("imprint baseline: a change listing cut while the walk moves in the sa
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+    small_batches(r);
+    for (std::uint64_t i = 0; i < 2 * kSmallSlice + 8; ++i)
         r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
-    for (const char* bad : {"/r/f1100_bad", "/r/f1500_bad", "/r/f1900_bad"}) // no stamp: entry_unreadable
+    for (const char* bad :
+         {"/r/f1004_bad", "/r/f1020_bad", "/r/f1036_bad"}) // no stamp: entry_unreadable
         r.tree.add_file(bad, "");
     Journal journal{r};
     REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
@@ -4841,7 +4859,7 @@ TEST_CASE("imprint baseline: a change listing cut while the walk moves in the sa
     REQUIRE(counted(r, "entry_unreadable", "/r") == "1");
     journal.queue({{"", false}}, "p1");
     for (int i = 0; i < 20 && r.progress().phase != BaselinePhase::enumerated; ++i) {
-        cut_after(r, kSliceEntries); // the listing's slice; the walk's has its own
+        cut_after(r, kSmallSlice); // the listing's slice; the walk's has its own
         (void)r.step();
     }
     r.on_stamp = {};
@@ -4855,11 +4873,12 @@ TEST_CASE("imprint baseline: a directory the walk reaches after a change listing
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < kSliceEntries; ++i)
+    small_batches(r);
+    for (std::uint64_t i = 0; i < kSmallSlice; ++i)
         r.add_file("/r/top/a/f" + std::to_string(1000 + i), 100 + i);
-    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+    for (std::uint64_t i = 0; i < 2 * kSmallSlice + 8; ++i)
         r.add_file("/r/top/d/f" + std::to_string(1000 + i), 1000 + i);
-    for (const char* bad : {"/r/top/d/f1100_bad", "/r/top/d/f1500_bad", "/r/top/d/f1900_bad"})
+    for (const char* bad : {"/r/top/d/f1004_bad", "/r/top/d/f1020_bad", "/r/top/d/f1036_bad"})
         r.tree.add_file(bad, "");
     Journal journal{r};
     REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
@@ -4870,7 +4889,7 @@ TEST_CASE("imprint baseline: a directory the walk reaches after a change listing
     const bool subtree = GENERATE(false, true);
     journal.queue({{subtree ? "top" : "top/d", subtree}}, "p1");
     for (int i = 0; i < 20 && r.progress().phase != BaselinePhase::enumerated; ++i) {
-        cut_after(r, kSliceEntries);
+        cut_after(r, kSmallSlice);
         (void)r.step();
     }
     r.on_stamp = {};
@@ -4884,20 +4903,21 @@ TEST_CASE("imprint baseline: a walk that lists a directory's parent leaves a cha
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < kSliceEntries + 200; ++i)
+    small_batches(r);
+    for (std::uint64_t i = 0; i < kSmallSlice + 8; ++i)
         r.add_file("/r/a/f" + std::to_string(1000 + i), 100 + i);
-    for (std::uint64_t i = 0; i < 4 * kSliceEntries; ++i)
+    for (std::uint64_t i = 0; i < 4 * kSmallSlice; ++i)
         r.add_file("/r/top/a/f" + std::to_string(1000 + i), 1000 + i);
-    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+    for (std::uint64_t i = 0; i < 2 * kSmallSlice + 8; ++i)
         r.add_file("/r/top/d/f" + std::to_string(1000 + i), 4000 + i);
-    for (const char* bad : {"/r/top/d/f1100_bad", "/r/top/d/f1500_bad", "/r/top/d/f1900_bad"})
+    for (const char* bad : {"/r/top/d/f1004_bad", "/r/top/d/f1020_bad", "/r/top/d/f1036_bad"})
         r.tree.add_file(bad, "");
     Journal journal{r};
     REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
     (void)r.step(); // the walk stops inside `a`, before `top`
     journal.queue({{"top/d", false}}, "p1");
     for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i) {
-        cut_after(r, kSliceEntries);
+        cut_after(r, kSmallSlice);
         (void)r.step(); // the walk lists `top` from its start and is still in `top/a` when the listing ends
     }
     REQUIRE(position_of(r, r.unit.volume_key) == "p1");
@@ -5259,7 +5279,8 @@ TEST_CASE("imprint baseline: records lost during a walk do not begin it again, a
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 100; ++i) // three slices
+    small_batches(r);
+    for (std::uint64_t i = 0; i < 2 * kSmallSlice + 4; ++i) // three slices
         r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
@@ -5274,7 +5295,7 @@ TEST_CASE("imprint baseline: records lost during a walk do not begin it again, a
     CHECK(r.progress().phase == BaselinePhase::enumerating);
     CHECK_FALSE(r.progress().walk_cursor.empty());
     CHECK(r.progress().walk_cursor != cursor);
-    CHECK(*r.db->entry_count() == static_cast<int64_t>(2 * kSliceEntries));
+    CHECK(*r.db->entry_count() == static_cast<int64_t>(2 * kSmallSlice));
     CHECK(position_of(r, r.unit.volume_key) == "none");
     CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
 
@@ -5404,7 +5425,8 @@ TEST_CASE("imprint baseline: a change listing missing more names than one write 
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    const auto files = static_cast<std::uint64_t>(kPurgeBatchRows) + 100;
+    small_batches(r);
+    const auto files = static_cast<std::uint64_t>(kSmallBatch) + 4;
     for (std::uint64_t i = 0; i < files; ++i)
         r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
@@ -5429,7 +5451,8 @@ TEST_CASE("imprint baseline: names moved past two batches keep their rows, and a
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    const auto files = static_cast<std::uint64_t>(2 * kPurgeBatchRows + 1);
+    small_batches(r);
+    const auto files = static_cast<std::uint64_t>(2 * kSmallBatch + 1);
     for (std::uint64_t i = 0; i < files; ++i)
         r.add_file("/r/z/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
@@ -5457,10 +5480,11 @@ TEST_CASE("imprint baseline: names moved past two batches keep their rows, and a
              std::to_string(names) + " BEGIN SELECT RAISE(ABORT, 'refused'); END");
     };
     refuse_delete_at("yuzu_test_dip", files); // the entry count never goes under the files the volume holds
-    refuse_delete_at("yuzu_test_cut", 2 * files - kPurgeBatchRows); // the second write of removals is refused
+    refuse_delete_at("yuzu_test_cut",
+                     2 * files - kSmallBatch);         // the second write of removals is refused
     journal.queue({{"a", false}, {"z", false}}, "p1"); // the source is listed first
     CHECK(r.step() == TickOutcome::store_error);
-    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(2 * files - kPurgeBatchRows));
+    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(2 * files - kSmallBatch));
     CHECK(position_of(r, r.unit.volume_key) == "p0");
 
     exec("DROP TRIGGER yuzu_test_cut");
