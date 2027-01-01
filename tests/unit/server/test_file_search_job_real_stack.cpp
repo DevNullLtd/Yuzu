@@ -707,8 +707,9 @@ using yuzu::server::test::TestRouteSink;
 
 constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 
-/// `make_ports(runner, jobs, approvals)` plus the three selector ports, which the server binds over
-/// its own reads: here over this stack's registry, groups and visible set.
+/// `make_ports(runner, jobs, approvals)` plus the three selector ports, here over this stack's
+/// registry, groups and visible set. A copy of the server's binding: no test runs the server's own,
+/// which tests/test_forensics_tier_wiring_lexical.py holds in place.
 routes::Ports ports_for(Stack& fx, FileSearchJobRunner& runner) {
     namespace software_sync = yuzu::server::software_sync;
     routes::Ports ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
@@ -1855,9 +1856,17 @@ TEST_CASE("scope job: all devices is a fleet administrator's, confirmed above 10
         REQUIRE(started->status == 202);
         const std::string job = data_of(*started).at("job_id");
         CHECK(fx.job(job).total == 101);
-        // A device that connects later is not in the job.
+        // A device that connects later is not in the job, and a tick sends it nothing.
         add_agent(fx, "late");
+        runner.tick();
         CHECK(fx.job(job).total == 101);
+        const auto devices = fx.jobs->list_devices(job, "", 1000);
+        REQUIRE(devices.has_value());
+        CHECK(devices->size() == 101);
+        const auto queued = fx.sent();
+        CHECK_FALSE(queued.empty());
+        for (const auto& command : queued)
+            CHECK(command.agent_id != "late");
     }
     SECTION("without the global grant it is refused, confirmed or not") {
         fx.fleet_admin = false;
@@ -1889,6 +1898,8 @@ TEST_CASE("scope job: an unknown group, an empty group and a group the caller ca
         return json{{"root", "/srv"}, {"pattern", "*.log"}, {"scope", scope}};
     };
     std::vector<json> answers;
+    // `ports_for` answers an unknown group and an empty one by one path; only the hidden group
+    // takes another.
     for (const char* group : {"group:unknown", "group:empty", "group:hidden"}) {
         const auto res = api.create(body_for_scope(group));
         CHECK(res->status == 400);
