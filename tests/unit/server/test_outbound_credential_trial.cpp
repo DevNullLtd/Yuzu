@@ -17,6 +17,8 @@
 
 #include "outbound_encoders.hpp"
 #include "outbound_test_support.hpp"
+#define YUZU_TEST_NO_OUTBOUND_ALIAS
+#include "outbound_request_support.hpp"
 #include "outbound_token.hpp"
 #include "secure_buffer.hpp"
 
@@ -235,7 +237,7 @@ struct Rig {
 
     explicit Rig(std::optional<std::chrono::milliseconds> deadline = std::nullopt,
                  std::optional<DestinationPolicy> policy = std::nullopt,
-                 std::string scheme = "https") {
+                 std::string scheme = "https", const ClientIdentitySource* identities = nullptr) {
         auto owned = std::make_unique<ScriptedTransport>();
         transport = owned.get();
         transport->handler = [](const PreparedRequest&) {
@@ -274,6 +276,7 @@ struct Rig {
         cfg.url_scheme = std::move(scheme);
         cfg.policy = policy;
         cfg.deadline = deadline;
+        cfg.client_identities = identities;
         trial = std::make_unique<Trial>(std::move(cfg));
     }
 
@@ -310,6 +313,25 @@ struct Rig {
 
 [[nodiscard]] std::chrono::milliseconds ms_of(std::chrono::seconds s) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(s);
+}
+
+/// Settings with a real CA bundle, two pins and the given floor.
+[[nodiscard]] TlsSettings trust_for_test(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = floor;
+    return settings;
+}
+
+/// Only a floor of 1.3.
+[[nodiscard]] TlsSettings floor_only_for_test() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
 }
 
 // -- leak scan ---------------------------------------------------------------------------------
@@ -576,6 +598,51 @@ TEST_CASE("T-TRIAL request: the seams give the scheme and the address tier of th
     REQUIRE(rig.transport->requests.size() == 1);
     CHECK(rig.transport->requests[0].url == "http://login.example.test:443/oauth/token/7");
     CHECK(rig.transport->requests[0].policy.tier() == DestinationPolicy::legacy_delivery().tier());
+}
+
+TEST_CASE("T-TRIAL request: the TLS settings follow the token address table, as a send does",
+          "[outbound_credential_trial][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        std::optional<TlsSettings> expected;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own: every setting",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             c.spec.host = c.spec.oauth.token_host;
+             c.spec.port = c.spec.oauth.token_port;
+         },
+         trust_for_test()},
+        {"another host: the floor only", [](Connection& c) { c.spec.tls = trust_for_test(); },
+         floor_only_for_test()},
+        {"the same host and another port: the floor only",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             c.spec.host = c.spec.oauth.token_host;
+             c.spec.port = 8443;
+         },
+         floor_only_for_test()},
+        {"another host and a floor that is the default: nothing",
+         [](Connection& c) { c.spec.tls = trust_for_test(TlsFloor::Tls12); }, std::nullopt},
+        {"a connection with no settings: nothing", [](Connection&) {}, std::nullopt},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+            Rig rig;
+            rig.style = style;
+            rig.tweak = row.arrange;
+            REQUIRE(rig.test(7).has_value());
+            REQUIRE(rig.transport->requests.size() == 1);
+            CHECK(rig.transport->requests[0].tls == row.expected);
+            // The same settings as the token source of a send would put on its request.
+            Connection c = make_connection(7, style);
+            row.arrange(c);
+            CHECK(rig.transport->requests[0].tls == token_endpoint_tls(c.spec));
+        }
+    }
 }
 
 // ==================================================================================================
@@ -1490,4 +1557,123 @@ TEST_CASE("T-TRIAL leak: an error of the open or of an unsendable credential car
     expect_no_needle(logs.text(), needles);
     CHECK(logs.text().find("outbound_credential_trial: connection 7 result next_unusable\n") !=
           std::string::npos);
+}
+
+// ==================================================================================================
+// Our client certificate on the token call
+// ==================================================================================================
+
+TEST_CASE("T-TRIAL client key: the call to the connection's own endpoint carries the identity, "
+          "and a call to any other endpoint reads no key",
+          "[outbound_credential_trial][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    for (const bool own : {true, false}) {
+        INFO((own ? "the token endpoint is the connection's own" : "another host"));
+        yuzu::test::CountingIdentitySource source{ids.source()};
+        Rig rig{std::nullopt, std::nullopt, "https", &source};
+        rig.tweak = [&](Connection& c) {
+            TlsSettings settings = ids.settings();
+            settings.min_version = TlsFloor::Tls13;
+            c.spec.tls = settings;
+            if (own)
+                c.spec.host = c.spec.oauth.token_host;
+        };
+        const auto out = rig.test(7);
+        REQUIRE(out.has_value());
+        CHECK(out->result == "ok");
+        REQUIRE(rig.transport->requests.size() == 1);
+        CHECK((rig.transport->requests[0].client_identity != nullptr) == own);
+        CHECK(source.loads() == (own ? 1 : 0));
+        if (!own) {
+            CHECK(rig.transport->requests[0].tls ==
+                  std::optional<TlsSettings>{floor_only_for_test()});
+        }
+    }
+}
+
+TEST_CASE("T-TRIAL client key: a key that cannot be read ends the test with its own error, "
+          "contacts nobody and leaves the minute unused",
+          "[outbound_credential_trial][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Row {
+        const char* name;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> make;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> fix;
+        ConnectionError error;
+        const char* line;
+    };
+    const std::vector<Row> rows{
+        {"the file is missing",
+         [](yuzu::test::ClientIdentityFixture& f) { f.remove_key(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.write_key(); },
+         ConnectionError::ClientKeyUnavailable,
+         "outbound_credential_trial: connection 7 result client_key_unavailable\n"},
+        {"the file is open to its group",
+         [](yuzu::test::ClientIdentityFixture& f) { f.loosen_key(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.write_key(); },
+         ConnectionError::ClientKeyUnavailable,
+         "outbound_credential_trial: connection 7 result client_key_unavailable\n"},
+        {"the certificate is out of date",
+         [](yuzu::test::ClientIdentityFixture& f) { f.expire(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.unexpire(); },
+         ConnectionError::ClientCertificateExpired,
+         "outbound_credential_trial: connection 7 result client_certificate_expired\n"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        yuzu::test::ClientIdentityFixture ids;
+        yuzu::test::LogCapture logs;
+        {
+            Rig rig{std::nullopt, std::nullopt, "https", &ids.source()};
+            rig.tweak = [&](Connection& c) {
+                c.spec.tls = ids.settings();
+                c.spec.host = c.spec.oauth.token_host;
+            };
+            row.make(ids);
+            const auto out = rig.test(7);
+            REQUIRE_FALSE(out.has_value());
+            CHECK(out.error() == row.error);
+            CHECK(rig.transport->calls == 0);
+            CHECK(rig.no_test_counted());
+            // The minute is not used up: the same connection is tested at once, once fixed.
+            row.fix(ids);
+            const auto again = rig.test(7);
+            REQUIRE(again.has_value());
+            CHECK(again->result == "ok");
+            CHECK(rig.transport->calls == 1);
+        }
+        logs.stop();
+        CHECK(logs.text().find(row.line) != std::string::npos);
+        for (const auto& secret : ids.secrets())
+            CHECK(logs.text().find(secret) == std::string::npos);
+    }
+}
+
+TEST_CASE("T-TRIAL client key: with no source a test whose call names a certificate is not made",
+          "[outbound_credential_trial][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    rig.tweak = [&](Connection& c) {
+        c.spec.tls = ids.settings();
+        c.spec.host = c.spec.oauth.token_host;
+    };
+    const auto out = rig.test(7);
+    REQUIRE_FALSE(out.has_value());
+    CHECK(out.error() == ConnectionError::ClientKeyUnavailable);
+    CHECK(rig.transport->calls == 0);
+}
+
+TEST_CASE("T-TRIAL client key: a staged credential that cannot be opened never reads the key",
+          "[outbound_credential_trial][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource source{ids.source()};
+    Rig rig{std::nullopt, std::nullopt, "https", &source};
+    rig.open_error = ConnectionError::NextMissing;
+    const auto out = rig.test(7);
+    REQUIRE_FALSE(out.has_value());
+    CHECK(out.error() == ConnectionError::NextMissing);
+    CHECK(source.loads() == 0);
 }

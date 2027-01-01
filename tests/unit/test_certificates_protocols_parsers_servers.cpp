@@ -355,12 +355,12 @@ TEST_CASE("protocols servers: nginx and Apache parser state is bounded when capt
     const auto o = run([&](Emitter& out) { CHECK_FALSE(parse_nginx_conf(deep + "location /b { ", f, over, out, nullptr)); });
     CHECK(ends_partial(o));
 
-    // A statement of 2000 words is not held: it ends the source at the word cap.
+    // A statement of 2000 words is not held: it is skipped and the source is partial.
     std::string words = "ssl_protocols";
     for (int i = 0; i < 2000; ++i)
         words += " TLSv1.2";
     NginxState st_words;
-    const auto w = run([&](Emitter& out) { CHECK_FALSE(parse_nginx_conf(words + ";\n", f, st_words, out, nullptr)); });
+    const auto w = run([&](Emitter& out) { CHECK(parse_nginx_conf(words + ";\n", f, st_words, out, nullptr)); });
     CHECK(ends_partial(w));
     NginxState st_fit;
     std::string fit = "ssl_protocols";
@@ -819,6 +819,33 @@ TEST_CASE("protocols servers: valid_sql_instance_key takes ASCII letters and dig
     CHECK(lower_ascii("MSSQL16.\xc3\x9c") == "mssql16.\xc3\x9c"); // the fold touches A to Z alone
 }
 
+TEST_CASE("protocols servers: an nginx statement over the word bound is skipped and the rest is read", "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    std::string words = "ssl_protocols";
+    for (int i = 0; i < 2000; ++i)
+        words += " TLSv1.2";
+    const std::string sibling = "server { listen 443 ssl; ssl_protocols TLSv1.3; }\n";
+    // ended by `;`, and opening a block, whose `}` closes that block and not the one around it
+    for (const auto* tail : {";\n", " { ssl_prefer_server_ciphers off; }\n"}) {
+        INFO(tail);
+        NginxState st;
+        const auto r = run([&](Emitter& out) {
+            REQUIRE(parse_nginx_conf("http {\n" + sibling + words + tail + sibling + "}\n", f, st, out, nullptr));
+            REQUIRE(finish_nginx_conf(f, st, out));
+        });
+        CHECK(r.end.state() == CoverageState::partial);
+        CHECK(r.end.reason() == reason::config_over_parse_bound);
+        CHECK(st.blocks.empty());
+        std::vector<std::string> got;
+        for (const auto& row : r.rows)
+            got.push_back(S(row).scope + " " + S(row).key + "=" + S(row).value);
+        std::vector<std::string> want = {"server:1 ssl_protocols=TLSv1.3", "server:2 ssl_protocols=TLSv1.3"};
+        if (std::string_view{tail}.starts_with(" {"))
+            want.insert(want.begin() + 1, "http ssl_prefer_server_ciphers=off");
+        CHECK(got == want);
+    }
+}
+
 TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value that names a PIN is withheld",
           "[protocols][servers]") {
     // One setting row, its value `-`, origin explicit, the source complete; nothing of the PIN, its source, the
@@ -830,6 +857,7 @@ TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value tha
         const auto& s = S(r.rows[0]);
         CHECK(s.key == key);
         CHECK(s.value == "-");
+        CHECK(s.scope.ends_with(";value_withheld=pin_name"));
         CHECK(s.origin == Origin::explicit_);
         const auto all = format_row(r.rows[0]) + s.scope + s.key + s.value + s.locator;
         for (const auto* needle : {"pin-value", "pin-source", "PIN-Value", "PIN-VALUE", "S3CRET", "?", "pkcs11"})
@@ -882,15 +910,17 @@ TEST_CASE("protocols servers: make_setting withholds a value that names a PIN an
     const auto s = make_setting(f, Role::server, Origin::explicit_, 7, "http", "ssl_conf_command", std::move(big));
     CHECK(s.value == "-");
     CHECK(s.value.capacity() < 64); // the 64 KiB token's heap buffer is gone, not just shortened
-    // Everything but the value is untouched.
+    // The scope says why; origin, key and locator are as written.
     CHECK(s.origin == Origin::explicit_);
-    CHECK(s.scope == "http");
+    CHECK(s.scope == "http;value_withheld=pin_name");
     CHECK(s.key == "ssl_conf_command");
     CHECK(s.locator == "/etc/nginx/nginx.conf:7");
     // A value that names neither PIN word is unchanged, and so is a bare URI scheme.
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").value == "TLSv1.2 TLSv1.3");
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").value ==
           "pkcs11:token=x;object=k");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").scope == "http");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").scope == "http");
 }
 
 TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash nginx keeps", "[protocols][servers]") {

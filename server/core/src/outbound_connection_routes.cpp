@@ -18,6 +18,7 @@
 #include <spdlog/spdlog.h>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
+#include "outbound_client_identity.hpp"
 #include "outbound_connection_health.hpp" // health_json
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp"
@@ -138,6 +139,20 @@ std::string audit_target(std::string_view digits) {
     return id ? std::to_string(*id) : std::string{"invalid-id"};
 }
 
+/// Does a replace that leaves out the TLS settings name a revision other than the one just read?
+/// The store answers `changed` for it too, unless a racing replace that adds settings has moved the
+/// row to the stated number: it would then accept the replace and remove those settings. The route
+/// answers it first.
+bool tls_left_out_stale(const ob::ConnectionRequest& body, const ob::Connection& current) {
+    return !body.tls_stated && body.revision != current.revision;
+}
+
+/// Does a replace leave out the TLS settings of a connection that has them? A replace says what
+/// becomes of them: its own settings, or null for none.
+bool tls_left_out(const ob::ConnectionRequest& body, const ob::Connection& current) {
+    return !body.tls_stated && current.spec.tls;
+}
+
 ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
     return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
                                              : ob::CredentialChange::Kept;
@@ -229,11 +244,31 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                r.message, r.caller_fault, r.retryable, r.remediation);
     };
 
+    // The key of a client certificate, loaded once and dropped at once: the write is refused here
+    // when it cannot be used, so nothing is stored for a key this server cannot read.
+    const auto client_identity_loads =
+        [this, refuse](const httplib::Request& req, httplib::Response& res, const Action& action,
+                       const std::string& target, const ob::TlsSettings& tls,
+                       std::string_view slug) {
+            if (deps_.client_identities == nullptr) {
+                refuse(req, res, action, target, "client_key_source_unavailable", slug, 503,
+                       "client keys are not available on this server", false, false, {});
+                return false;
+            }
+            const auto identity = deps_.client_identities->load(tls);
+            if (identity)
+                return true;
+            refuse(req, res, action, target,
+                   ob::connection_error_name(ob::ConnectionError::BadClientKey), slug, 400,
+                   ob::client_identity_fault_text(identity.error()), true, false, {});
+            return false;
+        };
+
     // The body of a create or replace, read and judged; nullopt when it was answered.
     const auto read_body =
-        [this, refuse, refuse_error](const httplib::Request& req, httplib::Response& res,
-                                     const Action& action, const std::string& target,
-                                     ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
+        [this, refuse, refuse_error, client_identity_loads](
+            const httplib::Request& req, httplib::Response& res, const Action& action,
+            const std::string& target, ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
         if (req.body.size() > ob::kConnectionBodyMaxBytes) {
             rest_error(res, 413, "request body too large", false, {}, "body_too_large");
             return std::nullopt;
@@ -262,6 +297,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return std::nullopt;
             }
         }
+        if (parsed->spec.tls && parsed->spec.tls->has_client_certificate() &&
+            !client_identity_loads(req, res, action, target, *parsed->spec.tls, parsed->spec.slug))
+            return std::nullopt;
         return std::optional<ob::ConnectionRequest>{std::move(*parsed)};
     };
 
@@ -487,6 +525,16 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const auto current = target_of(req, res, kUpdate, raw);
                  if (!current)
                      return;
+                 if (tls_left_out_stale(*body, *current)) {
+                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,
+                                  body->spec.slug);
+                     return;
+                 }
+                 if (tls_left_out(*body, *current)) {
+                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,
+                                  body->spec.slug);
+                     return;
+                 }
                  if (!body->credential &&
                      ob::oauth_credential_must_be_resent(current->spec, body->spec)) {
                      refuse_error(req, res, kUpdate, target,

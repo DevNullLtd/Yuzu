@@ -49,16 +49,11 @@
 namespace cert = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
 
+using yuzu::test::certcorpus::raw_of;
+
 namespace {
 
 using Bytes = std::vector<unsigned char>;
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
 
 std::string pem(const std::string& label, const std::string& der, const char* eol = "\n") {
     const std::string b64 = yuzu::shared::base64_encode(der);

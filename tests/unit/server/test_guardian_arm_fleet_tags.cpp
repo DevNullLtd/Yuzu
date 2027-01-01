@@ -94,6 +94,18 @@ TEST_CASE("guardian arm: gauge name rule holds for every row (yuzu_fleet_ + tag 
     }
 }
 
+TEST_CASE("#10874: the arm_failed HELP says a retry commit clears a CongestionExpired arm",
+          "[guardian][arm][fleet][10874]") {
+    std::string help;
+    for (const auto& m : detail::kGuardianArmMetrics)
+        if (std::string(m.gauge) == "yuzu_fleet_guardian_arm_failed")
+            help = m.help;
+    REQUIRE_FALSE(help.empty());
+    CHECK(help.find("so does a CongestionExpired arm when one of the agent's own retries "
+                    "commits") != std::string::npos);
+    CHECK(help.find("for the Wedged case only") == std::string::npos);
+}
+
 TEST_CASE("guardian arm: parse_guardian_arm_count rejects garbage, negative, "
           "oversized and implausible values; accepts a plausible plain integer",
           "[guardian][arm][fleet]") {
@@ -134,6 +146,7 @@ TEST_CASE("#10874: the retained-disarm and capacity-refusal gauge names are pinn
                                "_rejected_capacity") == 1);
     CHECK(gauges.count("yuzu_fleet_guardian_disarms_retained") == 1);
     CHECK(gauges.count("yuzu_fleet_guardian_arms_expired_behind_retained_disarm") == 1);
+    CHECK(gauges.count("yuzu_fleet_guardian_arm_retries") == 1);
 }
 
 TEST_CASE("guardian io ceiling: a zero count binds to nothing (sparse writer)",

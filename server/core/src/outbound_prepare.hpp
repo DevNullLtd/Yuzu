@@ -126,7 +126,7 @@ to_prepared_request(RenderedRequest&& rendered, std::string_view scheme, std::st
     url.append(scheme).append("://").append(host_port).append(rendered.path_and_query);
     return PreparedSend{PreparedRequest{std::move(url), std::string{method},
                                         std::move(rendered.headers), std::move(rendered.body),
-                                        std::move(rendered.content_type), policy},
+                                        std::move(rendered.content_type), policy, std::nullopt},
                         std::move(rendered.auth)};
 }
 

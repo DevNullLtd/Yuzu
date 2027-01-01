@@ -41,7 +41,7 @@ struct GuardianArmStats {
     /// Current application receipts drained to a non-Committed terminal outcome,
     /// still unresolved for acknowledgment purposes
     /// (GuardianArmAckLedger::Application::resolved_failed). Decrements in place
-    /// within one application for exactly ONE case (rung 9c PR-5d, concern 2,
+    /// within one application in TWO cases. The first (rung 9c PR-5d, concern 2,
     /// arm-recovery): a Wedged receipt whose exact (rule_id, generation)
     /// incarnation is later ADOPTED by the runtime (PR-5d's own concern 1 - a late
     /// success on a still-desired wedged claim) is detected by drain_locked()'s
@@ -49,8 +49,9 @@ struct GuardianArmStats {
     /// 9c PR-5e's atomic combination of receipt_recovered() with the outstanding-wedge
     /// probe - see that accessor's own doc comment) and its
     /// contribution here is cleared - every OTHER non-Committed status (Failed,
-    /// CongestionExpired, Withdrawn, Stopped) still only ever increments this
-    /// field within one application, exactly as before. It ALSO resets to 0 whenever
+    /// Withdrawn, Stopped) still only ever increments this
+    /// field within one application, exactly as before. CongestionExpired also decrements in place,
+    /// when the agent's own retry of the rule commits (#10874). It ALSO resets to 0 whenever
     /// decide_retry() returns Reapply on a generation that previously failed and the push
     /// that follows is a FULL sync (or names every rule that failed): that begins a FRESH
     /// application via begin_full_application(), which carries no per-rule outcome, and the
@@ -58,8 +59,9 @@ struct GuardianArmStats {
     /// push (begin_delta_application()) no longer resets it for a rule the delta does not
     /// name. Those rules' unresolved outcomes are carried into the new application: a retained
     /// wedge and a drained failure keep counting in this field across omitting deltas until a
-    /// full sync (or a push naming the rule) ends the entry, while a carried pending receipt
-    /// counts in `pending` instead, not here.
+    /// full sync (or a push naming the rule) ends the entry, or, for a CongestionExpired
+    /// failure, the agent's own retry commits (#10874). A carried pending receipt counts in
+    /// `pending` instead, not here.
     /// That includes an entry that no longer reflects the rule's true state, for example a
     /// wedge that was adopted or settled before the agent had retained it (the flip gate's
     /// AC-15 shape): it is counted as a failure and carried until a full sync or a push

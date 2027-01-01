@@ -354,6 +354,47 @@ TEST_CASE("approval_routes[pg]: an outbound submit ticket is decided only by a c
     CHECK(appr->get(ticket)->status == "approved");
 }
 
+TEST_CASE("approval_routes[pg]: an outbound batch ticket is decided only by a caller who holds "
+          "OutboundRequest:Execute",
+          "[pg][server][routes][approval_routes]") {
+    yuzu::test::ApprovalManagerPg appr;
+    appr->create_tables();
+    const auto submitted =
+        appr->submit_typed("mcp.submit_outbound_request_batch", "submitter1",
+                           "outbound_batch_submit v1\nitems: 2", "", ApprovalOrigin::kMcp);
+    REQUIRE(submitted.has_value());
+    const std::string ticket = *submitted;
+
+    Harness h;
+    h.approval_manager = appr.get();
+    h.deny_only = "OutboundRequest:Execute";
+    h.wire();
+
+    for (const char* verb : {"approve", "reject"}) {
+        INFO(verb);
+        const auto refused = h.sink.Post("/api/approvals/" + ticket + "/" + verb, "{}");
+        REQUIRE(refused);
+        CHECK(refused->status == 403);
+        // Refused by the permission gate, before the MFA gates and before any decision.
+        CHECK(h.perm_calls.back() == "OutboundRequest:Execute");
+        CHECK(h.step_up_labels.empty());
+        CHECK(h.mfa_labels.empty());
+        const auto row = appr->get(ticket);
+        REQUIRE(row.has_value());
+        CHECK(row->status == "pending");
+    }
+
+    // A caller who holds it decides the ticket as usual.
+    h.deny_only.clear();
+    h.perm_calls.clear();
+    const auto approved = h.sink.Post("/api/approvals/" + ticket + "/approve", "{}");
+    REQUIRE(approved);
+    CHECK(approved->status == 200);
+    CHECK(std::find(h.perm_calls.begin(), h.perm_calls.end(), "OutboundRequest:Execute") !=
+          h.perm_calls.end());
+    CHECK(appr->get(ticket)->status == "approved");
+}
+
 TEST_CASE("approval_routes[pg]: a ticket of any other definition asks for no extra permission",
           "[pg][server][routes][approval_routes]") {
     yuzu::test::ApprovalManagerPg appr;

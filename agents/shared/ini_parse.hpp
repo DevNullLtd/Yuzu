@@ -24,15 +24,18 @@ struct IniDoc {
 /// last-occurrence-wins.
 using KvCanon = void (*)(std::string& key, std::string& value);
 
-/// Trims blanks, tabs and CR/LF from both ends.
-inline std::string ini_trim(std::string_view s) {
+/// Trims blanks, tabs and CR/LF from both ends, as a view into `s`.
+inline std::string_view ini_trim_view(std::string_view s) {
     constexpr std::string_view ws = " \t\r\n";
     const auto b = s.find_first_not_of(ws);
     if (b == std::string_view::npos)
         return {};
     const auto e = s.find_last_not_of(ws);
-    return std::string(s.substr(b, e - b + 1));
+    return s.substr(b, e - b + 1);
 }
+
+/// ini_trim_view as an owned copy.
+inline std::string ini_trim(std::string_view s) { return std::string(ini_trim_view(s)); }
 
 /// `[section]` headers, `key = value` (trimmed), `#` / `;` comment lines and blank
 /// lines skipped, CRLF tolerated, never throws. LAST value wins for a repeated
@@ -47,17 +50,18 @@ inline IniDoc parse_ini(std::string_view text, KvCanon canon = nullptr) {
         auto nl = text.find('\n', pos);
         if (nl == std::string_view::npos)
             nl = text.size();
-        const std::string line = ini_trim(text.substr(pos, nl - pos));
+        // a view: a line's value is copied once, into `value`, so a canon that wipes it leaves no other copy
+        const std::string_view line = ini_trim_view(text.substr(pos, nl - pos));
         pos = nl + 1;
         if (line.empty() || line[0] == '#' || line[0] == ';')
             continue;
         if (line.front() == '[') {
             const auto close = line.find(']');
-            if (close == std::string::npos) {
+            if (close == std::string_view::npos) {
                 in_section = false; // malformed header: ignore its keys
                 continue;
             }
-            current = ini_trim(std::string_view(line).substr(1, close - 1));
+            current = ini_trim(line.substr(1, close - 1));
             in_section = true;
             if (!doc.sections.contains(current))
                 doc.section_order.push_back(current);
@@ -65,12 +69,12 @@ inline IniDoc parse_ini(std::string_view text, KvCanon canon = nullptr) {
             continue;
         }
         const auto eq = line.find('=');
-        if (!in_section || eq == std::string::npos)
+        if (!in_section || eq == std::string_view::npos)
             continue;
-        std::string key = ini_trim(std::string_view(line).substr(0, eq));
+        std::string key = ini_trim(line.substr(0, eq));
         if (key.empty())
             continue;
-        std::string value = ini_trim(std::string_view(line).substr(eq + 1));
+        std::string value = ini_trim(line.substr(eq + 1));
         if (canon != nullptr) {
             canon(key, value);
             if (key.empty())

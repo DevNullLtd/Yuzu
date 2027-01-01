@@ -242,20 +242,23 @@ struct SourceSpec {
 /// `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/ipsec.d/private` and their `/private/etc` and Homebrew
 /// forms all match), the swanctl key directories (`rsa`, `ecdsa`, `bliss`, `pkcs8`, `pkcs12`), and a leaf
 /// named `ssh_host_*_key` or `privkey*.pem`. Every component is judged, not only the leaf; `fold_case`
-/// compares ASCII case-insensitively (macOS and Windows volumes).
+/// compares ASCII case-insensitively (macOS and Windows volumes); `windows` first drops each component's trailing
+/// dots and spaces, which Windows ignores (`private.`, `x.key `).
 ///
 /// This is a list of SPELLINGS, not a proof that no key is named: 8.3 short names, Unicode look-alikes and
 /// any key store kept under another name are not caught. The control is each parser's allow-list, which
 /// copies only named settings and follows no key directive, and the reader's refusals; this list only stops
 /// the report from asking for the stores whose names give them away.
-[[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
+[[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case, bool windows = false) {
     static constexpr std::array<std::string_view, 7> kKeyFileExtensions = {".key", ".p12", ".pfx", ".pkcs12", ".p8", ".jks", ".keystore"};
     std::string prev;
     std::size_t i = 0;
     while (i <= path.size()) {
         const auto j = path.find_first_of("/\\", i);
         const bool leaf = j == std::string_view::npos;
-        const auto raw = path.substr(i, leaf ? std::string_view::npos : j - i);
+        auto raw = path.substr(i, leaf ? std::string_view::npos : j - i);
+        if (windows)
+            raw = raw.substr(0, raw.find_last_not_of(". ") + 1); // npos + 1 == 0: a component of only those is empty
         const auto part = fold_case ? lower_ascii(raw) : std::string(raw);
         const bool key_dir = prev == "swanctl" && (part == "rsa" || part == "ecdsa" || part == "bliss" || part == "pkcs8" || part == "pkcs12");
         const bool private_dir = part == "private" && (prev == "swanctl" || prev == "ssl" || prev == "tls" || prev == "ipsec.d");
@@ -347,7 +350,7 @@ struct SourceSpec {
 /// (names_secret) or, on Windows, a data stream (names_stream) or a UNC, rooted or drive-relative spelling
 /// (names_windows_unrooted). The one refusal rule an include and a certificate reference share.
 [[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
-    return has_dotdot_component(path) || names_secret(path, macos || windows) ||
+    return has_dotdot_component(path) || names_secret(path, macos || windows, windows) ||
            (windows && (names_stream(path) || names_windows_unrooted(path)));
 }
 
@@ -547,6 +550,13 @@ public:
     Src(const Src&) = delete;
     Src& operator=(const Src&) = delete;
 
+    /// Apache's state, one for the source across its main files, so virtual hosts are numbered once. Each main file
+    /// is its own server configuration, so whether it needs the default row is judged per file; the source writes
+    /// ONE, at `apache_default_at`, the first main file that needs it (empty: none does).
+    ApacheState apache;
+    std::string apache_default_at;
+    std::size_t nginx_servers = 0; ///< server blocks opened by the source's main files so far
+
     Emitter& out() { return out_; }
     ParseEnd& end() { return end_; }
     [[nodiscard]] bool windows() const { return windows_; }
@@ -644,7 +654,7 @@ public:
     }
 
     template <class F>
-    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
+    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text, bool absent_ok = false) {
         if (files_dead_ || !alive())
             return false;
         if (refuses(path))
@@ -671,7 +681,7 @@ public:
             // A file a config names, or a listing has just returned, that is not there is never silent: the
             // source is not complete. A plan candidate that was never listed may be absent (the host does not
             // have that product).
-            if (named)
+            if (named && !absent_ok)
                 end_.partial(reason::named_file_absent);
             return true;
         case ReadStatus::over_bound:
@@ -720,13 +730,23 @@ public:
             return std::nullopt;
         if (r.status != ReadStatus::ok) // absent: the directory is not there
             return std::nullopt;
+        return entries(r, {leaf}, want_dirs);
+    }
+
+    /// The names of `r` that match one of `leaves`, sorted by bytes, with the coverage reasons of a cut listing and
+    /// of a matching entry the leg does not enter.
+    [[nodiscard]] std::vector<std::string> entries(const ListResult& r, std::initializer_list<std::string_view> leaves,
+                                                   bool want_dirs) {
         if (r.truncated)
             end_.partial(reason::include_entries);
         // macOS and Windows volumes are case-insensitive by default, so a pattern and an entry name are compared
         // with ASCII case folded there (the same predicate names_secret uses); the names returned keep their case.
         const bool fold = macos_ || windows_;
-        const std::string pattern = fold ? lower_ascii(leaf) : std::string(leaf);
-        const auto matches = [&](const std::string& name) { return glob_match(pattern, fold ? lower_ascii(name) : name); };
+        const auto matches = [&](const std::string& name) {
+            return std::ranges::any_of(leaves, [&](std::string_view leaf) {
+                return glob_match(fold ? lower_ascii(leaf) : std::string(leaf), fold ? lower_ascii(name) : name);
+            });
+        };
         for (const auto& k : r.skipped) // a matching entry that is not entered is a coverage reason, never silence
             if (matches(k.name))
                 end_.partial(k.why);
@@ -736,6 +756,20 @@ public:
                 names.push_back(n);
         std::sort(names.begin(), names.end());
         return names;
+    }
+
+    /// The `*.cnf` and `*.conf` files of `dir` when it lists as a directory, as OpenSSL reads an include of one
+    /// (config(5); sub-directories are not entered); nullopt for anything else, which is then read as a file. A
+    /// refused path, a dead source and a listing that did not answer are left to that read.
+    [[nodiscard]] std::optional<std::vector<std::string>> directory_files(const std::string& dir) {
+        if (files_dead_ || !alive() || path_refused(dir, macos_, windows_))
+            return std::nullopt;
+        const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
+        if (r.status == ReadStatus::unanswered)
+            (void)note_unread(r.status, r.answer);
+        if (r.status != ReadStatus::ok)
+            return std::nullopt;
+        return entries(r, {"*.cnf", "*.conf"}, false);
     }
 
     /// A path with `*` in any component (`/usr/lib/jvm/*/conf/x`, `...\Interfaces\*\*.xml`) -> the
@@ -774,8 +808,11 @@ public:
 
     /// The include seam a parser is handed: resolves the pattern against `ctx`, lists a glob leaf,
     /// reads each match in byte order of its name and calls the parser on it while its buffer is held.
-    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx) {
-        return [this, ctx = std::move(ctx)](std::string_view pattern, const IncludeParse& one) -> bool {
+    /// With `absent_ok` a target the config names that is not there is not a gap; it still spends the file bound.
+    /// With `directories` a target that is a directory is read as its configuration files (directory_files).
+    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx, bool absent_ok = false,
+                                       bool directories = false) {
+        return [this, ctx = std::move(ctx), absent_ok, directories](std::string_view pattern, const IncludeParse& one) -> bool {
             if (depth_ >= kMaxIncludeDepth) {
                 end_.partial(reason::include_depth);
                 return true;
@@ -787,24 +824,37 @@ public:
                 return true;
             }
             std::vector<std::string> paths;
-            if (spec.kind == K::single) {
+            std::string dir = spec.dir;
+            std::optional<std::vector<std::string>> names;
+            bool listing = spec.kind != K::single;
+            // no include lists anything once the file bound is spent
+            if ((listing || directories) && files_read_ >= kMaxSourceFiles) {
+                end_.partial(reason::include_files);
+                return true;
+            }
+            if (!listing && directories) {
+                names = directory_files(spec.path);
+                listing = names.has_value();
+                dir = spec.path;
+            }
+            if (!listing) {
                 paths.push_back(spec.path);
             } else {
-                // A glob spends one unit of the file bound for its listing, whether or not the directory is
-                // there: a config of many includes of absent directories ends at the bound, not at the clock.
-                if (files_read_ >= kMaxSourceFiles) {
-                    end_.partial(reason::include_files);
-                    return true;
-                }
+                // A listing spends one unit of the file bound, whether or not the directory is there: a config of
+                // many includes of absent directories ends at the bound, not at the clock.
                 ++files_read_;
-                if (const auto names = list(spec.dir, spec.leaf))
+                if (spec.kind != K::single)
+                    names = list(spec.dir, spec.leaf);
+                if (names)
                     for (const auto& n : *names)
-                        paths.push_back(spec.dir + (spec.dir.ends_with('/') ? "" : "/") + n);
+                        paths.push_back(dir + (dir.ends_with('/') ? "" : "/") + n);
             }
             for (auto& p : paths) {
                 ++depth_;
+                // a file a listing returned is never excused: only one the config itself names may be absent
                 const bool more = with_file(
-                    std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true);
+                    std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true, Decode::text,
+                    absent_ok && !listing);
                 --depth_;
                 if (!more)
                     return false;
@@ -906,6 +956,8 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
                     return src.finish(true);
             }
         }
+        if (!src.apache_default_at.empty()) // false: the sink stopped, as below
+            (void)emit_apache_default(src.ctx(src.apache_default_at), src.out());
         return src.finish(true);
     };
     return s;
@@ -926,7 +978,7 @@ inline FileParse openssl_parse(std::string include_base) {
     return [include_base](Src& s, const std::string& path, std::string_view text) {
         const auto f = s.ctx(path);
         OpensslState st;
-        const auto inc = s.include_fn({include_base, false});
+        const auto inc = s.include_fn({include_base, false}, /*absent_ok=*/true, /*directories=*/true);
         return parse_openssl_cnf(text, f, st, s.out(), inc) && finish_openssl_cnf(f, st, s.out());
     };
 }
@@ -935,17 +987,28 @@ inline FileParse nginx_parse(std::string conf_prefix) {
     return [conf_prefix](Src& s, const std::string& path, std::string_view text) {
         NginxState st;
         st.conf_prefix = conf_prefix;
+        st.servers_opened = s.nginx_servers; // a block's scope is its ordinal in the source
         const auto f = s.ctx(path);
-        return parse_nginx_conf(text, f, st, s.out(), s.include_fn({conf_prefix, false})) && finish_nginx_conf(f, st, s.out());
+        const bool more =
+            parse_nginx_conf(text, f, st, s.out(), s.include_fn({conf_prefix, false})) && finish_nginx_conf(f, st, s.out());
+        s.nginx_servers = st.servers_opened;
+        return more;
     };
 }
 
 inline FileParse apache_parse(std::string server_root) {
     return [server_root](Src& s, const std::string& path, std::string_view text) {
-        ApacheState st;
+        ApacheState& st = s.apache;
         st.server_root = server_root;
-        const auto f = s.ctx(path);
-        return parse_apache_conf(text, f, st, s.out(), s.include_fn({server_root, false})) && finish_apache_conf(f, st, s.out());
+        st.vhost_without_protocols = st.global_protocols_set = false;
+        const bool more = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}),
+                                            s.include_fn({server_root, false}, true));
+        if (more && !st.sections.empty())
+            s.out().end().partial(reason::malformed_config); // a section this main file left open
+        st.sections.clear();
+        if (more && s.apache_default_at.empty() && apache_needs_default(st))
+            s.apache_default_at = path;
+        return more;
     };
 }
 

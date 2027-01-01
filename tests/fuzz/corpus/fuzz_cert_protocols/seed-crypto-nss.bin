@@ -1,0 +1,1 @@
+config="disallow=MD5 allow=HMAC-SHA256:SHA256"
