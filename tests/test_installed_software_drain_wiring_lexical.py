@@ -16,10 +16,11 @@ reordering the call compiles and every behavioural test stays green while plugin
   3. `collector_workers_` is a class-scope member created once. The factory runs inside the
      per-CONNECTION sync thread, so a worker object created there would be rebuilt on every
      reconnect while a worker from the previous connection is still inside a plugin.
-It also pins the heartbeat call site of `emit_sync_completeness_unknown_tag(tags, sync_kv);` and the
-helper's own body: the unit test injects its own exit callback, so nothing else observes that the
-helper really calls `hard_exit(3)` on both its over-grace and its could-not-check paths, with the
-`kOrphanDrainGrace` grace.
+It also pins the heartbeat call sites of `emit_sync_completeness_unknown_tag(tags, sync_kv);` and
+`emit_sync_component_slice_tags(tags, sync_kv);`, the installed_software source's stop (a lambda over
+the agent-lifetime `stop_flag_`), and the helper's own body: the unit test injects its own exit
+callback, so nothing else observes that the helper really calls `hard_exit(3)` on both its over-grace
+and its could-not-check paths, with the `kOrphanDrainGrace` grace.
 
 Lexical only: it cannot see a relocation that keeps the tokens but changes control flow
 (review-enforced). agent.cpp has non-ASCII lines, so it is read as UTF-8.
@@ -44,6 +45,9 @@ DRAIN = r"drain_detached_collectors_or_exit\( ?\);"
 STOP = r"trigger_engine_\.stop\( ?\);"
 SKIP_TAGS = r"emit_sync_skip_tags\("
 UNKNOWN_TAG = r"emit_sync_completeness_unknown_tag\( ?tags, ?sync_kv ?\);"
+SLICE_TAGS = r"emit_sync_component_slice_tags\( ?tags, ?sync_kv ?\);"
+STOP_LAMBDA = (r"make_installed_software_source\([^;]*\[stop = stop_flag_\] "
+               r"\{ ?return stop->load\(std::memory_order_acquire\); ?\}")
 HELPER = re.compile(r"void\s+drain_detached_collectors_or_exit\(\s*\)\s*noexcept\s*\{")
 # One token at a time through the helper: a // comment or a string literal is skipped whole so a
 # brace inside either never moves the depth.
@@ -116,12 +120,17 @@ def problems(src):
         out.append("CollectorWorkers is not created exactly once (a per-connection object would "
                    "be rebuilt on every reconnect)")
 
-    # 4. The heartbeat block publishes the unknown-completeness tag beside the skip tags; this is
-    #    the tag's only production call, so deleting it leaves every behavioural test green.
+    # 4. The heartbeat block publishes these tags beside the skip tags; each is the tag's only
+    #    production call, so deleting it leaves every behavioural test green.
     skip = re.search(SKIP_TAGS, t)
-    if len(re.findall(UNKNOWN_TAG, t)) != 1 or not skip or not re.search(UNKNOWN_TAG, t[skip.end():]):
-        out.append("`emit_sync_completeness_unknown_tag(tags, sync_kv);` is not called exactly once "
-                   "in the heartbeat block after `emit_sync_skip_tags(`")
+    for pattern, call in ((UNKNOWN_TAG, "emit_sync_completeness_unknown_tag"),
+                          (SLICE_TAGS, "emit_sync_component_slice_tags")):
+        if len(re.findall(pattern, t)) != 1 or not skip or not re.search(pattern, t[skip.end():]):
+            out.append(f"`{call}(tags, sync_kv);` is not called exactly once "
+                       "in the heartbeat block after `emit_sync_skip_tags(`")
+    if not re.search(STOP_LAMBDA, t):
+        out.append("make_installed_software_source is no longer handed the agent's stop "
+                   "(a lambda over `stop_flag_`)")
 
     # 5. The helper's body: both exits, and the grace the drain waits.
     body = helper_body(src)
@@ -186,6 +195,12 @@ MUTATIONS = [
     (r"(make_device_ci_source\([^;]*,\s*)collector_workers_(,\s*collector_enabled_)", r"\g<1>nullptr\g<2>",
      0, 1,
      "make_device_ci_source is not handed"),
+    # 13. the components slice tag call deleted
+    (r"yuzu::agent::emit_sync_component_slice_tags\(tags, sync_kv\);", "", 0, 1,
+     "emit_sync_component_slice_tags"),
+    # 14. the source's stop never answers true
+    (r"(\[stop = stop_flag_\] \{ )return stop->load\(std::memory_order_acquire\);", r"\g<1>return false;",
+     0, 1, "handed the agent's stop"),
 ]
 
 
