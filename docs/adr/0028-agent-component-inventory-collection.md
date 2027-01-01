@@ -1526,8 +1526,8 @@ know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
 **Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
 covering the walk, the archive reads and the parsing, checked before every listing, before each candidate
 file is opened and before each read of it, in every action: a read that would begin after the deadline is
-refused, and a read already in flight is not interrupted; in a pass, a slice keeps nothing of a candidate whose
-read ran past the deadline and the next slice reads it again), 32 directory levels, 50,000 names a page of a directory
+refused, and a read already in flight is not interrupted; in a pass, a slice keeps no row of a candidate whose
+read ran past the deadline and the next slice resumes at it), 32 directory levels, 50,000 names a page of a directory
 listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
 names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
 inflated. ZIP64 archives are not enumerated. One daily collection (the 2026-12-15 update) reads at most 28 MiB
