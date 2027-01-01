@@ -293,6 +293,8 @@ _LIST_PINS = {
         r'"services:enumeration_failed"\);\s*return 1;\s*\}',
     "the macOS row cap is typed and returns before the clean declaration":
         r'"services:row_cap"\);\s*return 0;\s*\}',
+    "a damaged list-units read is typed and marked degraded":
+        r'if \(!degraded && !whole\)\s*\{\s*ctx\.set_result_status\([^;]*"services:malformed_unit_list"\);\s*degraded = true;',
     "a degraded alias read leaves before the clean declaration":
         r'if \(!degraded\)\s*degraded = !write_alias_rows\(ctx, resolve, services\);\s*if \(degraded\)\s*return 1;',
     "a failed alias read reports failure":
@@ -318,6 +320,7 @@ def main():
                    '"services:enumeration_failed");\n            return 1;',
                    '"services:row_cap");\n            return 0;',
                    "degraded = !write_alias_rows(ctx, resolve, services);",
+                   '"services:malformed_unit_list");\n            degraded = true;',
                    "if (forward_list_degrade(ctx, outcome.res))\n        return false;",
                    '"services:alias_read_incomplete");\n        return false;',
                    "if (degraded)\n            return 1;"):

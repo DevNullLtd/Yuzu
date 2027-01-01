@@ -259,8 +259,11 @@ struct SystemdUnitEntry {
 /// failed unit with "*"), and short/blank lines (skipped, never thrown).
 /// `--no-legend` means there is no header row to skip. A row whose LOAD is `not-found` and whose
 /// ACTIVE is `inactive` is left out: `--all` lists a unit that another unit only names, which is
-/// not installed and not running.
-inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view output) {
+/// not installed and not running. A line without the four columns, or whose UNIT is not a
+/// `.service`, is damaged output: it is left out and `whole`, when given, is set false, so the
+/// caller never declares that list complete.
+inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view output,
+                                                                bool* whole = nullptr) {
     std::vector<SystemdUnitEntry> services;
 
     for (std::size_t scan = 0; scan < output.size();) {
@@ -297,9 +300,14 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
         entry.name = next_token();   // UNIT
         const std::string load = next_token();
         const std::string active = next_token();
+        entry.status = next_token(); // SUB
+        if (entry.status.empty() || !entry.name.ends_with(".service")) {
+            if (whole)
+                *whole = false;
+            continue;
+        }
         if (load == "not-found" && active == "inactive")
             continue;
-        entry.status = next_token(); // SUB
         auto desc_start = line.find_first_not_of(' ', pos);
         if (desc_start != std::string::npos) {
             entry.description = line.substr(desc_start);

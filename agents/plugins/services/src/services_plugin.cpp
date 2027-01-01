@@ -255,7 +255,8 @@ using ServiceInfo = yuzu::services::SystemdUnitEntry;
 // failed, or output truncated) and forward an honest non-success status
 // instead of reporting an empty/partial list as a clean success.
 std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
-                                                   yuzu::agent::SubprocessResult& out_res) {
+                                                   yuzu::agent::SubprocessResult& out_res,
+                                                   bool& whole) {
     // services/enumerate_services_linux#1 (docs/agent-spawn-sink-manifest.md)
     // Resolve the tool across the two absolute paths systemctl actually
     // lives at across distros (mirrors the installed sudoers grant, which
@@ -277,7 +278,7 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     // (services_parsers.hpp), unit-testable independent of the runner.
     auto outcome = run_tool(std::move(argv));
     out_res = outcome.res;
-    return yuzu::services::parse_systemctl_list_units(outcome.output);
+    return yuzu::services::parse_systemctl_list_units(outcome.output, &whole);
 }
 
 // The second read of `list`, for the names its `resolve` parameter carries: one `svc|` row for each
@@ -740,11 +741,17 @@ private:
         }
 #elif defined(__linux__)
         yuzu::agent::SubprocessResult list_res;
-        auto services = enumerate_services_linux(running_only, list_res);
+        bool whole = true;
+        auto services = enumerate_services_linux(running_only, list_res, whole);
         // A timed-out/spawn-failed/truncated systemctl run must not be
         // reported as a clean empty/partial success -- forward the honest
         // degrade status before writing whatever rows were parsed.
         bool degraded = forward_list_degrade(ctx, list_res);
+        if (!degraded && !whole) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:malformed_unit_list");
+            degraded = true;
+        }
         for (const auto& s : services) {
             ctx.write_output(
                 yuzu::services::systemd_service_row(s.name, s.status, s.description));

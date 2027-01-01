@@ -143,6 +143,27 @@ TEST_CASE("services: parse_systemctl_list_units leaves out a not-found, inactive
     CHECK(entries[1].name == "baz.service");
 }
 
+TEST_CASE("services: parse_systemctl_list_units reports a damaged line as not whole",
+          "[services][linux]") {
+    const std::string good = "cron.service loaded active running Regular jobs\n";
+    // Cut after each of the first three columns, and a line whose head is gone.
+    for (const char* damaged : {"ssh.service\n", "ssh.service loaded\n",
+                                "ssh.service loaded active\n",
+                                "loaded active running OpenSSH server\n"}) {
+        CAPTURE(damaged);
+        bool whole = true;
+        const auto units = yuzu::services::parse_systemctl_list_units(good + damaged, &whole);
+        CHECK_FALSE(whole);
+        REQUIRE(units.size() == 1); // the damaged line is no row
+        CHECK(units[0].name == "cron.service");
+    }
+    bool whole = true;
+    CHECK(yuzu::services::parse_systemctl_list_units(good + "x.service loaded inactive dead\n",
+                                                     &whole)
+              .size() == 2);
+    CHECK(whole); // a description is not one of the four columns
+}
+
 TEST_CASE("services: parse_systemctl_list_units on empty input yields no entries",
           "[services][linux]") {
     CHECK(parse_systemctl_list_units("").empty());
