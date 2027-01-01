@@ -1683,6 +1683,7 @@ struct Collector {
         std::make_shared<yuzu::agent::CollectorEnabledSet>();
     std::chrono::steady_clock::time_point now =
         std::chrono::steady_clock::time_point{} + std::chrono::hours{1};
+    bool stopping{false}; // what the source's stop question answers
     SyncSource src;
 
     explicit Collector(SyncPluginMap plugins, yuzu::agent::CollectorTuning tuning = {})
@@ -1707,7 +1708,7 @@ struct Collector {
                 kv[k] = v;
                 ++writes[k];
             },
-            workers, std::move(tuning), enabled);
+            workers, [this] { return stopping; }, std::move(tuning), enabled);
     }
 
     std::optional<std::pair<std::string, std::string>> collect() { return src.collect(); }
@@ -8662,4 +8663,36 @@ TEST_CASE("component facet: a kind with no leg stays na when a pass ends unfinis
     const auto run = run_cycle(c, true);
     REQUIRE(run.comp.has_value());
     CHECK(run.comp->token == "java=part,python=na,node=part,native=off,lim=1");
+}
+
+TEST_CASE("component facet: a stop before the first slice walks nothing and is status-only",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    baseline(c);
+    const std::string acked_before = c.kv[comp_key("acked")];
+    g_comp.calls = 0;
+    c.stopping = true;
+    const auto run = run_cycle(c);
+    CHECK(g_comp.calls == 0);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "constrained");
+    CHECK(run.comp->token == "stopped");
+    CHECK(run.comp->comps.empty());
+    CHECK(c.kv[comp_key("acked")] == acked_before);
+}
+
+TEST_CASE("component facet: a stop between slices keeps the gathered rows and ends the pass unfinished",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), slice_step(kPy, "cc1.S2.T", 2), last_step(kLib, 3)};
+    g_comp.on_call = [&c] { c.stopping = g_comp.calls == 2; }; // the stop arrives during the second slice
+    const auto run = run_cycle(c, true);
+    CHECK(g_comp.calls == 2); // no third slice
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == kAllPart);
+    CHECK(sorted_bodies(run.comp->comps) == bodies({kJar, kPy}));
 }

@@ -1126,6 +1126,7 @@ struct CollectorState {
     SyncScheduler::KvSetFn kv_set;
     std::shared_ptr<CollectorWorkers> workers;
     std::shared_ptr<CollectorEnabledSet> enabled; // null = every collector on
+    std::function<bool()> stop;                    // true once the agent is stopping
     CollectorClock clock;
     std::chrono::milliseconds time_limit_override{0};
     CollectorRunner runner;
@@ -1302,8 +1303,9 @@ struct CollectorState {
     // collection's. A cursor is held here between two calls only: never logged, cached or stored. A slice
     // that ended without an answer, or that is not an answer, ends the collection status-only, so the stored
     // rows are kept. A pass still going at the slice or time bound, whose next slice is refused (another
-    // walk, a busy device) or whose slice the device's load ended, sends the rows it gathered with every kind
-    // that has a leg partial and `lim=1`; a refusal of the first slice walked nothing and is status-only.
+    // walk, a busy device), whose slice the device's load ended, or that the agent's stop ends before its next
+    // slice, sends the rows it gathered with every kind that has a leg partial and `lim=1`. A refusal of the
+    // first slice, or a stop before it, walked nothing and is status-only.
     ComponentCollected dispatch_components(const ComponentKindSet& requested) {
         ComponentCollected c;
         std::string kinds;
@@ -1319,6 +1321,17 @@ struct CollectorState {
         ComponentKindSet lost{}; // the kinds a row was dropped against in any slice: the last slice's token cannot say
         std::string cursor;
         for (std::size_t slice = 1;; ++slice) {
+            if (stop()) {
+                spdlog::info("sync: components pass ended, the agent is stopping ({} slice(s) run)",
+                             slice - 1);
+                if (slice == 1) {
+                    c.status = V3Status::constrained;
+                    c.token = "stopped";
+                    return c;
+                }
+                c.token = unfinished_token(c.token, requested);
+                break;
+            }
             std::vector<std::pair<std::string, std::string>> params;
             params.emplace_back("kinds", kinds);
             if (!cursor.empty())
@@ -1504,7 +1517,7 @@ struct CollectorState {
 SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get,
                                           SyncScheduler::KvSetFn kv_set,
                                           std::shared_ptr<CollectorWorkers> workers,
-                                          CollectorTuning tuning,
+                                          std::function<bool()> stop, CollectorTuning tuning,
                                           std::shared_ptr<CollectorEnabledSet> enabled) {
     SyncSource src;
     src.name = "installed_software";
@@ -1525,6 +1538,7 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     st->kv_set = std::move(kv_set);
     st->workers = std::move(workers);
     st->enabled = std::move(enabled);
+    st->stop = std::move(stop);
     st->clock = tuning.clock ? std::move(tuning.clock)
                              : CollectorClock{[] { return std::chrono::steady_clock::now(); }};
     st->time_limit_override = tuning.time_limit;

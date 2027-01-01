@@ -489,8 +489,10 @@ struct CollectorTuning {
 /// strictly in sequence, under its table time limit; a plugin whose earlier worker is still inside
 /// it is not entered again (`busy`). `workers` is the agent-owned single-flight state above;
 /// `kv_get`/`kv_set` are the `__sync__` accessors the per-facet acknowledged sets persist
-/// through (`sync.installed_software.<facet>.acked` / `.need_full`). All three are required: a
-/// source built without the agent's workers would hold private single-flight state. The source
+/// through (`sync.installed_software.<facet>.acked` / `.need_full`). `stop` answers true once the
+/// agent is stopping; it must own what it reads (the sync thread calls it) and is asked before each
+/// component sweep slice. All four are required: a source built without the agent's workers would
+/// hold private single-flight state. The source
 /// answers the scheduler's hooks: on_force_full (every facet full next), wants_blob (a section
 /// was emitted), on_ack (commit the acknowledged sections, mark nacked ones full), has_more (a
 /// first contact larger than one call).
@@ -536,7 +538,8 @@ struct CollectorTuning {
 /// plugin-wide switch and an all-kinds-off state come before the hold.
 YUZU_EXPORT SyncSource make_installed_software_source(
     SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get, SyncScheduler::KvSetFn kv_set,
-    std::shared_ptr<CollectorWorkers> workers, CollectorTuning tuning = {},
+    std::shared_ptr<CollectorWorkers> workers, std::function<bool()> stop,
+    CollectorTuning tuning = {},
     std::shared_ptr<CollectorEnabledSet> enabled = nullptr);
 
 } // namespace yuzu::agent

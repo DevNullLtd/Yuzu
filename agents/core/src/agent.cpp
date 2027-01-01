@@ -3212,13 +3212,15 @@ public:
                         // rebuilt on every reconnect while a worker abandoned at its time limit may
                         // still be inside a plugin, so the single-flight flags and the outstanding
                         // count must outlive it (drain_detached_collectors_or_exit reads them).
-                        // `collector_enabled_` is agent-lifetime for the same reason, and the
+                        // `stop_flag_` and `collector_enabled_` are agent-lifetime objects the
+                        // source shares for the same reason, and the
                         // applied fleet settings (loaded at start-up, replaced by each
                         // `__sync__.settings`) set the cadence BEFORE the scheduler is published,
                         // so a reconnect keeps them and nothing is re-placed here.
                         auto installed_software_source = make_installed_software_source(
-                            sync_plugins, kv_get, kv_set, collector_workers_, {},
-                            collector_enabled_);
+                            sync_plugins, kv_get, kv_set, collector_workers_,
+                            [stop = stop_flag_] { return stop->load(std::memory_order_acquire); },
+                            {}, collector_enabled_);
                         {
                             // settings_mu_ is held from the read of applied_settings_ to the
                             // publication below. The `__sync__.settings` hook replaces
@@ -5988,7 +5990,10 @@ private:
     std::atomic<std::uint64_t> protective_closing_runs_{0}; // throttles the closing-run WARN
     std::chrono::steady_clock::time_point start_time_;
     std::string session_id_;
-    std::atomic<bool> stop_requested_{false};
+    // Shared so what may outlive this object's frame (the sync source's stop question) reads the
+    // flag itself, never `this`.
+    std::shared_ptr<std::atomic<bool>> stop_flag_ = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool>& stop_requested_ = *stop_flag_;
 
     // #2233 item 3: serializes AgentImpl::stop()'s WHOLE body. Closes the one call site
     // with no external lock at all — the OTA self-stop thread (update_thread_ below calls
