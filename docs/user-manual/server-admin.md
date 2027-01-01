@@ -5253,12 +5253,15 @@ A successful comparison checks only the candidates in that request. It cannot ce
 the index, recover devices already missing from the parent or repair stored children.
 Recreate any affected children after rebuilding the indexes.
 
-If maintenance was missed, have schedule owners disable dependent schedules and pause ad
-hoc use of suspect sets, including `NOT from_result_set` exclusions, by name and by ID.
+If maintenance was missed, have the incident lead pause use of suspect sets in
+interactive requests, scripts, integrations and scheduled dispatch. Ask schedule
+owners to disable dependent schedules. Include positive references and
+`NOT from_result_set` exclusions, by name and by ID.
 In parallel, have the database administrator preserve the retained membership. The snapshot
-must start before expiry or deletion. Unpinned sets normally expire one hour after their
-last dispatch use. A missing historical set remains unverifiable. If a dependent schedule
-cannot be identified or its owner cannot disable it, keep automated dispatch suspended
+must start before expiry or deletion. Unpinned sets normally expire one hour after
+creation or their last use in dispatch. Unpinning starts a new hour. Paging does not
+extend the deadline. A missing historical set remains unverifiable. If a dependent
+schedule cannot be identified or its owner cannot disable it, keep automated dispatch suspended
 under your incident procedure until the responsible operator has accounted for it.
 
 Record the incident authorization, approved custodians and retention deadline in the
@@ -5286,6 +5289,7 @@ Use both files only after the command succeeds. Treat identifiers as data and di
 spreadsheet formula evaluation. Restrict copies to the approved custodians. If the
 command fails, discard the incomplete export under the incident policy and retry in a
 new directory. Record the snapshot time, deployment and outcome for each attempt.
+Log who made, accessed or received each copy, when, and under which authorization.
 
 For a materialized set, compare the number of distinct exported device IDs with
 `device_count`. Agreement verifies only the count of stored members. Either
@@ -5293,11 +5297,16 @@ For a materialized set, compare the number of distinct exported device IDs with
 A pending or failed set has no completed membership to verify. Even with both counters
 at zero, the stored IDs cannot establish which devices should have matched historically.
 
-Bound the interval using the PostgreSQL server hosts' libc or ICU package/image histories, including every host
+Start with the history of `YuzuPgCollationVersionMismatch` and
+`yuzu_pg_collation_check_total` on every replica. A change in sort order can escape
+detection, so the first alert can be later than the first affected query. Check the
+PostgreSQL server hosts' libc or ICU package/image histories, including every host
 that served the database after failover. For a managed service use its database
 maintenance and failover records. Start at the first possible locale change and end at
 the last affected index rebuild. If that history is incomplete, include all earlier
-retained sets. In the exported set metadata, `created_at` is Unix epoch seconds and
+retained sets. Use retained successful `result_set.create` audit events to identify
+sets that have already been swept. Treat missing sets and gaps in audit history as
+unverifiable. In the exported set metadata, `created_at` is Unix epoch seconds and
 `source_kind = 'inventory_query'` identifies inventory queries. Include query sets created
 in that interval. After repair, repeat the export against the live deployment in a
 separate private directory. Follow `parent_id` through all descendants across both
@@ -5309,18 +5318,26 @@ Use `result_set.create` audit events to identify the operators involved. For ret
 sets whose audit events have expired, consult `owner_principal` in the snapshot.
 
 Names resolve separately for each owner. Have each owner check all their schedules.
+Have the owner supply the original conditions from their approved query records.
+Where allowed, verify those conditions against the retained inventory query's
+`source_payload` in the live store. Keep that field out of the exports.
 After repair, recreate queries from verified parents using new, distinct names. Reusing
 a name can redirect existing references. Same-second creation times can tie. Compare the old
 IDs in the export to the replacement's membership only if equivalent authorization can
 be established independently. The CSVs do not record historical access grants. Only
-the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. If the
-replacement disappears before a page is read, REST returns HTTP 404 and MCP reports
+the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. Pin the
+replacement before comparing it or finish within its lifetime. Fetch its metadata
+again after the last page. If the replacement disappears before a page is read,
+REST returns HTTP 404 and MCP reports
 `RESULT_SET_NOT_FOUND`. An existing set can have no visible members. Validate
 the replacement is still materialized and the full distinct count matches when the owner
 can see the entire set. Incomplete visibility, differing lists, missing sets or failed
 pages leave the historical result unverified. Even equal lists cannot prove historical
 correctness because live inventory and access may have changed. Provide owners only
-identifiers they are authorized to see. Keep affected dispatch paused until the owner
+identifiers they are authorized to see. Have an access administrator verify the
+owner’s current device scope independently before disclosing any exported IDs.
+If scope cannot be established, withhold the export and mark the comparison
+unverified. Keep affected dispatch paused until the owner
 has independently verified and approved the replacement scope and its exclusions.
 
 Replace suspect IDs and every alias reference in scopes and exclusions with verified
