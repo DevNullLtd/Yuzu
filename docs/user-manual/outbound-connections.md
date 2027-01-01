@@ -97,6 +97,28 @@ when host, port, path prefix, scheme and key header (and, for `oauth2_client_cre
 host, token port and token path) are unchanged and, for `oauth2_client_credentials`, `client_auth`
 does not move to `basic`; `none` drops it. It is also allowed only when the CA bundle and the pins of `tls` equal the stored ones.
 
+### Finding the definitions of a pack
+
+`allowed_definitions` names each definition by pack name and definition id. To see which
+names exist, read the stored packs: `GET /api/v1/outbound/packs` lists every stored version with its name
+and version, and `GET /api/v1/outbound/packs/{id}` lists the definitions of one version, with each
+definition's `id`, `effect`, `guarantee_class`, method, path and variables. The MCP tools
+`list_outbound_packs` and `get_outbound_pack` give the same without the request path and the source
+text. Use the pack's `name` as `pack` and the definition's `id` as `definition_id`. The reads need
+`OutboundPack:Read` (`Administrator` only by default), see [RBAC](rbac.md) and [the REST
+reference](rest-api.md#outbound-packs).
+
+The stored list shows every version this database holds, and it does not mark the one the running server ships.
+The server's own version of a pack is the one named in the start log line `OutboundPackStore: pack <name> version <n>
+recorded` (or `already recorded`, with its digest): the stored version with that name, version and digest is the
+one in use. A connection can allow only a definition of a pack the server ships, and a version the server does not
+ship cannot be sent from, so the stored list is not a list of what a connection may allow. Each allowed definition in a connection read shows
+`available`. The stored bytes are not used for sending. A version that reads
+`readable` `false`, for example one that states a registry version below the lowest one that the server accepts, shows its definition ids from the
+stored rows only. `recorded_at` and `recorded_build` are the time and the build with which this database first
+recorded the version, not when it was first shipped. An answer of `damaged` means the rows of the version do not
+agree, and an answer that is not an error is not proof that a row is unaltered: see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
+
 ### OAuth 2.0 client credentials
 
 With `auth_scheme` `oauth2_client_credentials`, Yuzu fetches an access token from a token endpoint
@@ -893,7 +915,7 @@ write route and writes no audit row of its own.
 
 ## MCP
 
-`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only.
+`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only. (The stored packs have their own two read tools, `list_outbound_packs` and `get_outbound_pack`; see [Finding the definitions of a pack](#finding-the-definitions-of-a-pack).)
 The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2_client_credentials`),
 `origin` (scheme, host and port), `quota_group`, `tls` (`null`, or `{custom_ca, spki_pins, min_version, client_certificate, client_certificate_not_after}`:
 whether a custom CA bundle is set, the number of pins, the floor, whether a client certificate is set and its

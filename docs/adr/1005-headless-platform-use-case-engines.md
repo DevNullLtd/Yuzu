@@ -3016,6 +3016,19 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      #9381 and #11110, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work
      (the test on 2026-12-29).
 
+   - **2026-12-31 (stored outbound packs: the content route, REST only, #10490).** `GET
+     /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` have the MCP twins `list_outbound_packs`
+     and `get_outbound_pack`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes of a pack
+     version, up to 1 MiB, as an attachment) has no MCP twin: the bytes are a file download that carries
+     text the pack's author wrote, and MCP answers with structured results. This entry is dated after the connections
+     entry above and does not change it: the definitions catalogue that entry names as missing is the stored packs read
+     here. The two MCP reads leave out
+     what a person outside this server may have written (each definition's request path, `source_ref`,
+     `recorded_by`) and name the omitted fields in the answer. Ledgered as one v1-keyed
+     `exception:#10490 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. The MCP reads are
+     `OutboundPack:Read`, the securable of the three routes. The exception is recorded in this ledger
+     (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.
