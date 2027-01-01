@@ -6,15 +6,15 @@
      (server.cpp, agent.cpp), only edits to that symbol count.
      MECHANICAL EDITS (include swaps, renames, formatting, comments) neither block parking nor end it.
      PARK a row when its own files have had no behaviour-changing commit on dev for 14 days and no open PR
-     makes one. Never park a row with an open-ended trigger or clause, one that code not yet written can
-     meet or break ("any new consumer", "no new gate may"): its reader cannot know to look here.
+     makes one. Never park a row with an open-ended trigger or clause, one that code outside its
+     own files can meet or break ("any new consumer", "no new gate may"): its reader cannot know to look here.
      How: move the row here verbatim, under a heading ending (from `<live table path>`), and add one item to
      the list at the end of that table, in the same order as the rows here, carrying every path and symbol
      from its "Loaded by" cell. To start a list, copy its bold first line from another live table.
      The PR description gives, per row, the date of the last behaviour change and the open-PR search.
      UN-PARK: a PR that changes behaviour in a row's own files moves the row back and removes its item (and
-     the bold line, if that was the last item). The author does it; /governance checks it. One small fix may
-     leave the row parked if the PR says so. No room in the live table: shorten or park another row there.
+     the bold line, if that was the last item). The author does it; /governance checks it. A PR that makes
+     one small fix may leave the row parked if it says why. No room in the live table: shorten or park another row there.
      tests/test_issue_docs.py checks that lists and rows match. It cannot check the 14-day rule, or that a
      parked row's text is unchanged. -->
 

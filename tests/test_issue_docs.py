@@ -137,11 +137,26 @@ def _tokens(text: str, agents: set[str]) -> set[str]:
     return set(re.findall(r"`([^`]+)`", text)) - agents
 
 
+def _list_items(tail: str) -> list[str]:
+    """The '- ' items of one list, each joined with its indented continuation lines."""
+    items: list[str] = []
+    for line in tail.splitlines()[1:]:  # [0] is the rest of the marker line
+        if line.startswith("- "):
+            items.append(line)
+        elif items and line.startswith(" "):
+            items[-1] += " " + line.strip()
+        elif items and line:
+            break  # text after the list; a later list is not ours
+    return items
+
+
 def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
     """Parked rows and the live tables' "Parked" lists agree, row for item, in order.
 
     Not checked: whether a row SHOULD be parked (that needs history and GitHub), a change to a parked
-    row's text, and a row deleted together with its list item. Those are for review.
+    row's text, the same edit made to both a row and its list item (deleting both, or dropping a
+    trigger from both), and whether a reader that names the file still tells you to open it. Those are
+    for review.
     """
     failures = []
     seen: dict[str, str] = {}
@@ -189,7 +204,7 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
 
     for rel, rows in parked.items():
         _, marker, tail = texts.get(rel, "").partition(f"**Parked in `{PARKED_CONCERN_FILE}`")
-        items = [line for line in tail.splitlines() if line.startswith("- ")]
+        items = _list_items(tail)
         if marker and not rows:
             failures.append(f"{rel}: has a 'Parked' list, but no row is parked from it. Remove the list and its first line.")
             continue
@@ -210,7 +225,8 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
                 )
 
     for rel in ("CLAUDE.md", "AGENTS.md", *ROUTED_CONCERN_FILES):
-        if re.search(r"@\S*routed-concerns-parked\.md", texts.get(rel, "")):
+        # Claude Code does not import from code spans, so prose may quote the path.
+        if re.search(r"@\S*routed-concerns-parked\.md", re.sub(r"`[^`\n]*`", "", texts.get(rel, ""))):
             failures.append(f"{rel} imports {PARKED_CONCERN_FILE}: parked rows must not load into every session.")
     for rel in ("CLAUDE.md", "AGENTS.md", *PARKED_READERS):
         if rel in texts and PARKED_CONCERN_FILE not in texts[rel]:
@@ -219,7 +235,7 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
 
 
 def selftest() -> int:
-    """Each planted defect must be reported, and the clean fixture must not be."""
+    """Each planted defect must be reported by its own guard (matched on the message); clean fixtures must not be."""
     live, other = ROUTED_CONCERN_FILES[:2]
     head = "| Concern | Doc | Loaded by |\n|---|---|---|\n"
     row = "| **Alpha** one | `a.md` | `architect` on `a.*` / `b.hpp` |\n"
@@ -236,28 +252,38 @@ def selftest() -> int:
         return {**good, rel: good[rel].replace(old, new)}
 
     cases = {
-        "parked row deleted": edit(P, row2, ""),
-        "all parked rows deleted": edit(P, row + row2, ""),
-        "list removed": edit(live, hint, ""),
-        "list item removed": edit(live, "- beta: `c.cpp`\n", ""),
-        "trigger dropped from list": edit(live, ", `b.hpp`", ""),
-        "trigger added to row only": edit(P, "`c.cpp`", "`c.cpp` / `d.cpp`"),
-        "list items swapped": edit(live, "- alpha: `a.*`, `b.hpp`\n- beta: `c.cpp`", "- beta: `c.cpp`\n- alpha: `a.*`, `b.hpp`"),
-        "list with no parked rows": {**good, other: head + hint},
-        "row also live, spaced differently": edit(live, "| Gamma", "|  Alpha   one | `a.md` | `architect` on `a.*` |\n| Gamma"),
-        "row also live, text edited": edit(live, "| Gamma", "| Alpha, reworded | `z.md` | `architect` on `a.*` / `b.hpp` |\n| Gamma"),
-        "row below the list": edit(live, "- beta: `c.cpp`\n", "- beta: `c.cpp`\n| Delta | `d.md` | `architect` on `d.cpp` |\n"),
-        "conflict marker": edit(live, "| Gamma", "<<<<<<< HEAD\n| Gamma"),
-        "indented row": edit(P, row2, " " + row2),
-        "row under no heading": edit(P, f"(from `{live}`)", ""),
-        "exact import": edit("CLAUDE.md", "see", f"@{P}\nsee"),
-        "dot-slash import": edit("CLAUDE.md", "see", f"@./{P}\nsee"),
-        "inline import": edit("AGENTS.md", "see", f"read @{P} see"),
-        "relative import in a live table": {**good, other: head + "@routed-concerns-parked.md\n"},
-        "reader stops naming it": {**good, PARKED_READERS[0]: "nothing\n"},
+        "parked row deleted": ("2 item(s)", edit(P, row2, "")),
+        "all parked rows deleted": ("no row is parked", edit(P, row + row2, "")),
+        "list removed": ("0 item(s)", edit(live, hint, "")),
+        "list item removed": ("1 item(s)", edit(live, "- beta: `c.cpp`\n", "")),
+        "trigger dropped from list": ("missing ['b.hpp']", edit(live, ", `b.hpp`", "")),
+        "trigger added to row only": ("missing ['d.cpp']", edit(P, "`c.cpp`", "`c.cpp` / `d.cpp`")),
+        "list items swapped": ("does not match", edit(live, "- alpha: `a.*`, `b.hpp`\n- beta: `c.cpp`", "- beta: `c.cpp`\n- alpha: `a.*`, `b.hpp`")),
+        "list with no parked rows": ("no row is parked", {**good, other: head + hint}),
+        "row also live, spaced differently": ("this row is also at", edit(live, "| Gamma", "|  Alpha   one | `a.md` | `architect` on `a.*` |\n| Gamma")),
+        "row also live, text edited": ("same triggers", edit(live, "| Gamma", "| Alpha, reworded | `z.md` | `architect` on `a.*` / `b.hpp` |\n| Gamma")),
+        "row below the list": ("below the 'Parked' list", edit(live, "- beta: `c.cpp`\n", "- beta: `c.cpp`\n| Delta | `d.md` | `architect` on `d.cpp` |\n")),
+        "conflict marker": ("conflict marker", edit(live, "| Gamma", "<<<<<<< HEAD\n| Gamma")),
+        "indented row": ("indented table row", edit(P, row2, " " + row2)),
+        "row under no heading": ("is not under a", edit(P, row2, row2 + "\n## Loose\n\n| Loose | `l.md` | `architect` on `l.cpp` |\n")),
+        "exact import": ("imports", edit("CLAUDE.md", "see", f"@{P}\nsee")),
+        "dot-slash import": ("imports", edit("CLAUDE.md", "see", f"@./{P}\nsee")),
+        "inline import": ("imports", edit("AGENTS.md", "see", f"read @{P} see")),
+        "relative import in a live table": ("imports", {**good, other: head + "@routed-concerns-parked.md\n"}),
+        "reader stops naming it": ("does not name", {**good, PARKED_READERS[0]: "nothing\n"}),
     }
     bad = [f"clean fixture reported: {check_parked(good, {'architect'})}"] if check_parked(good, {"architect"}) else []
-    bad += [f"not caught: {name}" for name, texts in cases.items() if not check_parked(texts, {"architect"})]
+    for name, (message, texts) in cases.items():
+        if not any(message in failure for failure in check_parked(texts, {"architect"})):
+            bad.append(f"not caught by its own guard: {name}")
+    # Legitimate edits that must stay clean: a wrapped item, a later list, the path quoted in prose.
+    for name, texts in {
+        "wrapped item": edit(live, "`a.*`, `b.hpp`", "`a.*`,\n  `b.hpp`"),
+        "later list": edit(live, "- beta: `c.cpp`\n", "- beta: `c.cpp`\n\nNotes:\n\n- `x.cpp`\n"),
+        "quoted import": edit("CLAUDE.md", "see", f"never add `@{P}`; see"),
+    }.items():
+        if check_parked(texts, {"architect"}):
+            bad.append(f"clean edit reported ({name}): {check_parked(texts, {'architect'})}")
     # Every parked row can come back: no rows and no list is a clean state.
     empty = {**good, live: head + row + row2, P: "nothing parked\n"}
     if check_parked(empty, {"architect"}):

@@ -1,4 +1,4 @@
-<!-- The Forensics / per-user-software data rows of CLAUDE.md "Routed concerns" (its @-import): invariants + doc pointers only; four live is the cap (docs/instruction-file-standard.md). -->
+<!-- The Forensics / per-user-software data rows of CLAUDE.md "Routed concerns" (its @-import): invariants + doc pointers only; four live tables max (docs/instruction-file-standard.md). -->
 
 | Concern | Doc | Loaded by |
 |---|---|---|
