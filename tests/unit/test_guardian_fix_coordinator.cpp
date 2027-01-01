@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2991,4 +2993,63 @@ TEST_CASE("fix coordinator: one job's failed queue does not put off the next job
     CHECK(rig.port->record(0).rule_id == "b"); // not held back to the next tick with a's
     rig.actions->set_hold(false);
     rig.rest();
+}
+
+namespace {
+
+/// Records each line and each flush request of the default logger, in order.
+struct OrderSink : spdlog::sinks::base_sink<std::mutex> {
+    std::vector<std::string> events;
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        events.emplace_back(msg.payload.data(), msg.payload.size());
+    }
+    void flush_() override { events.emplace_back("<flush>"); }
+    std::vector<std::string> snapshot() {
+        std::lock_guard<std::mutex> lk{mutex_};
+        return events;
+    }
+};
+struct DefaultLoggerCapture {
+    std::shared_ptr<OrderSink> sink{std::make_shared<OrderSink>()};
+    std::shared_ptr<spdlog::logger> saved{spdlog::default_logger()};
+    DefaultLoggerCapture() {
+        spdlog::set_default_logger(std::make_shared<spdlog::logger>("fix-order", sink));
+    }
+    ~DefaultLoggerCapture() {
+        // Restore first: dropping the current default would leave it null for a moment.
+        // set_default_logger registered the capture logger by name, so drop it after.
+        spdlog::set_default_logger(saved);
+        spdlog::drop("fix-order");
+    }
+};
+
+} // namespace
+
+TEST_CASE("fix coordinator: the line recording a write is followed by a flush request",
+          "[guardian][fix]") {
+    const bool success = GENERATE(true, false);
+    CAPTURE(success);
+    DefaultLoggerCapture capture; // outlives the rig and its threads
+    {
+        Rig r;
+        r.actions->result.success = success;
+        r.send(drift(r, "r1"));
+        r.expect(1, 1);
+        r.rest();
+    }
+    const auto events = capture.sink->snapshot();
+#ifdef __APPLE__
+    // spdlog is linked statically into both libyuzu_agent_core and this binary there, so the
+    // swap above may not reach the library's default logger (see test_log_capture.hpp, #3355).
+    if (events.empty())
+        SKIP("the library's default logger is not reachable from the test binary");
+#endif
+    const std::string wanted =
+        success ? "registry-write for rule 'r1' succeeded" : "registry-write for rule 'r1' failed";
+    const auto line = std::find_if(events.begin(), events.end(), [&](const std::string& e) {
+        return e.find(wanted) != std::string::npos;
+    });
+    REQUIRE(line != events.end());
+    REQUIRE(line + 1 != events.end());
+    CHECK(*(line + 1) == "<flush>");
 }
