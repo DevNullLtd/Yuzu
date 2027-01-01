@@ -1240,7 +1240,8 @@ TEST_CASE("imprint baseline: a walk slice another volume answers stores nothing 
           "[imprint][baseline]") {
     Rig r;
     r.listing_ids["/r"] = 77;
-    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+    r.boundary.slice_entries = 16; // a slice ends with files left
+    for (std::uint64_t i = 0; i < 18; ++i)
         r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
     const bool resumed = GENERATE(false, true);
     if (resumed)
