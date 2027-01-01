@@ -295,6 +295,26 @@ _LIST_PINS = {
         r'if \(!write_unlisted_rows\(ctx, resolve, services\)\)\s*return 1;',
     "a watched name that cannot be told is typed":
         r'"services:service_unreadable"\);\s*return whole;',
+    "a Windows open-by-name pass with no SCM handle is not whole":
+        r'bool whole = static_cast<bool>\(scm\);',
+    "the Windows verdict reads the open error and the status read":
+        r'windows_unlisted_verdict\(open_error, status_read,',
+    "a Windows service that cannot be told makes the read not whole":
+        r'case yuzu::services::WinUnlisted::unread:\s*whole = false;',
+    "the `resolve` parameter reaches do_list":
+        r'do_list\(ctx, false, params\.get\("resolve"\)\)',
+    "the Windows leg looks up the names of `resolve`":
+        r'windows_unlisted_names\(resolve, listed_names\)',
+    "the macOS leg is handed `resolve`":
+        r'enumerate_services_macos\(running_only, resolve,',
+    "the launchctl parser is handed `resolve`":
+        r'yuzu::services::kMaxServiceRows, resolve\)',
+    "the list-units parser reports a damaged line":
+        r'parse_systemctl_list_units\(outcome\.output, &whole\)',
+    "the parser's launchctl verdict is kept":
+        r'malformed = parsed\.malformed;',
+    "a damaged launchctl read is typed and marked degraded":
+        r'if \(!degraded && malformed\)\s*\{\s*ctx\.set_result_status\([^;]*"services:malformed_launchctl_capture"\);\s*degraded = true;',
     "the macOS row cap is typed and returns before the clean declaration":
         r'"services:row_cap"\);\s*return 0;\s*\}',
     "a damaged list-units read is typed and marked degraded":
@@ -345,6 +365,27 @@ def main():
         mutated = plug.replace(anchor, "", 1)
         if mutated == plug or not list_result_problems(mutated):
             errs.append(f"selftest: deleting {anchor[:40]!r} was NOT detected (or is stale)")
+    for old, new in (
+            ("static_cast<bool>(scm)", "true"),
+            ("windows_unlisted_verdict(open_error,", "windows_unlisted_verdict(0,"),
+            ("whole = false;", ""),
+            ('do_list(ctx, false, params.get("resolve"))', "do_list(ctx, false)"),
+            ("windows_unlisted_names(resolve,", "windows_unlisted_names({},"),
+            ("enumerate_services_macos(running_only, resolve,",
+             "enumerate_services_macos(running_only, {},"),
+            ("kMaxServiceRows, resolve)", "kMaxServiceRows)"),
+            ("outcome.output, &whole)", "outcome.output)"),
+            ("malformed = parsed.malformed;", ""),
+            ('"services:malformed_launchctl_capture");\n            degraded = true;',
+             '"services:malformed_launchctl_capture");'),
+    ):
+        mutated = plug.replace(old, new, 1)
+        if mutated == plug or not list_result_problems(mutated):
+            errs.append(f"selftest: replacing {old[:40]!r} was NOT detected (or is stale)")
+    raw_close = plug.replace("    complete = true;\n",
+                             "    complete = true;\n    CloseServiceHandle(scm.get());\n", 1)
+    if raw_close == plug or not win_handle_problems(raw_close):
+        errs.append("selftest: a hand-closed handle in enumerate_services_win was NOT detected")
     hidden = plug.replace("return yuzu::services::set_start_mode_linux(", "return 0; // set_start_mode_linux(", 1)
     if hidden == plug or not plugin_problems(hidden):
         errs.append("selftest: the plugin no longer calling the seam body was NOT detected")
