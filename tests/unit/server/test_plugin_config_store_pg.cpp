@@ -581,7 +581,7 @@ constexpr std::string_view kSeedGuard = "if (plugin_config_store_ && !startup_fa
 
 // Every plugin-level seed call whose first argument is a string literal, by that plugin name, with
 // the text of the guarded block it sits in. Found by call name and guard, never by layout. A call
-// with no guard before it maps to an empty block, which fails every assertion about it.
+// that no guarded block encloses maps to an empty block, which fails every assertion about it.
 std::map<std::string, std::string> seeded_blocks(std::string_view source) {
     std::map<std::string, std::string> seeded;
     for (auto at = source.find(kSeedCall); at != std::string_view::npos;
@@ -603,7 +603,8 @@ std::map<std::string, std::string> seeded_blocks(std::string_view source) {
             } else if (source[i] == '{') {
                 ++depth;
             } else if (source[i] == '}' && --depth == 0) {
-                block = std::string{source.substr(guard, i + 1 - guard)};
+                if (i > at) // a guarded block that closed before the call is not this call's
+                    block = std::string{source.substr(guard, i + 1 - guard)};
                 break;
             }
         }
@@ -649,6 +650,11 @@ TEST_CASE("seeded_blocks finds a seed by name on one line and at another indent"
         CHECK(seeded.at("p").find("tail") == std::string::npos);
     }
     CHECK(seeded_blocks(R"(s->seed_kill_switch_default_off("q", "r");)").at("q").empty());
+    // A seed left unguarded after another plugin's guarded block is not that block's.
+    const auto after = seeded_blocks(
+        R"(if (plugin_config_store_ && !startup_failed_) { s->seed_kill_switch_default_off("a", "r"); } s->seed_kill_switch_default_off("b", "r");)");
+    CHECK_FALSE(after.at("a").empty());
+    CHECK(after.at("b").empty());
 }
 
 TEST_CASE("Wave 7: ServerImpl's boot sequence actually calls "
