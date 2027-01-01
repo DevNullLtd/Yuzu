@@ -401,7 +401,7 @@ A host-wide `kind=mapped` call hashes a file that several processes map once, fr
 
 The status of each read is in *Result status*.
 
-A request is `pid` (decimal, 1 to 2147483647, no leading zero), `facet` (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom` or `sched`; there is no `all` and no list, and names are never matched) and an optional `start_time` token. One request reads one process. It runs on the `Inventory` securable with no approval and is on by default; the plugin-config kill switch scoped to `processes.inspect` turns it off.
+A request is `pid` (decimal, 1 to 2147483647, no leading zero), `facet` (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom` or `sched`; there is no `all` and no list, and names are never matched) and an optional `start_time` token. One request reads one process per device. A dispatch may name one device, a group or every device, and a pid is per device, so each device reads whichever process holds that pid there. It runs on the `Inventory` securable with no approval and is on by default; the plugin-config kill switch scoped to `processes.inspect` turns it off.
 
 #### How each OS reads
 
