@@ -181,6 +181,8 @@ T_D_PACED = ("duplicate look: a look held by the pacer waits the rest of the spa
              "and a read starts the spacing")
 T_D_LONG_WAIT = ("duplicate look: a wait longer than the whole limit is cut to it, and the looks "
                  "behind go on")
+T_D_CLIENT = ("duplicate look: the read carries the identity of a connection that names a client "
+              "certificate, and a key that cannot be read defers the look")
 T_D_SPENT = "duplicate look: a quota unit of a read that was not answered stays spent"
 T_D_ERROR_LINE = "duplicate look: only a duplicate is an error line"
 
@@ -873,6 +875,20 @@ MUTANTS = [
     ("142-long-wait-is-not-cut-to-the-limit", ("sender",), T_D_LONG_WAIT, [
         (SENDER_CPP, replace_once("        step.delay = std::min(delay, kDuplicateLookLimit);",
                                   "        step.delay = delay;"))]),
+
+    # --- our client certificate on a look (outbound_sender.cpp) ---
+    # 143 the look's request carries no identity
+    ("143-look-request-has-no-identity", ("sender",), T_D_CLIENT, [
+        (SENDER_CPP, replace_once("            prepared_->request.client_identity = std::move(*identity);\n",
+                                  "            if (!looking())\n"
+                                  "                prepared_->request.client_identity = std::move(*identity);\n"))]),
+    # 144 a key that cannot be read ends the look instead of deferring it
+    ("144-look-key-fault-ends-the-look", ("sender",), T_D_CLIENT, [
+        (SENDER_CPP, replace_once("            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n",
+                                  "            if (!identity && looking()) {\n"
+                                  "                look_not_checked(send_refusal_name(SendRefusal::ClientKeyUnavailable));\n"
+                                  "                return BeforeSend::Stop;\n            }\n"
+                                  "            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

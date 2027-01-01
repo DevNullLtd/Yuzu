@@ -1119,12 +1119,14 @@ private:
 
         // 4. Row re-validation: rows are not re-validated on read. Only this request's definition
         // (for a check, its mutation and its read) is kept in the list checked, so one other
-        // definition a pack update dropped does not end every request of the connection.
+        // definition a pack update dropped does not end every request of the connection. A client
+        // chain is read by its form: one that the policy of a write refuses is held at the identity
+        // load, not ended here.
         ConnectionSpec checked = snapshot.spec;
         checked.allowed = {DefinitionRef{rec_.pack, rec_.definition_id}};
         if (check_ref)
             checked.allowed.push_back(*check_ref);
-        if (validate_connection(checked, deps_.catalogue))
+        if (validate_stored_connection(checked, deps_.catalogue))
             return refuse(SendRefusal::ConnectionInvalid);
 
         // 4a. Quota admission: the connection's quota group may be held after a throttle, or out of
@@ -1232,6 +1234,18 @@ private:
         opened.reset(); // the credential bytes are wiped here; only the header value remains
         lease.reset();  // the token copy is wiped here too
 
+        // 7a. The client key, when the connection names a client certificate: read for this one
+        // attempt, after the credential and before anything is announced. A fault holds the
+        // request with no intent row and no attempt row, and the quota unit goes back.
+        {
+            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);
+            if (!identity)
+                return refuse(identity.error() == ClientIdentityFault::CertificateExpired
+                                  ? SendRefusal::ClientCertificateExpired
+                                  : SendRefusal::ClientKeyUnavailable);
+            prepared_->request.client_identity = std::move(*identity);
+        }
+
         // 8. A look has no intent: it writes its own audit row and sends the read.
         if (looking())
             return before_look_send();
@@ -1294,6 +1308,12 @@ private:
             break;
         case TokenFaultKind::Refused:
             r = SendRefusal::TokenRefused;
+            break;
+        case TokenFaultKind::ClientKeyUnavailable:
+            r = SendRefusal::ClientKeyUnavailable;
+            break;
+        case TokenFaultKind::ClientCertificateExpired:
+            r = SendRefusal::ClientCertificateExpired;
             break;
         case TokenFaultKind::Unavailable:
         case TokenFaultKind::InvalidResponse:
@@ -1367,6 +1387,7 @@ private:
         pacer_.note_send_end(rec_.connection_id, now());
         // 12. Wipe, before anything else runs.
         wipe_.wipe();
+        prepared_->request.client_identity.reset();
         // 11. Classify; an exception here is ambiguous too. A check is read by evaluate_probe and
         // its expiry is the check's deadline.
         SettleSpec spec;
@@ -1880,7 +1901,8 @@ OutboundSender::OutboundSender(SenderDeps deps)
           .jitter = jitter_fn_,
           .metrics = deps_.metrics,
           .url_scheme = "https",
-          .policy = std::nullopt}) {}
+          .policy = std::nullopt,
+          .client_identities = deps_.client_identities}) {}
 
 Clock::time_point OutboundSender::now() const {
     return deps_.now ? deps_.now() : Clock::now();
