@@ -758,6 +758,35 @@ TEST_CASE("file_search volumes: of two refused spellings of one length the row n
     }
 }
 
+#if defined(__APPLE__)
+TEST_CASE("file_search volumes: twins whose folded spelling differs in length are placed by their own components",
+          "[file_search][file_search_volumes]") {
+    // composed and decomposed forms of one name are one folded name of another byte length than at least one of them
+    const std::string nfc = "/Volumes/Caf\xC3\xA9";
+    const std::string nfd = "/Volumes/Cafe\xCC\x81";
+    for (const std::string& other : {nfd, std::string{"/Volumes/caf\xC3\xA9"}, std::string{"/Volumes/CAFE\xCC\x81"}}) {
+        Mounts m = boot_container();
+        m.add(nfc, "apfs", "9:9", "/", "/dev/disk9s1")
+            .add(other, "apfs", "9:8", "/", "/dev/disk8s1")
+            .add(nfc + "/disk", "apfs", "9:7", "/", "/dev/disk7s1")
+            .add(other + "/usb", "exfat", "9:6", "/", "/dev/disk6s1");
+        for (const auto& [mine, mounts, rows] :
+             {std::tuple{nfc, Strs{nfc, nfc + "/disk"}, Rows{}},
+              std::tuple{other, Strs{other}, Rows{{other + "/usb", fsr::Reason::fstype_not_allowed}}}}) {
+            // the components before the differing one fold: another case of `Volumes` changes nothing
+            for (const std::string root : {mine, mine + "/", "/volumes" + mine.substr(8)}) {
+                for (const auto& table : tables_of(m, root, Os::macos)) {
+                    CAPTURE(other, root);
+                    const VolumePlan p = build_plan(table, root, Os::macos);
+                    CHECK(mount_points(p) == mounts);
+                    CHECK(rows_of(p) == rows);
+                }
+            }
+        }
+    }
+}
+#endif
+
 TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",
           "[file_search][file_search_volumes]") {
     Mounts plain = boot_container();
