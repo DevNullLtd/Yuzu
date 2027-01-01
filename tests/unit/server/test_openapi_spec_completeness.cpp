@@ -1185,9 +1185,15 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
     const auto& body = create["requestBody"]["content"]["application/json"]["schema"];
     CHECK(create["requestBody"]["required"] == true);
     CHECK(body["additionalProperties"] == false);
-    CHECK(body["required"] == json::array({"root", "pattern", "agent_ids"}));
+    CHECK(body["required"] == json::array({"root", "pattern"}));
+    // Exactly one of the three ways of naming devices.
+    CHECK(body["oneOf"] == json::array({{{"required", {"agent_ids"}}},
+                                        {{"required", {"scope"}}},
+                                        {{"required", {"scope_expression"}}}}));
     const auto& props = body["properties"];
-    CHECK(props.size() == 6);
+    CHECK(props.size() == 8);
+    CHECK(props["scope"]["maxLength"] == yuzu::server::software_sync::kMaxIdLen);
+    CHECK(props["scope_expression"]["maxLength"] == yuzu::server::software_sync::kMaxExpressionLen);
     CHECK(props["root"]["maxLength"] == 4096);
     CHECK(props["pattern"]["maxLength"] == 128);
     CHECK(props["kinds"]["enum"] == json::array({"files", "directories", "both"}));
@@ -1265,7 +1271,11 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
          {"Execution:Execute, checked as a GLOBAL grant", "STORED role",
           "a temporary elevation does not count", "A request without an approval_id is not idempotent",
           "joined with the same job_id", "soft bound of about 25", "concurrent requests from one account can exceed it",
-          "a different person must approve it", "More than 100 distinct devices need confirm: true"})
+          "a different person must approve it", "More than 100 distinct devices need confirm: true",
+          "Supply exactly one of agent_ids", "offline devices are left out",
+          "Naming all devices needs an unfiltered Execution:Execute grant AND the global "
+          "ManagementGroup:Write grant",
+          "a set that differs is answered approval_refused"})
         CHECK(create_text.find(sentence) != std::string::npos);
     for (const char* sentence :
          {"STORED role", "complete means every device settled", "not that every device answered",
