@@ -2033,8 +2033,8 @@ TEST_CASE("file_search driver: a forged cursor is refused before any boundary is
         "garbage",
         encode_volume_cursor(foreign, rig.b.cursor_key),
         // spelled as no token can be, even under the agent's own key
-        signed_with(rig.b.cursor_key, "fsv1.64." + plan.units_hash + "." + plan.refused_hash + "." + inner), // kMaxVolumes
-        signed_with(rig.b.cursor_key, "fsv1.0.ZZZZZZZZZZZZZZZZ." + plan.refused_hash + "." + inner),        // not hex
+        signed_with(rig.b.cursor_key, "fsv1.64." + plan.units_hash + "." + plan.refused_hash + ".0." + inner), // kMaxVolumes
+        signed_with(rig.b.cursor_key, "fsv1.0.ZZZZZZZZZZZZZZZZ." + plan.refused_hash + ".0." + inner),        // not hex
         // right spelling, but not signed by this agent process
         body,                                           // no mac at all
         signed_with(test_key(0x43), body),              // another process's key
@@ -2659,7 +2659,38 @@ TEST_CASE("file_search driver: volumes dropped by the cap keep a later slice par
     CHECK(run.last().status == Status::ok);
     CHECK(run.last().cursor.empty());
     CHECK(count_rows(Run{{run.slices.front()}}, "volumes_dropped|") == 1);
-    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|") == 0);
+    // the cursor carries the count, so the last slice still states it
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|7") == 1);
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: a drop in a later slice is carried after an earlier gap, and never lowered",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    const auto add = [&rig](int i) {
+        const std::string mp = "/r/u" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    };
+    for (int i = 0; i < 63; ++i)
+        add(i);
+    rig.fs.dirs.erase("/r/u00"); // a gap in the first slices
+    const std::string within_cap = rig.mounts.text;
+    for (int i = 63; i < 66; ++i)
+        add(i);
+    const std::string three_over = rig.mounts.text;
+    add(66);
+    const std::string four_over = rig.mounts.text;
+    rig.mounts.text = within_cap;
+    // nothing is dropped, then three volumes, then four, then none again: the count only grows
+    const Run run = search(rig, kCtl, "/r", "files", [&](std::size_t slice) {
+        rig.mounts.text = slice < 3 ? within_cap : slice < 5 ? three_over : slice == 5 ? four_over : within_cap;
+    });
+    REQUIRE(run.slices.size() == 64);
+    CHECK(count_rows(Run{{run.slices[1]}}, "volumes_dropped|") == 0);
+    CHECK(count_rows(Run{{run.slices[3]}}, "volumes_dropped|3") == 1);
+    CHECK(count_rows(Run{{run.slices[5]}}, "volumes_dropped|4") == 1);
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|4") == 1);
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 

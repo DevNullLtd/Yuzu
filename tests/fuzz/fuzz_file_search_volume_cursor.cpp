@@ -1,6 +1,6 @@
 // libFuzzer harness for agents/plugins/files/src/file_search_volumes.hpp -- the fsv1 volume
 // cursor that carries an on-demand file search across mounts (fsv1.<index>.<units hash>.<refused
-// hash>.<fs1 token>.<mac>), and the transition rule that decides whether one cursor may follow another.
+// hash>.<dropped>.<fs1 token>.<mac>), and the transition rule that decides whether one cursor may follow another.
 // The token is wholly caller controlled, so the decoder must be total, and every accepted token must
 // be the canonical spelling of what it decodes to (the harness aborts otherwise).
 //
@@ -49,9 +49,9 @@ fs::CursorKey key_of(unsigned char fill) {
 }
 
 /// What the codec issues for the plaintext token `plain` (no mac): its mac is the first 16 bytes (32 hex
-/// digits) of HMAC-SHA-256 of `plain` under `key`, and the body of its fifth field (the fs1 token) is XORed
+/// digits) of HMAC-SHA-256 of `plain` under `key`, and the body of its sixth field (the fs1 token) is XORed
 /// against HMAC-SHA-256 blocks, block n over "<mac>.<n>" under HMAC(key, the seal label). A `plain` that does
-/// not split into six well-formed fields once the mac is added, or whose fifth field is not strict base64,
+/// not split into seven well-formed fields once the mac is added, or whose sixth field is not strict base64,
 /// is returned with only its mac: the decoder refuses it either way.
 std::string issue(const fs::CursorKey& key, std::string_view plain) {
     const std::string_view k(reinterpret_cast<const char*>(key.data()), key.size());
@@ -71,7 +71,8 @@ std::string issue(const fs::CursorKey& key, std::string_view plain) {
             (*body)[at + i] = static_cast<char>(static_cast<unsigned char>((*body)[at + i]) ^ pad[i]);
     }
     return std::string(fs::kVolumeCursorPrefix) + "." + std::to_string(fields->index) + "." + fields->units_hash + "." +
-           fields->refused_hash + "." + std::string(fsr::kCursorPrefix) + yuzu::shared::base64_encode(*body) + "." + mac;
+           fields->refused_hash + "." + std::to_string(fields->volumes_dropped) + "." +
+           std::string(fsr::kCursorPrefix) + yuzu::shared::base64_encode(*body) + "." + mac;
 }
 
 } // namespace
@@ -95,7 +96,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const std::string_view token = reissued;
 
     // The expected query hash is lifted from the PLAINTEXT inner fs1 token's own body (bytes 1..16) when the
-    // token has six well-formed fields, so mutations reach the inner decoder instead of dying at
+    // token has seven well-formed fields, so mutations reach the inner decoder instead of dying at
     // query_mismatch.
     fsr::QueryHash expected{};
     if (const auto fields = fs::split_volume_cursor(std::string(plain) + "." + std::string(fs::kCursorMacHexBytes, '0'))) {
@@ -135,6 +136,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     fs::VolumeCursor other_units = next;
     other_units.units_hash = flipped(next.units_hash);
     require(!fs::volume_advances(*r, other_units));
+
+    // A dropped count never falls.
+    if (r->volumes_dropped > 0) {
+        fs::VolumeCursor fewer = next;
+        fewer.volumes_dropped = r->volumes_dropped - 1;
+        require(!fs::volume_advances(*r, fewer));
+    }
 
     // A skipped index is never an advance.
     fs::VolumeCursor skipped = next;

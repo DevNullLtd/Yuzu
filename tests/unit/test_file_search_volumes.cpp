@@ -1255,10 +1255,10 @@ std::string seal_inner(const CursorKey& key, const std::string& mac, const std::
     return "fs1:" + yuzu::shared::base64_encode(*body);
 }
 
-/// The [start, end) of the fifth dot-separated field of `token`; npos start when there are fewer than four dots.
-std::pair<std::size_t, std::size_t> fifth_field(const std::string& token) {
+/// The [start, end) of the sixth dot-separated field of `token`; npos start when there are fewer than five dots.
+std::pair<std::size_t, std::size_t> inner_field(const std::string& token) {
     std::size_t start = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         start = token.find('.', start);
         if (start == std::string::npos)
             return {std::string::npos, std::string::npos};
@@ -1268,12 +1268,12 @@ std::pair<std::size_t, std::size_t> fifth_field(const std::string& token) {
 }
 
 /// plaintext + "." + mac, the way the codec issues a token: the mac is the 16 leading bytes of HMAC-SHA-256 of
-/// the PLAINTEXT as hex, and the fifth field (the fs1 token) is sealed under it. A body with no sealable fifth
+/// the PLAINTEXT as hex, and the sixth field (the fs1 token) is sealed under it. A body with no sealable sixth
 /// field is signed as it is.
 std::string signed_with(const CursorKey& key, const std::string& plain) {
     const std::string_view k(reinterpret_cast<const char*>(key.data()), key.size());
     const std::string mac = yuzu::shared::hmac_sha256_hex(k, plain).substr(0, 32);
-    const auto [start, end] = fifth_field(plain);
+    const auto [start, end] = inner_field(plain);
     if (start != std::string::npos) {
         const std::string sealed = seal_inner(key, mac, plain.substr(start, end - start));
         if (!sealed.empty())
@@ -1286,7 +1286,7 @@ std::string signed_with(const CursorKey& key, const std::string& plain) {
 std::string plaintext_of(const CursorKey& key, const std::string& token) {
     const std::string mac = token.substr(token.rfind('.') + 1);
     const std::string body = token.substr(0, token.rfind('.'));
-    const auto [start, end] = fifth_field(body);
+    const auto [start, end] = inner_field(body);
     return body.substr(0, start) + seal_inner(key, mac, body.substr(start, end - start)) + body.substr(end);
 }
 
@@ -1315,12 +1315,13 @@ fsr::Position pos_in(std::string dir, std::string after) {
 
 } // namespace
 
-TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fields",
+TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its seven fields",
           "[file_search][file_search_volumes]") {
-    const VolumeCursor c = cursor_at(3, 12, 1, 4, pos_in("a", "b"));
+    VolumeCursor c = cursor_at(3, 12, 1, 4, pos_in("a", "b"));
+    c.volumes_dropped = 9;
     const std::string token = encode_volume_cursor(c, kKey);
     REQUIRE_FALSE(token.empty());
-    CHECK(token.starts_with("fsv1.3.0123456789abcdef.fedcba9876543210.fs1:"));
+    CHECK(token.starts_with("fsv1.3.0123456789abcdef.fedcba9876543210.9.fs1:"));
     const auto back = decode_volume_cursor(token, hash_of(7), kKey);
     REQUIRE(back.has_value());
     CHECK(*back == c);
@@ -1330,6 +1331,7 @@ TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fiel
     REQUIRE(fields.has_value());
     CHECK(fields->index == 3);
     CHECK(fields->units_hash == "0123456789abcdef");
+    CHECK(fields->volumes_dropped == 9);
     CHECK(fields->inner.starts_with("fs1:"));
     CHECK(fields->mac.size() == 32);
     CHECK(token.ends_with("." + fields->mac));
@@ -1340,7 +1342,10 @@ TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fiel
 
     // the framing around the inner token, at its widest, stays inside the slack the splitter and the
     // definition's maxLength allow beyond the fs1 bound
-    const std::string widest = encode_volume_cursor(cursor_at(kMaxVolumes - 1, 1), kKey);
+    VolumeCursor wide = cursor_at(kMaxVolumes - 1, 1);
+    wide.volumes_dropped = (std::numeric_limits<std::uint32_t>::max)();
+    const std::string widest = encode_volume_cursor(wide, kKey);
+    CHECK(decode_volume_cursor(widest, hash_of(7), kKey) == wide);
     const auto widest_fields = split_volume_cursor(widest);
     REQUIRE(widest_fields.has_value());
     CHECK(widest.size() - widest_fields->inner.size() <= 128);
@@ -1437,25 +1442,31 @@ TEST_CASE("file_search volumes: every non-canonical spelling is refused even whe
     const std::vector<std::string> bodies = {
         "",
         "fsv1",
-        "fsv2.3." + uh + "." + rh + "." + inner,           // another version
-        "FSV1.3." + uh + "." + rh + "." + inner,
-        "fsv1.03." + uh + "." + rh + "." + inner,          // leading zero
-        "fsv1.+3." + uh + "." + rh + "." + inner,          // sign
-        "fsv1.-3." + uh + "." + rh + "." + inner,
-        "fsv1..." + uh + "." + rh + "." + inner,           // empty index
-        "fsv1.64." + uh + "." + rh + "." + inner,          // an index of kMaxVolumes
-        "fsv1.100." + uh + "." + rh + "." + inner,
-        "fsv1.3.0123456789ABCDEF." + rh + "." + inner,     // uppercase hash
-        "fsv1.3.0123456789abcde." + rh + "." + inner,      // short hash
-        "fsv1.3." + uh + "0." + rh + "." + inner,          // long hash
-        "fsv1.3." + uh + "." + rh + "x." + inner,
-        "fsv1.3." + uh + "." + rh + "." + "xs1:" + inner.substr(4),
-        "fsv1.3." + uh + "." + rh + "." + inner + ".",      // a seventh field
-        "fsv1.3." + uh + "." + rh + "." + inner + ".x",
-        "fsv1.3." + uh + "." + rh + "." + inner + "\n",
-        "fsv1.3." + uh + "." + rh,                          // no inner token
-        "fsv1.3." + uh + "." + rh + ".",
-        "fsv1.3." + uh + "." + rh + ".fs1:",                // an inner token with no body
+        "fsv2.3." + uh + "." + rh + ".0." + inner,           // another version
+        "FSV1.3." + uh + "." + rh + ".0." + inner,
+        "fsv1.03." + uh + "." + rh + ".0." + inner,          // leading zero
+        "fsv1.+3." + uh + "." + rh + ".0." + inner,          // sign
+        "fsv1.-3." + uh + "." + rh + ".0." + inner,
+        "fsv1..." + uh + "." + rh + ".0." + inner,           // empty index
+        "fsv1.64." + uh + "." + rh + ".0." + inner,          // an index of kMaxVolumes
+        "fsv1.100." + uh + "." + rh + ".0." + inner,
+        "fsv1.3.0123456789ABCDEF." + rh + ".0." + inner,     // uppercase hash
+        "fsv1.3.0123456789abcde." + rh + ".0." + inner,      // short hash
+        "fsv1.3." + uh + "0." + rh + ".0." + inner,          // long hash
+        "fsv1.3." + uh + "." + rh + "x.0." + inner,
+        "fsv1.3." + uh + "." + rh + ".0." + "xs1:" + inner.substr(4),
+        "fsv1.3." + uh + "." + rh + ".0." + inner + ".",      // a seventh field
+        "fsv1.3." + uh + "." + rh + ".0." + inner + ".x",
+        "fsv1.3." + uh + "." + rh + ".0." + inner + "\n",
+        "fsv1.3." + uh + "." + rh + ".0",                   // no inner token
+        "fsv1.3." + uh + "." + rh + ".0.",
+        "fsv1.3." + uh + "." + rh + ".0.fs1:",              // an inner token with no body
+        "fsv1.3." + uh + "." + rh + "." + inner,            // no dropped count
+        "fsv1.3." + uh + "." + rh + ".." + inner,           // an empty one
+        "fsv1.3." + uh + "." + rh + ".01." + inner,         // leading zero
+        "fsv1.3." + uh + "." + rh + ".-1." + inner,         // sign
+        "fsv1.3." + uh + "." + rh + ".1x." + inner,
+        "fsv1.3." + uh + "." + rh + ".4294967296." + inner, // above the field's width
     };
     for (const auto& body : bodies) {
         const std::string t = signed_with(kKey, body);
@@ -1570,6 +1581,17 @@ TEST_CASE("file_search volumes: volume_advances accepts exactly the two transiti
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 1, 2)));                  // generation moved
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 0, 2, pos_in("a", "b")))); // a stale position
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 0, 2, {}, 8)));           // another query
+    }
+    SECTION("the dropped count is kept or grows, never falls") {
+        VolumeCursor from = prev;
+        from.volumes_dropped = 3;
+        VolumeCursor move = cursor_at(2, 6, 0, 2);
+        move.volumes_dropped = 3;
+        CHECK(volume_advances(from, move));
+        move.volumes_dropped = 5;
+        CHECK(volume_advances(from, move));
+        move.volumes_dropped = 2;
+        CHECK_FALSE(volume_advances(from, move));
     }
     SECTION("a changed units hash ends it, a changed refused hash does not") {
         VolumeCursor next = cursor_at(1, 6, 0, 2, pos_in("a", "c"));

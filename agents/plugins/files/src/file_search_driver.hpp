@@ -63,8 +63,8 @@
  *
  * THE VERDICT lives in the coverage row, cumulative across slices through the cursor's prior_gaps, and
  * reads partial for anything not searched: a refused mount (counted once, on the first slice, and again only
- * if the refused set changes), a stalled volume, a gap, a dropped volume (counted in prior_gaps once, so it holds
- * after the table shrinks), an unfinished search.
+ * if the refused set changes), a stalled volume, a gap, a dropped volume (the cursor carries the count, so it
+ * holds after the table shrinks), an unfinished search.
  */
 #pragma once
 
@@ -114,13 +114,15 @@ namespace yuzu::file_search {
 }
 
 /// The ONE seeding of a slice's coverage envelope: the running gap count and the slice number from the
-/// cursor, the planned-but-dropped volumes from the plan. Nothing else is carried between slices.
-[[nodiscard]] inline fsr::CoverageEnvelope seed_envelope(const fsr::Cursor& c, const VolumePlan& plan) {
+/// cursor, the planned-but-dropped volumes as the larger of this plan's count and the `carried` one. Nothing
+/// else is carried between slices.
+[[nodiscard]] inline fsr::CoverageEnvelope seed_envelope(const fsr::Cursor& c, const VolumePlan& plan,
+                                                         std::uint32_t carried = 0) {
     fsr::CoverageEnvelope e;
     e.prior_gaps = c.prior_gaps;
     e.slices = c.sequence >= (std::numeric_limits<std::uint32_t>::max)() ? (std::numeric_limits<std::uint32_t>::max)()
                                                                           : static_cast<std::uint32_t>(c.sequence + 1);
-    e.volumes_dropped = plan.volumes_dropped;
+    e.volumes_dropped = (std::max<std::size_t>)(plan.volumes_dropped, carried);
     e.load_busy = fsr::load_signals_token(0); // no load reading until a worker reports one
     e.load_unchecked = fsr::load_signals_token(fsr::kLoadAll);
     return e;
@@ -760,24 +762,25 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     };
 
     // 4. the mount table, the plan, the cursor against the plan
+    const std::uint32_t carried = outer ? outer->volumes_dropped : 0;
     const auto table = b.read_mounts ? b.read_mounts(req.query.root) : std::nullopt;
     // The stop flag is set: the slice ends cancelled, whether or not the read also failed.
     if (b.stop_requested && b.stop_requested())
-        return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
+        return conclude(seed_envelope(inner, VolumePlan{}, carried), {}, Status::failed,
                         fsr::to_token(fsr::Reason::cancelled), {}, 0);
     if (!table || table->malformed > 0)
-        return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
+        return conclude(seed_envelope(inner, VolumePlan{}, carried), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
     yuzu::shared::OverlayJudgeBudget budget{.stop = b.stop_requested};
     const VolumePlan plan = build_plan(*table, req.query.root, b.os, budget);
     if (!plan.valid) {
         const bool stopped = b.stop_requested && b.stop_requested();
         out.plan_budget_cut = budget.cut && !stopped;
-        return conclude(seed_envelope(inner, plan), {}, Status::failed,
+        return conclude(seed_envelope(inner, plan, carried), {}, Status::failed,
                         fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable), {}, 0);
     }
     const bool emit_refused = !outer || outer->refused_hash != plan.refused_hash;
-    fsr::CoverageEnvelope env = seed_envelope(inner, plan);
+    fsr::CoverageEnvelope env = seed_envelope(inner, plan, carried);
     const auto add_refused_rows = [&] {
         if (emit_refused)
             for (const auto& r : plan.refused)
@@ -798,9 +801,6 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
     const std::size_t index = outer ? outer->index : 0;
     const std::size_t refused_counted = emit_refused ? plan.refused.size() : 0;
-    // A volume the plan could not list is never searched. The running count carries that, once, so a later slice
-    // whose plan lists every volume (a refused mount went away) still reads partial.
-    const std::size_t dropped_counted = inner.prior_gaps == 0 ? plan.volumes_dropped : 0;
 
     // Nothing to walk: every mount in scope was refused (or none could be planned). Never complete.
     if (tree_list.empty()) {
@@ -840,8 +840,10 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                                         unit_done ? false : restarted, gap_delta);
         if (next_inner.sequence >= kMaxSlices)
             return std::unexpected(CursorEnd{fsr::to_token(fsr::Reason::max_slices), fsr::Reason::max_slices});
-        const VolumeCursor next{unit_done ? index + 1 : index, plan.units_hash, plan.refused_hash, next_inner};
-        const VolumeCursor prev{index, plan.units_hash, plan.refused_hash, inner};
+        const auto dropped = static_cast<std::uint32_t>(env.volumes_dropped);
+        const VolumeCursor next{unit_done ? index + 1 : index, plan.units_hash, plan.refused_hash, next_inner,
+                                dropped};
+        const VolumeCursor prev{index, plan.units_hash, plan.refused_hash, inner, carried};
         if (!volume_advances(prev, next))
             return std::unexpected(CursorEnd{to_token(Fault::cursor_refused)});
         std::string token = encode_volume_cursor(next, b.cursor_key);
@@ -869,7 +871,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         vol.reason = fsr::Reason::stalled;
         emit_vol();
         counters.stalled = 1;
-        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted + dropped_counted);
+        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted);
         if (!next) {
             if (next.error().rest)
                 not_searched_rest(index + 1, *next.error().rest);
@@ -980,7 +982,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const bool complete = res.stop == fsw::Stop::complete;
     const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
     out.load.yielded = yielded;                       // a walk that completed did not end early
-    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted + dropped_counted;
+    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
 
     if (w.cancelled) { // the agent is shutting down: nothing is carried, nothing is retried
         vol.state = fsr::VolumeState::partial;
