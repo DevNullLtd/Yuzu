@@ -10,6 +10,11 @@ It also covers the TLS trust settings of a connection: the `tls` member of a bod
 refused without echo), the 409 `tls_required` of a replace that leaves it out, the views, the MCP
 summary and its schema, and the audit words.
 
+It also covers the client certificate of a connection (`tls.client_cert_pem` and `tls.client_key`):
+the body, its refusals, the views, the MCP projection, the audit words, and the load of the key
+before a create or a replace reaches the host lookup or the store. A mutant marked GAP has no test
+case that fails for it yet; it reports SURVIVED until the case is written.
+
 The suite does not compile the OpenAPI document, so the wording of its tls schema is checked by
 test_openapi_spec_completeness.cpp only.
 
@@ -374,8 +379,8 @@ MUTANTS = [
          '        return {409, "the connection has TLS settings and the body does not state them",\n'
          '                "send tls with the settings to keep, or null to remove them", false, false};')]),
     ("91-bad-tls-is-a-409", "outbound_connection_admin.cpp", [
-        ('return caller(400, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "',
-         'return caller(409, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "')]),
+        ('return caller(400, "tls settings are not valid: set a CA bundle, a pin, a client "',
+         'return caller(409, "tls settings are not valid: set a CA bundle, a pin, a client "')]),
     ("92-view-without-tls", "outbound_connection_admin.cpp", [
         ('    view["tls"] = tls_json(c.spec.tls);\n', "")]),
     ("93-view-without-certificate-entries", "outbound_connection_admin.cpp", [
@@ -467,10 +472,16 @@ MUTANTS = [
          "                 }\n"
          "                 const auto done =\n"
          "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
-    # The read-only `ca_certificates` of a tls object read is refused when it is sent back.
+    # The read-only `ca_certificates` of a tls object read is refused when it is sent back, and so is
+    # the read-only `client_certificate`, each of them alone.
     ("119-tls-accepts-the-read-only-member", "outbound_connection_admin.cpp", [
-        ('only_keys(value, {"ca_pem", "spki_pins", "min_version"})',
-         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "ca_certificates"})')]),
+        ('only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"})',
+         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key",\n'
+         '                          "ca_certificates"})')]),
+    ("152-tls-accepts-the-read-only-client-certificate", "outbound_connection_admin.cpp", [
+        ('only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"})',
+         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key",\n'
+         '                          "client_certificate"})')]),
     # The MCP schemas: the key is required, so a reply without it does not pass.
     ("113-mcp-get-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
         ('"quota_group","tls","allowed_definitions"],"additionalProperties":false})j";',
@@ -478,6 +489,106 @@ MUTANTS = [
     ("114-mcp-list-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
         ('"quota_group","tls","allowed_definitions"],"additionalProperties":false}},"total"',
          '"quota_group","allowed_definitions"],"additionalProperties":false}},"total"')]),
+    # -- our client certificate (a connection's `tls.client_cert_pem` and `tls.client_key`). Each
+    # comment names the test case that kills the mutant (test_outbound_connection_admin.cpp, _routes.cpp
+    # and test_mcp_tools_outbound.cpp).
+    # "connection body: a client certificate and its key name are read, both or neither"
+    ("120-client-chain-not-canonicalised", "outbound_connection_admin.cpp", [
+        ("            settings.client_cert_pem = std::move(*canonical);", "            settings.client_cert_pem = *pem;")]),
+    # "connection body: a bad client certificate or key name is refused with fixed text", the rows
+    # that send one member without the other
+    ("121-client-half-a-pair-accepted", "outbound_connection_admin.cpp", [
+        ("    if (settings.client_cert_pem.empty() != settings.client_key.empty())\n",
+         "    if (false && settings.client_cert_pem.empty() != settings.client_key.empty())\n")]),
+    # same case, the rows that name a key that is not a key name
+    ("122-client-key-name-not-judged", "outbound_connection_admin.cpp", [
+        ("        if (!key->empty() && !is_client_key_name(*key))\n", "        if (false)\n")]),
+    # same case, the rows that paste a private key where the certificate goes
+    # "client identity faults have fixed text that says which, and names no path"
+    ("123-identity-fault-text-swapped", "outbound_connection_admin.cpp", [
+        ("    return fault == ClientIdentityFault::CertificateExpired\n", "    return fault != ClientIdentityFault::CertificateExpired\n")]),
+    # "refusal_of: the client key errors are named, and each has its answer"
+    # "connection_view: the client certificate is shown whole, its key by name only"
+    ("124-view-hides-the-client-certificate-facts", "outbound_connection_admin.cpp", [
+        ('                {"client_certificate",\n                 client ? json{{"sha256", client->sha256},\n'
+         '                               {"not_before", client->not_before},\n'
+         '                               {"not_after", client->not_after}}\n'
+         '                        : json(nullptr)},\n',
+         '                {"client_certificate", json(nullptr)},\n')]),
+    # "connection_projection: a client certificate is a flag and an end time only", and "outbound
+    # tools: a client certificate is a flag and an end time, never its text or key name"
+    ("125-projection-shows-the-client-certificate-text", "outbound_connection_admin.cpp", [
+        ('                {"client_certificate", tls->has_client_certificate()},',
+         '                {"client_certificate", tls->has_client_certificate()},\n'
+         '                {"client_cert_pem", tls->client_cert_pem},')]),
+    ("126-projection-shows-the-key-name", "outbound_connection_admin.cpp", [
+        ('                {"client_certificate", tls->has_client_certificate()},',
+         '                {"client_certificate", tls->has_client_certificate()},\n'
+         '                {"client_key", tls->client_key},')]),
+    # "audit detail: a client certificate is named by the start of its digest, its key and its end"
+    ("127-audit-omits-the-client-certificate", "outbound_connection_admin.cpp", [
+        ("    if (tls->has_client_certificate()) {\n        const auto client = client_info(*tls);\n",
+         "    if (false) {\n        const auto client = client_info(*tls);\n")]),
+    ("128-audit-shows-the-whole-client-digest", "outbound_connection_admin.cpp", [
+        ("client->sha256.substr(0, 16)", "client->sha256")]),
+    # "connection body: a bad client certificate or key name is refused with fixed text", the rows
+    # for a certificate not allowed for client use and for a chain out of order
+    ("150-client-unusable-certificate-has-the-generic-text", "outbound_connection_admin.cpp", [
+        ('    case TlsFault::ClientCertificateUnusable:\n'
+         '        return "tls.client_cert_pem: the first certificate must be allowed for client use and hold "\n'
+         '               "an RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 "\n'
+         '               "key; no certificate that is not self-signed may be signed with SHA-1 or MD5";\n',
+         '    case TlsFault::ClientCertificateUnusable:\n        break;\n')]),
+    ("151-client-chain-order-has-the-generic-text", "outbound_connection_admin.cpp", [
+        ('    case TlsFault::ClientChainOrder:\n'
+         '        return "tls.client_cert_pem must hold the certificate first, then each certificate "\n'
+         '               "authority that issued the one before it";\n',
+         '    case TlsFault::ClientChainOrder:\n        break;\n')]),
+    # No mutant for the wipe of the parsed client text: no test can see the parsed document.
+    # "a client certificate whose key cannot be used is refused before anything is looked up or
+    # stored" (create and replace)
+    ("130-client-key-not-loaded-on-a-write", "outbound_connection_routes.cpp", [
+        ("        if (parsed->spec.tls && parsed->spec.tls->has_client_certificate() &&\n            !client_identity_loads(req, res, action, target, *parsed->spec.tls, parsed->spec.slug))\n            return std::nullopt;\n", "")]),
+    # "a client certificate is loaded once, before the host lookup and the store write..."
+    ("131-client-key-loaded-after-the-host-lookup", "outbound_connection_routes.cpp", [
+        ("        if (parsed->spec.tls && parsed->spec.tls->has_client_certificate() &&\n            !client_identity_loads(req, res, action, target, *parsed->spec.tls, parsed->spec.slug))\n            return std::nullopt;\n", ""),
+        ("               refuse_error, succeed, reread](const httplib::Request& req, httplib::Response& res) {\n"
+         "                  const auto session = write_gate(req, res, kCreate, \"new\");",
+         "               refuse_error, succeed, reread, client_identity_loads](const httplib::Request& req, httplib::Response& res) {\n"
+         "                  const auto session = write_gate(req, res, kCreate, \"new\");"),
+        ("                  const auto body = read_body(req, res, kCreate, \"new\", ob::BodyMode::Create);\n"
+         "                  if (!body || !host_admitted(req, res, kCreate, \"new\", body->spec))\n"
+         "                      return;\n",
+         "                  const auto body = read_body(req, res, kCreate, \"new\", ob::BodyMode::Create);\n"
+         "                  if (!body || !host_admitted(req, res, kCreate, \"new\", body->spec))\n"
+         "                      return;\n"
+         "                  if (body->spec.tls && body->spec.tls->has_client_certificate() &&\n"
+         "                      !client_identity_loads(req, res, kCreate, \"new\", *body->spec.tls, body->spec.slug))\n"
+         "                      return;\n")]),
+    ("132-client-key-loaded-after-the-store-write", "outbound_connection_routes.cpp", [
+        ("        if (parsed->spec.tls && parsed->spec.tls->has_client_certificate() &&\n            !client_identity_loads(req, res, action, target, *parsed->spec.tls, parsed->spec.slug))\n            return std::nullopt;\n", ""),
+        ("               refuse_error, succeed, reread](const httplib::Request& req, httplib::Response& res) {\n"
+         "                  const auto session = write_gate(req, res, kCreate, \"new\");",
+         "               refuse_error, succeed, reread, client_identity_loads](const httplib::Request& req, httplib::Response& res) {\n"
+         "                  const auto session = write_gate(req, res, kCreate, \"new\");"),
+        ("                  const auto id = std::to_string(*made);\n"
+         "                  res.set_header(\"Location\", \"/api/v1/outbound/connections/\" + id);",
+         "                  if (body->spec.tls && body->spec.tls->has_client_certificate() &&\n"
+         "                      !client_identity_loads(req, res, kCreate, \"new\", *body->spec.tls, body->spec.slug))\n"
+         "                      return;\n"
+         "                  const auto id = std::to_string(*made);\n"
+         "                  res.set_header(\"Location\", \"/api/v1/outbound/connections/\" + id);")]),
+    # "a client certificate with no key source is a 503 and stores nothing"
+    ("133-client-key-no-source-accepted", "outbound_connection_routes.cpp", [
+        ("            if (deps_.client_identities == nullptr) {\n"
+         "                refuse(req, res, action, target, \"client_key_source_unavailable\", slug, 503,\n"
+         "                       \"client keys are not available on this server\", false, false, {});\n"
+         "                return false;\n            }\n",
+         "            if (deps_.client_identities == nullptr)\n                return true;\n")]),
+    # "a client certificate whose key cannot be used is refused...", row "the certificate has expired"
+    ("134-client-key-refusal-always-says-the-key", "outbound_connection_routes.cpp", [
+        ("ob::client_identity_fault_text(identity.error()), true, false, {});",
+         "ob::client_identity_fault_text(ob::ClientIdentityFault::KeyUnavailable), true, false, {});")]),
 ]
 
 

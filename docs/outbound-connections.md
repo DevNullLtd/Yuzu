@@ -22,7 +22,7 @@ held for an operator.
 | authentication | `none`, `basic`, `bearer_static`, `api_key_header` or `oauth2_client_credentials` |
 | key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
 | OAuth settings | `oauth2_client_credentials` only, and required for it: the token endpoint (host, port, path), the client authentication style, an optional scope and optional extra form fields; see [OAuth 2.0 client credentials](#oauth-20-client-credentials) |
-| TLS settings | optional `tls` object: a CA bundle that is the only trust for this connection, key pins and a TLS version floor; see [TLS trust settings](#tls-trust-settings) |
+| TLS settings | optional `tls` object: a CA bundle that is the only trust for this connection, key pins, a TLS version floor, and a client certificate with the name of its key file; see [TLS trust settings](#tls-trust-settings) |
 | staged credential | optional, write-only, never returned: a second sealed credential that waits for a promote (see [Credential rotation](#credential-rotation)); the connection read shows only `has_next_credential`, `next_staged_at` and `next_revision` |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing. A definition of an imported pack cannot be named: it is refused as an unknown definition, because only the packs that ship with the server are in the catalogue that connections and sends use. `GET /api/v1/outbound/packs/{id}` lists the definition ids of a stored pack version (see [Reading the stored copies](outbound-pack-format.md#reading-the-stored-copies)) |
 | quota group | empty (the default), or `[a-z][a-z0-9_]{0,63}`; connections with the same non-empty group share one request budget and one throttle pause |
@@ -125,8 +125,8 @@ a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, to the token host, port or path of an
 OAuth connection, or to the CA bundle or the pins, needs the credential again** (a change to `none` drops the
 credential). A change
-to the allowed list alone keeps the stored one. So does a change to the TLS version floor alone, to an
-OAuth connection's scope or extra fields, and of its client authentication style to `form`; these decide
+to the allowed list alone keeps the stored one. So does a change to the TLS version floor alone, to the client
+certificate or its key name, to an OAuth connection's scope or extra fields, and of its client authentication style to `form`; these decide
 how the secret is sent and not where. A change of the client authentication style to `basic` needs the
 credential again, because `basic` takes only unreserved characters in the client id and the secret
 and the stored values are not judged against that rule without being sent.
@@ -248,7 +248,9 @@ tool for them and never handles a credential.
     row's: `409` `changed`. Nothing staged: `409` `next_missing`. A staged credential that does not open, is
     sealed for another destination, CA bundle or set of pins than the row names, fails the write rules or cannot be sent under the
     client authentication style: `409` `next_unusable`, one answer for every cause, as for a promote, with no
-    call made and no part of the minute used. The store is asked before the body is read, as for the other credential routes. A server that is stopping, an unavailable store or a lost
+    call made and no part of the minute used. A connection whose token endpoint is at its own host and port and which names a
+    client certificate loads its key and certificate before the call: a key that cannot be used or a certificate that is out of date
+    answers `409` `client_key_unavailable` or `client_certificate_expired`, and nobody is contacted. The store is asked before the body is read, as for the other credential routes. A server that is stopping, an unavailable store or a lost
     `attempted` audit row: `503` and no call.
   - **The answer of a test that ran** is always `200`, whatever the token endpoint said. `data` holds
     `id`, `revision` and `next_revision` (the numbers that were tested), `result` and `status_class`, and
@@ -309,7 +311,7 @@ tool for them and never handles a credential.
   credential another administrator has staged since. A change
   of host, port, path prefix, scheme, key header, token endpoint, CA bundle or pins, or of `client_auth` to `basic`,
   needs the credential again ([Credentials](#credentials)), so it takes the discarding form. A change
-  to the allowed list, the quota group, the TLS version floor alone, an OAuth scope or extra fields, or a move of `client_auth` to
+  to the allowed list, the quota group, the TLS version floor alone, the client certificate or its key name, an OAuth scope or extra fields, or a move of `client_auth` to
   `form` keeps the staged credential.
 - **No MCP tool and no approval.** Stage, promote, discard and test need `OutboundConnection:Write` and a
   fresh MFA proof on a session with an enrolled factor, as every connection write does; an API
@@ -512,10 +514,10 @@ Design limits:
 ## TLS trust settings
 
 A connection can carry a `tls` object that sets which certificate authorities the server trusts, which
-server keys it accepts and the lowest TLS version it speaks, for that connection. It works with every
-authentication scheme, `none` included. A connection without it uses the operating system's trust store,
-accepts any server key and speaks TLS 1.2 or higher. Pins and the version floor only narrow what is
-accepted. A CA bundle **replaces** the trust store for the connection: a server that the store would
+server keys it accepts, the lowest TLS version it speaks and the client certificate it presents, for that
+connection. It works with every authentication scheme, `none` included. A connection without it uses the
+operating system's trust store, accepts any server key, speaks TLS 1.2 or higher and presents no client
+certificate. Pins and the version floor only narrow what is accepted. A CA bundle **replaces** the trust store for the connection: a server that the store would
 refuse is accepted when the bundle trusts it, so give a connection the narrowest bundle that holds the
 vendor's root. No setting allows a version below TLS 1.2. The destination rules above hold whatever the
 settings say: only publicly addressed destinations are admitted, so a bundle is for a vendor at a public
@@ -527,12 +529,14 @@ unreachable.
 | `ca_pem` | optional. PEM text of the certificate authorities this connection trusts: only certificate blocks, each one a certificate authority, at most 24 KiB and 12 certificates. Anything else is refused: other text between or after the blocks, another kind of PEM block (a private key, for one), a certificate with bytes after its DER. White space around the blocks is accepted. A refusal does not repeat the text. It is stored and returned in canonical form: the same certificates in the same order, one block each, nothing between them. Expiry is not judged when it is written; a send judges it |
 | `spki_pins` | optional. At most 8 pins, each the Base64 text of the SHA-256 of the server certificate's DER SubjectPublicKeyInfo: 44 characters ending in one `=`, in the one canonical spelling. No repeats. They are stored and returned sorted |
 | `min_version` | optional, `"1.2"` (the default) or `"1.3"`: the lowest TLS version a send accepts |
+| `client_cert_pem` | optional, and set together with `client_key` or not at all. PEM text of our own certificate for this vendor, then its intermediates, ours first: only certificate blocks, at most 4 certificates and 12 KiB. The first one must be allowed for client use and hold an RSA key of at least 2048 bits, an EC key on P-256, P-384 or P-521, or an Ed25519 key. Each later one must be a certificate authority and must have issued the one before it. Anything else is refused: other text between or after the blocks, another kind of PEM block (a private key, for one, which is refused without being repeated), a certificate with bytes after its DER. It is stored and returned in canonical form, as the bundle is. The text rules do not judge dates: see [the client certificate and key file](#client-certificate-and-key-file) |
+| `client_key` | optional, and set together with `client_cert_pem` or not at all. The **name** of a key file on the server: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit. Never a path and never the key itself |
 
-Every member is optional and at least one must differ from its default (no bundle, no pins, `"1.2"`);
+Every member is optional and at least one must differ from its default (no bundle, no pins, `"1.2"`, no client certificate);
 an object that sets nothing (`{}`, or only the default floor) is refused `400` `bad_tls`. No settings is
 `tls` left out on a create, or `"tls": null`. Unknown keys inside `tls` are refused. A fault in the
-members is `400` `bad_body` with fixed text that names the member and the rule and never repeats a
-value.
+members, or one of `client_cert_pem` and `client_key` without the other, is refused `400` with fixed text
+that names the member and the rule and never repeats a value.
 
 **What a send does with them.**
 
@@ -548,6 +552,13 @@ value.
   new key needs the new pin.
 - **The floor.** A server that cannot speak the floor's version is refused. `"1.3"` refuses a TLS 1.2
   server.
+- **The client certificate is offered, not trusted.** The certificate, its intermediates and the key are
+  always put on the connection. The vendor receives the certificate only when it asks for one and accepts its
+  key type and signature type; then the connection proves it holds the key. A vendor that does not ask, or
+  that accepts neither, gets the request without a client certificate, and nothing in Yuzu reports that. A
+  request is never sent when the identity could not be put on the connection. The
+  vendor's own certificate is judged by the bundle, the host name and the pins: our certificate changes
+  nothing about who is trusted.
 - **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, and a
   server below the floor, end the attempt before any byte of the request is written (the vendor sees the
   start of the handshake, never the request or its credential). Settings that cannot be applied, for
@@ -561,6 +572,8 @@ value.
   fixed warning with the connection's host for each address tried, and settings that cannot be applied log one; no certificate text, pin or error text is logged. For what to do, see [the operator
   runbook](outbound-runbook.md#a-vendors-certificate-is-refused).
 - **Only `https` is used,** so the settings apply to every send.
+- **Our key or certificate cannot be used: held, not sent.** See [the client certificate and key
+  file](#client-certificate-and-key-file).
 
 **The credential is bound to the bundle and the pins.** When a connection holds a bundle or a pin, the
 sealed credential also holds a digest of both, so a row whose bundle or pins differ from the sealed ones
@@ -587,23 +600,30 @@ out. The refusal is made before the replace is tried against the store, and only
 
 | Token host and port | Settings used for the token call |
 |---|---|
-| the connection's host and port | all of them: bundle, pins and floor |
-| any other host or port | the floor only; the operating system's trust store, no pin. Nothing at all when the floor is the default |
+| the connection's host and port | all of them: bundle, pins, floor and client certificate |
+| any other host or port | the floor only; the operating system's trust store, no pin, no client certificate. Nothing at all when the floor is the default |
 
 The cached token is dropped when any TLS setting of the connection changes (they are part of the
 connection's fingerprint), and the [test of a staged
 credential](#credential-rotation) uses the same table on the connection it read.
 
 **What a read shows.** The settings are public data: they are not a secret, and the REST read returns
-them in full. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version}`, where
-`ca_certificates` lists, for each certificate of the bundle, its `sha256` (lower-case hex of the DER
-certificate) and `not_after` (seconds since the epoch). The MCP read projection shows `tls` as `null`, or
-`{custom_ca, spki_pins, min_version}` with `custom_ca` a boolean and `spki_pins` a count: no certificate and
-no pin. `ca_certificates` is read-only: a `tls` sent back with it is refused `400` `bad_body`, so leave it
-out of a replace. The audit detail of a create, replace, delete, pause or resume carries `tls=none`, or
+them in full. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version, client_cert_pem,
+client_certificate, client_key}`, where `ca_certificates` lists, for each certificate of the bundle, its
+`sha256` (lower-case hex of the DER certificate) and `not_after` (seconds since the epoch); `client_cert_pem`
+is our chain as stored (empty when none); `client_certificate` is `null` or `{sha256, not_before, not_after}`
+for our own certificate, the first of the chain, with the same forms; and `client_key` is the key's name (empty
+when none). The MCP read projection shows `tls` as `null`, or `{custom_ca, spki_pins, min_version,
+client_certificate, client_certificate_not_after}` with `custom_ca` a boolean, `spki_pins` a count,
+`client_certificate` a boolean and `client_certificate_not_after` an integer or `null`: no certificate, no pin
+and no key name. `ca_certificates` and `client_certificate` are read-only: a `tls` sent back with either is
+refused `400` `bad_body`, so leave both out of a replace. The audit detail of a create, replace, delete, pause or resume carries `tls=none`, or
 `tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>` (`trust:unknown`
-when the digest cannot be computed), after the authentication fields and before `credential=`; a
-replace that changes it adds the value before the replace as `tls_before=...`; no certificate text and no pin is audited.
+when the digest cannot be computed), after the authentication fields and before `credential=`. When the
+settings name a client certificate, the word also carries
+`client_cert:<first 16 hex digits of its SHA-256>,client_key:<name>,client_cert_not_after:<seconds since the epoch>`;
+the `trust:` digest does not cover them. A
+replace that changes the settings adds the value before the replace as `tls_before=...`; no certificate text and no pin is audited.
 
 **How to make a pin.** Take the server's own certificate, then hash its public key:
 
@@ -641,7 +661,155 @@ connection first. Before the credential is sent again, check the bundle and the 
 form the store writes fails the connection's read and, with it, every list and health read until it is repaired
 in the database ([the runbook](outbound-runbook.md#a-connections-tls-settings-cannot-be-read)).
 
-Known limits:
+### Client certificate and key file
+
+Some vendors accept a request only from a client that proves who it is with a certificate. `client_cert_pem`
+holds our certificate for the vendor and `client_key` the name of the file that holds its private key. The
+database holds the certificate and the name; it never holds the key, and no route, read, log line, audit row,
+metric or error carries the key, its path or the TLS library's error text. A log line or a reply may carry the
+key's name and the certificate's SHA-256 and dates.
+
+**The key folder.** The key files are in the folder `outbound-client-keys` inside the server's CA folder
+(`--ca-dir`; the default CA folder when the flag is not given), one file per key, named `<client_key>.key`. This folder is not the CA folder itself, which holds
+the CA root key and the keys that encrypt the stored secrets: a connection can name only a file in this one.
+
+- **You put the files there.** Yuzu never creates the folder, and never writes, copies or deletes a file in
+  it. Deleting a connection leaves its key file where it is.
+- **Put the folder on local disk.** A read that a stalled disk or network share does not answer is given up
+  after 5 seconds, and the requests that need the key are held until the folder answers.
+- **Every server that can send needs the file,** under the same name. Only the server that leads sends (the
+  gauge `yuzu_server_leader_is_leader` is 1 on it). If the leader lacks the file, every request of that
+  connection is held. If another server lacks it, that shows when that server takes over. A create or a
+  replace is checked only on the server that answered it, so it says nothing about the other servers or about
+  the leader.
+- **The folder is in the CA folder's backup,** not in a database dump. A key file that you removed may
+  be in a backup of the CA folder.
+
+**What is checked each time a key is read.** The checks are made on the folder and on the opened file, not on
+a path that could change between a check and the read:
+
+| Checked | Rule |
+|---|---|
+| The folder | opened without following a link (links higher in the `--ca-dir` path are not checked); owned by the account the server runs as or by root; no write permission for group or others; the server's account can list it and enter it (for example mode `0755` when root owns it) |
+| The file | opened without following a link; a regular file; owned by the account the server runs as; no permission for group or others (mode `0600` or `0400` is usual); exactly one hard link; from 1 byte to 1 MiB |
+| The content | one PEM private key with no passphrase, of a type listed above, whose public key is the one in the first certificate of `client_cert_pem` |
+
+A link as the folder or as the file, a hard link, a file that is group-readable, owned by another account or in a folder others can write
+to is refused, and nothing is read from it. A folder that the server's account cannot list and enter is refused as
+unreadable, though it passes the other checks. A key with a passphrase is refused, and Yuzu never asks for the
+passphrase. Some container secret mounts present a file that fails these rules (a link, a group-readable
+mode, another owner): copy the file to a regular file with the right owner and mode in the folder. A backup
+made with hard links (`cp -al`) gives the key file a second link, and the file is then refused as unsafe
+until the extra link is removed. The commands to set the owner and mode are in the [user
+manual](user-manual/outbound-connections.md#client-certificate-and-key-file).
+
+**When a key is read.** A write that names a client certificate reads the key once. After that the key is read
+for every attempt that uses it: a send, the automatic check of an unclear class C send, the duplicate look of
+a delivered request, a call to a token endpoint at the connection's own host and port, and a test of a staged
+credential for such an endpoint. Nothing is cached, so a corrected file is used by the next attempt and no
+restart is needed. The key is read into a wiping buffer, parsed, used for that one attempt and freed after it.
+Copies that the TLS library makes while it works are not wiped by Yuzu.
+
+The read is bounded. It runs on a worker thread that the caller waits for, for at most 5 seconds, and only one
+read of the key folder is outstanding at a time on a server. While a read is stalled, every connection with a
+client certificate is held until it returns; connections without one are not affected. A read that does not answer in time ends that load with the
+cause `timeout`, and while it has not returned every other load is refused at once with the same cause, so a
+queue of requests for one key does not hold the sender's workers. A result that arrives late is wiped and
+dropped, and the next load works as soon as the read returns. Nothing waits for the worker when the server
+stops.
+
+**What a write checks.** A create or a replace whose settings name a client certificate loads the key and the
+certificate once, on the server that takes the call, before anything is stored and before the host is looked
+up. The certificate's dates are judged first, before the file is opened, then the file, then the pair is put
+on a scratch TLS context to see that the TLS library will use it. A failure is `400`
+`bad_client_key` with fixed text that says either that the certificate is out of date (it has expired or is not
+yet valid) or that "the client key cannot be used: it is missing, unsafe, protected by a passphrase, not a
+supported key, not the key of the certificate, not usable by the TLS library with this certificate, or not read
+in time". A pair the TLS library will not use is, for one, a chain with an intermediate whose RSA key is under
+2048 bits. A key that is too large or cannot be read is reported with the same key text. A
+certificate that is not allowed for client use, or whose key type is not supported, is refused earlier, by the
+rules for the text, as `400` `bad_body`; so is a chain in which a certificate that is not self-signed carries a
+SHA-1 or MD5 signature, and the refusal names `tls.client_cert_pem`. A missing folder is `bad_client_key` like a missing file. Nothing is
+stored. The check is made on the server that answered the call only.
+
+Every replace whose settings name a client certificate makes this check, so an expired certificate blocks an
+unrelated edit of the connection until the pair is replaced. Pause, resume and delete do not check it and work.
+A stored certificate chain that the write rules refuse does not
+make the connection unreadable: it is listed and described, and its requests are held as
+`client_key_unavailable` while every other connection goes on.
+
+**What a send does with an unusable key or certificate.** After the credential step and before the audit row
+that announces a send, the sender loads the key and the certificate for the attempt, and the same holds for the
+check and the look. If it cannot, a request that is sent for the first time or tried again is held for 60
+seconds, as for any other hold, and tried again until it is delivered or expires. Nothing went out and no
+`attempt` row is written, so there is nothing to resolve.
+
+A request that was already unclear is different. Its automatic check of a class C send is held instead: the
+request stays `needs_resolution`, its earlier send may have taken effect, and the check is tried again every
+60 seconds. When the check's deadline passes the request ends `probe_timed_out` and an operator decides, as in
+[a request waits for its check](outbound-runbook.md#a-request-waits-for-its-check). The duplicate look of a
+delivered request is put off by at least 15 minutes, not 60 seconds, and the request stays `delivered`.
+
+| Hold | Cause | Clears when |
+|---|---|---|
+| `client_key_unavailable` | the key file is missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or does not match the certificate; or the file was not read within 5 seconds (`timeout`); or the TLS library will not use the pair (`unusable`); or a stored certificate chain is one that the write rules refuse (`unsupported`) | the file is put right on this server, or the connection is given a pair that loads: the next attempt reads it again |
+| `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. Judged before the file is opened | a replace gives the connection a certificate that is valid |
+
+Only the server that leads sends, so these holds are made on the leader. The server log has one warning for
+each failed load, with the key's name and one cause word: `missing`, `unsafe`, `too_large`, `unreadable`,
+`not_a_key`, `mismatch`, `unsupported`, `expired`, `timeout` or `unusable`.
+
+The two holds are counted and audited as the other holds are
+([metrics](user-manual/metrics.md), [audit](user-manual/audit-log.md)): the counter
+`yuzu_server_outbound_authorization_refused_total` has the reasons `client_key_unavailable` and
+`client_certificate_expired`, and the held row of `outbound.request.authorization_revoked` is written at most
+once per connection and reason every 5 minutes. The alert `YuzuOutboundClientKeyHeld` fires while either
+counter rises ([runbook](outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused)). A token call that cannot load the key (the connection is
+`oauth2_client_credentials` and its token endpoint is at the connection's host and port) gives the same two
+holds, and writes no `outbound.request.token_fetch` row and sets no wait for the connection.
+
+**When the vendor refuses our certificate.** The result depends on the TLS version of the connection and on
+whether the request only reads.
+
+- **TLS 1.2.** A vendor that asks for the certificate during the first handshake refuses before any request
+  byte is written, and a mutation is "not sent": `retry_wait` with the reason `not_sent`, as for any refusal
+  in this section. A vendor that asks later, by renegotiating, can refuse after the request was written, and
+  that send is unclear: the result is the same as under TLS 1.3 below.
+- **TLS 1.3.** The vendor's refusal arrives after our side of the handshake has finished, by which time the
+  request may have been written. Yuzu cannot say that a mutation was not sent, so the result is unclear: it
+  goes to `needs_resolution` with the reason `ambiguous_send`. A class C request has its check, as for any
+  unclear send; any other request waits for an operator ([what a result
+  does](outbound-sender.md#what-a-result-does)). Nothing is sent again by Yuzu.
+- **A request that only reads** goes to `retry_wait` with the reason `read_failed` under both versions and is
+  tried again.
+
+Both sides use the highest version they share, so a vendor that speaks TLS 1.3 is spoken to in TLS 1.3, and a
+connection whose `min_version` is `"1.3"` always is. The checks before a send (the dates, the key file, the
+match with the certificate, the use of the pair by the TLS library) remove the common causes of a refusal; a
+certificate that the vendor does not know, or has withdrawn, remains one.
+
+**What a wrong server can learn.** The TLS library checks the vendor's certificate after the handshake, so a
+server that is not the vendor, and is refused for that, can see our client certificate first. It never sees
+the key or any byte of the request. Under TLS 1.2 our certificate also crosses the network unencrypted, so a
+party on the path can read it; under TLS 1.3 it is encrypted, and `min_version` `"1.3"` keeps a connection
+off TLS 1.2. A signature made in a handshake is good for that one connection only, so
+naming a wrong host on a connection does not give the key away.
+
+**Who can read the key.** Anyone who is root on the server, or who is the account the server runs as, can read
+the file. Anyone who may write connections (`OutboundConnection:Write`) can point a connection at any key file
+in this folder by its name, but cannot read it. A write that names a key tells its writer only whether the
+name works with the certificate they gave. Even so, a writer can make a connection use any key in the folder,
+so treat the right to write connections as the right to use every key there, and give each vendor its own key.
+On a connection with the scheme `none` the certificate is the only proof of who we are, so a writer can
+create such a connection, copy it or change its host without entering a secret.
+
+**What is and is not bound to the credential.** The sealed credential is not bound to the client certificate
+or the key name: they decide what the connection shows to the vendor, not who receives the credential, so a
+change of them keeps the stored credential and a staged one, and a cached OAuth token is dropped. With no
+bundle and no pin, a connection seals its credential as one without settings does, so an edit made directly in
+the database to the certificate or the key name is not detected on any scheme.
+
+Known limits of the TLS settings:
 
 - Revocation (CRL, OCSP) is not checked. A pin is of the server's own key and is no substitute: a revoked
   certificate with the pinned key is accepted.
@@ -652,9 +820,16 @@ Known limits:
 - A server that the bundle trusts and that holds a matching key is trusted, whatever else it is. A bundle
   that holds a broad root widens the set of servers that can pass; give a connection the narrowest
   bundle that holds the vendor's root.
-- No client certificate is sent.
-- The bundle and the pins apply to the connection's host and, for OAuth, to a token endpoint at the same
-  host and port. A token endpoint at another host or port gets the floor only.
+- Nothing warns before our client certificate expires (no metric, alert or log line): the read shows the dates
+  of our own certificate (`client_certificate.not_after`), and once it is past, every send is held as
+  `client_certificate_expired` until the connection is replaced, and the alert `YuzuOutboundClientKeyHeld`
+  fires. Read it on a schedule. Only our own
+  certificate's dates are judged: an intermediate that expires is not noticed by Yuzu, and the vendor may refuse it.
+- Hardware keys are not supported: the key is a file. Keys cannot be sent over the API, and Yuzu makes no
+  certificate signing request.
+- The bundle, the pins and the client certificate apply to the connection's host and, for OAuth, to a token
+  endpoint at the same host and port. A token endpoint at another host or port gets the floor only, so one
+  that needs a client certificate cannot be used from another host or port.
 
 ## Start-up and observability
 
