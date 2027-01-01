@@ -2371,22 +2371,26 @@ TEST_CASE("file_search volumes: a root below nested refused volumes on the Data 
     }
 }
 
-TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for has its own row",
+TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for is a gap where it is listed",
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";
     Mounts m = boot_container();
     m.add("/mnt/share", "smbfs", "9:8", "/", "//host/share").add("/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan p = build_plan(with_firmlinks(m, kLinks), "/", Os::macos);
     REQUIRE(p.valid);
-    // /mnt is on no firmlink: the Data volume's mnt/share may be its own directory, and it is not searched
-    CHECK(reason_at(p, data + "/mnt/share") == fsr::Reason::network_mount);
+    // /mnt is on no firmlink: the Data volume's mnt/share may be its own directory, and it is not searched. The walk
+    // names it where it lists it, so the plan states no row for a spelling that may name nothing
+    CHECK(refused_at(p, data + "/mnt/share") == nullptr);
+    CHECK(std::ranges::count(unit_at(p, data).respelled, data + "/mnt/share") == 1);
     CHECK(refused_at(p, data + "/Users/jsmith/share") == nullptr); // one directory with /Users/jsmith/share, which has its row
+    CHECK(std::ranges::count(unit_at(p, data).respelled, data + "/Users/jsmith/share") == 0);
     // a share listed outside the root: the root-relative spelling the root unit skips is named
     Mounts listed = boot_container();
     listed.add(data + "/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan users = build_plan(with_firmlinks(listed, kLinks), "/Users", Os::macos);
     REQUIRE(users.valid);
-    CHECK(reason_at(users, "/Users/jsmith/share") == fsr::Reason::network_mount);
+    CHECK(refused_at(users, "/Users/jsmith/share") == nullptr);
+    CHECK(std::ranges::count(unit_at(users, "/").respelled, "/Users/jsmith/share") == 1);
 }
 
 #if !defined(_WIN32)

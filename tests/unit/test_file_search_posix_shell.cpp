@@ -932,6 +932,39 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
 }
 
 #if defined(__APPLE__)
+TEST_CASE("file_search posix: a share's Data spelling is named only where it is listed, and never read",
+          "[file_search][file_search_shell][firmlinks]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
+    const std::string data = "/System/Volumes/Data";
+    for (const bool listed : {true, false}) {
+        CAPTURE(listed);
+        const std::string name = listed ? "/share" : "/gone";
+        if (listed)
+            fs::create_directories(top + name + "/inner");
+        yuzu::file_search_test::Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
+            .add(top + name, "nfs4", "0:9", "/", "nas:/x");
+        const VolumePlan plan = build_plan(m.table(), data + top, Os::macos);
+        REQUIRE(plan.units.size() == 1);
+        const Unit& unit = plan.units[0];
+        const std::string other = data + top + name;
+        CHECK(std::ranges::none_of(plan.refused, [&](const auto& r) { return r.mount_point == other; }));
+        std::vector<std::string> log;
+        auto leg = fsw::make_search_leg(
+            unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled);
+        const auto listing = leg.ops.list(unit.walk_root, 100);
+        REQUIRE_FALSE(listing.error);
+        const auto named = std::ranges::count_if(
+            listing.entries, [](const auto& e) { return e.gap == fsr::GapCause::network_mount; });
+        CHECK(named == (listed ? 1 : 0));
+        CHECK(leg.ops.list(other, 100).error);
+        CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == other || p.starts_with(other + "/"); }));
+    }
+}
+
 TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never opens a refused mount's Data spelling",
           "[file_search][file_search_shell][firmlinks]") {
     yuzu::test::TempDir tmp;

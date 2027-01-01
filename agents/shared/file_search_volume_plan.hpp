@@ -885,9 +885,9 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
             u.prune.push_back(n.path);
             u.network.push_back(n.path);
             // The other spelling can be a local directory of its own (a share at /mnt/x and the Data volume's mnt/x),
-            // so the tree that skips it says so (a Data spelling is in the Data volume's tree alone), unless the share's
-            // own row already stands for both: always for a root-relative spelling, for a Data one only through a
-            // verified firmlink.
+            // so the walk names it as a gap where it lists it (a Data spelling is in the Data volume's tree alone), and
+            // a spelling that names nothing leaves no row. Not where the share's own row already stands for both: always
+            // for a root-relative spelling, for a Data one only through a verified firmlink.
             const std::string listed{yuzu::shared::detail::without_trailing_separators(n.mount->mount_point)};
             if (!n.alias || (in(listed, "/System/Volumes") && !in(listed, detail::kMacosDataVolume)) ||
                 (in(n.path, detail::kMacosDataVolume) && !in(u.walk_root, detail::kMacosDataVolume)) ||
@@ -897,7 +897,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 (by_point.contains(listed) &&
                  (!in(n.path, detail::kMacosDataVolume) || on_firmlink(listed))))
                 continue;
-            refused.push_back({n.path, n.mount->fstype.substr(0, kMaxFstypeBytes), Reason::network_mount});
+            u.respelled.push_back(e == containing ? detail::respelled_below(n.path, u.walk_root) : n.path);
         }
         const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
         if (data_unit && root == "/" && has_verified_firmlinks) {
