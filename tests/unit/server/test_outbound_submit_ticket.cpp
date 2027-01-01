@@ -646,6 +646,13 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
     REQUIRE(row != nullptr);
     CHECK(row->securable == "OutboundRequest");
     CHECK(row->operation == "Execute");
+    // A batch ticket has a row of its own: without it, anyone who may approve anything could
+    // approve a batch.
+    const auto* batch = ob::approver_permission_for("mcp.submit_outbound_request_batch");
+    REQUIRE(batch != nullptr);
+    CHECK(batch->securable == "OutboundRequest");
+    CHECK(batch->operation == "Execute");
+    CHECK(ob::approver_permission_for("submit_outbound_request_batch") == nullptr);
     CHECK(ob::approver_permission_for("mcp.execute_instruction") == nullptr);
     CHECK(ob::approver_permission_for("submit_outbound_request") == nullptr);
     CHECK(ob::approver_permission_for("") == nullptr);
@@ -675,7 +682,7 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
         CHECK(text.find("second administrator") != std::string_view::npos);
         CHECK(text.find("MFA") != std::string_view::npos);
     }
-    CHECK(std::size(ob::kApproverPermissions) == 7);
+    CHECK(std::size(ob::kApproverPermissions) == 8);
 }
 
 TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",
@@ -693,4 +700,45 @@ TEST_CASE("submit ticket: the MCP lifetime cap is the day the schema states",
     CHECK(ob::kMcpMaxTtl == 86400s);
     const json schema = json::parse(ob::kMcpSubmitOutputSchema);
     CHECK(schema["required"] == json::array({"request_id", "state", "existing"}));
+}
+
+TEST_CASE("submit ticket: the subject text folds a name to one line of ASCII and cuts a long one",
+          "[outbound_submit_ticket]") {
+    CHECK(ob::fold_for_subject("plain-name", 48) == "plain-name");
+    CHECK(ob::fold_for_subject("a\nb\tc\x01"
+                               "d\x7f",
+                               48) == "a_b_c_d_");
+    // Each byte outside ASCII is folded alone, so the text is valid UTF-8 whatever was typed.
+    CHECK(ob::fold_for_subject("caf\xc3\xa9", 48) == "caf__");
+    CHECK(ob::fold_for_subject(std::string(10, 'x'), 10) == std::string(10, 'x'));
+    CHECK(ob::fold_for_subject(std::string(11, 'x'), 10) == std::string(10, 'x') + "...");
+    CHECK(ob::fold_for_subject("", 10).empty());
+}
+
+TEST_CASE("submit ticket: a refused request or refused arguments answer as the gate does",
+          "[outbound_submit_ticket]") {
+    const auto key = ob::refusal_for(ob::RequestError::KeyConflict);
+    CHECK(key.code == ob::GateCode::InvalidParams);
+    CHECK(key.caller_fault);
+    CHECK(key.reason == "key_conflict");
+    CHECK(key.retry_after_ms == -1);
+    CHECK_FALSE(key.remediation.empty());
+
+    const auto full = ob::refusal_for(ob::RequestError::QueueFull);
+    CHECK(full.code == ob::GateCode::Internal);
+    CHECK_FALSE(full.caller_fault);
+    CHECK(full.retry_after_ms == 30000);
+
+    const auto lost = ob::refusal_for(ob::RequestError::OutcomeUnknown);
+    CHECK(lost.code == ob::GateCode::Internal);
+    CHECK(lost.retry_after_ms == -1);
+
+    const auto fault =
+        ob::refusal_for(ob::ArgumentFault{"bad_ttl", "ttl_seconds must be at least 1"});
+    CHECK(fault.code == ob::GateCode::InvalidParams);
+    CHECK(fault.caller_fault);
+    CHECK(fault.reason == "bad_ttl");
+    CHECK(fault.message == "ttl_seconds must be at least 1");
+    CHECK(fault.remediation.find("no approval was created or consumed") != std::string::npos);
+    CHECK(fault.retry_after_ms == -1);
 }

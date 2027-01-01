@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated, machine SID redacted) · leg-hash 436e4c91b199
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated, machine SID redacted) · leg-hash 3c14fcd9c78a
 == action=discover where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
 coverage|win:LocalMachine\My|machine|complete|-|objects=0
 coverage|win:LocalMachine\Root|machine|complete|-|objects=0

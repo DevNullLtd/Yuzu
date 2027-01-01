@@ -4,6 +4,9 @@
  * Finds the certificates of a device and removes one of them.
  *
  * Actions:
+ *   "login_keychain" — macOS: the certificates of the login keychain of the account the action runs as, read in process
+ *               (certificates_login_keychain.hpp) with `discover`'s rows, filters and cursor; declared for a user's
+ *               session, which is where it runs.
  *   "discover" — Every certificate in the OS stores of the device and, on Linux, in the UEFI Secure Boot and MOK
  *               variables, with every decoded data point, as typed pipe-delimited rows (certificates_discover.hpp,
  *               certificates_firmware.hpp; ADR-3010).
@@ -28,11 +31,9 @@
  *   Linux   — PEM files in the system trust directories parsed in-process via libcrypto (cert_x509.hpp) -- no
  *             subprocess; delete removes a file through confined_fs.
  *   macOS   — System.keychain / SystemRootCertificates.keychain read via a bounded, in-process SecItem query in
- *             agent-core (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER parse backs the result); the login
- *             keychain reads via a `security find-certificate` subprocess routed through the per-user launchd/Aqua
- *             session, as a pre-split argv through the bounded runner (rung 2, #3406 -- see
- *             build_login_keychain_read_argv()); delete runs one `security delete-certificate` argv through the
- *             same runner.
+ *             agent-core (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER parse backs the result); the
+ *             signed-in user's login keychain is read the same way by `login_keychain`, in that user's session;
+ *             delete runs one `security delete-certificate` argv through the bounded runner.
  */
 
 #include <yuzu/plugin.hpp>
@@ -42,9 +43,7 @@
 #include <spdlog/spdlog.h> // degraded-subprocess WARN (SRE S1 observability)
 
 #include <array>
-#include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -67,19 +66,11 @@
 #endif
 
 #ifdef __APPLE__
-// geteuid() -- privilege detection for the store-read sudo hop (the same
-// root-or-sudo idiom as agents/shared/sudo_argv.hpp). macos_console_user.hpp declares
-// `namespace yuzu::macos`, and subprocess_runner.hpp declares
-// `namespace yuzu::agent` -- ALL THREE headers below MUST be included
-// here, at global scope, before the anonymous namespace below opens:
-// including them inside `namespace { ... }` would nest `yuzu::macos`/
-// `yuzu::agent` under `(anonymous namespace)::yuzu`, shadowing the global
-// `::yuzu` namespace (from <yuzu/plugin.hpp> above) for every unqualified
-// `yuzu::` lookup in this file.
-#include <sys/stat.h>
-#include <unistd.h>
-#include <yuzu/agent/passwd_lookup.hpp>    // bounded passwd resolution -- replaces the shell's `~username` expansion (#3406)
-#include <macos_console_user.hpp>          // shared console-user + store/keychain mapping (#2277)
+// subprocess_runner.hpp declares `namespace yuzu::agent`, so it MUST be included
+// here, at global scope, before the anonymous namespace below opens: including it
+// inside `namespace { ... }` would nest `yuzu::agent` under
+// `(anonymous namespace)::yuzu`, shadowing the global `::yuzu` namespace (from
+// <yuzu/plugin.hpp> above) for every unqualified `yuzu::` lookup in this file.
 #include <macos_dataless_off.hpp>          // the walk never downloads a dataless file: off for the thread, for one slice
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (BR-03)
 #endif
@@ -93,6 +84,7 @@
 #include "certificates_discover.hpp"
 #include "certificates_governor.hpp" // the one admission rule: the action family's slot, then the device load
 #include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
+#include "certificates_login_keychain.hpp" // the `login_keychain` action: its limits, its plan and its carry
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
@@ -120,25 +112,16 @@ namespace {
 // ── Bounded-execution bounds (BR-03) ────────────────────────────────────────
 //
 // Each call below takes its own deadline, clamped to what is left of the action's budget.
-constexpr std::chrono::milliseconds kCertParseDeadline{5000};     // one `stat` of the console device (local -- no network)
-// The console user's passwd lookup. Deliberately its OWN constant rather than
-// borrowing kCertParseDeadline: that one is documented "no network", whereas
-// this budget covers a Directory Services round trip that on a domain-joined
-// Mac may leave the host entirely (#3406). Same 5s value today, but the two
-// are tuned against different failure modes and must move independently -- a
-// WAN-latent AD lookup is the case that would justify raising THIS one.
-constexpr std::chrono::milliseconds kPasswdLookupDeadline{5000};
-constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security` call on a keychain (incl. the login-keychain launchctl/sudo hop)
+constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security delete-certificate` call
 
 /**
  * Run `argv` through the bounded subprocess runner and reduce it to the
- * {output, ok, exit_code} shape the macOS call sites below read. `ok`
+ * {ok, exit_code, termination} shape the delete call below reads. `ok`
  * requires a CLEAN, COMPLETE capture: the process actually ran, was not
  * killed at its deadline, was not cut off by the runner's internal capture
  * cap, and exited 0 (BR-03's "honest sentinel on truncation/timeout").
  */
 struct CheckedCommandResult {
-    std::string output;
     bool ok = false;
     // Populated whenever the child was spawned, independent of `ok`: the
     // `delete` answer reads this directly (not `ok`).
@@ -182,7 +165,6 @@ CheckedCommandResult run_bounded_checked(const std::vector<std::string>& argv,
                                          std::string_view operation) {
     auto result = yuzu::agent::run_bounded_subprocess(argv, opts);
     CheckedCommandResult out;
-    out.output = std::move(result.output);
     out.termination = result.termination_reason;
     if (result.tool_ran)
         out.exit_code = result.exit_code;
@@ -203,235 +185,6 @@ CheckedCommandResult run_bounded_checked(const std::vector<std::string>& argv,
         spdlog::warn("certificates: {} failed: {} (termination_reason={}, exit_code={})",
                      operation, out.failure_detail, name, result.exit_code);
     }
-    return out;
-}
-
-// Test-only fault-injection seam (#4374): lets a test prove a login-keychain
-// read spawn site was REACHED or SUPPRESSED without spawning anything and
-// without reading the host's real login keychain. Read per call (never
-// cached) so one test process can point successive dispatches at different
-// fixtures. When YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE is set
-// and non-empty, returns a failed CheckedCommandResult carrying the env
-// value (truncated to 200 bytes) as failure_detail; otherwise nullopt, and
-// the caller spawns exactly as today.
-std::optional<CheckedCommandResult> injected_login_keychain_read_failure() {
-    const char* override_detail =
-        std::getenv("YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE");
-    if (override_detail == nullptr || override_detail[0] == '\0')
-        return std::nullopt;
-    CheckedCommandResult injected;
-    injected.ok = false;
-    injected.failure_detail = std::string(override_detail).substr(0, 200);
-    return injected;
-}
-
-// Whether THIS process (the agent daemon) is already root. The same
-// root-or-sudo idiom as agents/shared/sudo_argv.hpp: the shipped macOS LaunchDaemon has
-// no `UserName` key today, so it runs as root (docs/agent-privilege-model.md's
-// TL;DR) and `launchctl asuser` -- which itself requires root privileges,
-// per `man launchctl` -- already succeeds with no escalation. The target
-// least-privilege `_yuzu` account (future hardening, #1455) is NOT root, so
-// build_login_keychain_read_argv() uses this to decide whether it needs
-// to add its own outer `sudo -n` hop first. Cached: EUID can't change during
-// the agent's lifetime.
-bool caller_is_root() {
-    static const bool is_root = (geteuid() == 0);
-    return is_root;
-}
-
-/// One passwd record, reduced to the two fields this plugin needs.
-/// `home_dir` is EMPTY when the record's pw_dir is not a usable absolute
-/// path -- see ConsoleUser::home_dir for what that means to the caller.
-struct PasswdEntry {
-    std::string uid;      // pw_uid, decimal-formatted
-    std::string home_dir; // pw_dir, "" if it failed is_valid_home_dir
-};
-
-/**
- * Resolve the current console (GUI) user via subprocess. SystemConfiguration
- * IS linkable from this LaunchDaemon (see agents/shared/macos_console_user.hpp's
- * SCDynamicStoreCopyConsoleUser, already used by the users plugin) -- this
- * shells out to `stat` by deliberate choice, not because the framework is
- * unavailable: `stat -f%Su /dev/console` reports the console DEVICE owner,
- * while SCDynamicStoreCopyConsoleUser reports the Aqua SESSION owner, and the
- * two diverge under fast user switching / screen sharing -- WHICH user's login
- * keychain this plugin reads is an operator-visible behavioural contract that
- * a rung-1 promotion would need to verify separately (tracked in #2380). See
- * docs/agent-spawn-sink-manifest.md's `resolve_console_user#1` row. Returns
- * std::nullopt when there is no interactive console session (login window /
- * headless -- stat reports the "root" sentinel, see
- * yuzu::macos::is_no_console_user) OR when the resolved username/uid fails
- * the shared allowlist/numeric validation: an unsafe value is never
- * interpolated into a command, so it is treated exactly like "no console
- * user" rather than risking a later step trusting it.
- *
- * `action_deadline` is the CALLER's whole-action budget (BR-03/
- * FP-CERTS-03): this is the FIRST subprocess work any action performs, so
- * both the `stat` spawn and the bounded passwd lookup below clamp to it via
- * clamp_to_action_budget rather than the raw kCertParseDeadline constant, and
- * bail out to std::nullopt (same as "no console session") if the budget is
- * already exhausted before either can even be attempted.
- */
-/// Why console-user resolution produced no user. The distinction is
-/// load-bearing and was added by an adversarial/governance finding: collapsing
-/// "nobody is logged in" together with "the lookup degraded" made a wedged
-/// Directory Service read as an EMPTY CONSOLE, which silently dropped the
-/// login-keychain leg and presented a truncated inventory as complete. Same defect class, and the
-/// same fix shape, as the Gate-6 SRE finding recorded at
-/// discovery_plugin.cpp:346-353 (a degraded reverse-DNS lookup that looked
-/// identical to a host with no PTR record).
-enum class ConsoleUserOutcome {
-    kResolved,  ///< a console user was identified and validated
-    kNoSession, ///< definitively nobody at the console (login window / headless)
-    kDegraded,  ///< the question could not be answered -- NEVER report as "no session"
-};
-
-struct ConsoleUserResolution {
-    ConsoleUserOutcome outcome = ConsoleUserOutcome::kNoSession;
-    std::optional<yuzu::macos::ConsoleUser> user;
-    /// Operator-facing reason, set iff kDegraded. A literal, so string_view-safe.
-    std::string_view degrade_reason;
-};
-
-ConsoleUserResolution resolve_console_user(
-        std::chrono::steady_clock::time_point action_deadline) {
-    ConsoleUserResolution out;
-    auto stat_deadline = clamp_to_action_budget(action_deadline, kCertParseDeadline);
-    if (stat_deadline <= std::chrono::milliseconds::zero()) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console-user lookup skipped: action deadline exceeded";
-        return out;
-    }
-    std::string username;
-    // Test-only seam (#4374): a substitute for the `stat` spawn's OUTPUT
-    // only, never a bypass of the validation below -- read per call (never
-    // cached), so a single test process can point successive dispatches at
-    // different fixtures.
-    if (const char* override_user = std::getenv("YUZU_CERTIFICATES_CONSOLE_USER_OVERRIDE");
-        override_user != nullptr && override_user[0] != '\0') {
-        username = override_user;
-    } else {
-        // sink: certificates/resolve_console_user#1 — rung-2 runner argv;
-        // SystemConfiguration IS linkable here, deliberately not used (device-
-        // vs session-owner semantics), see manifest
-        auto stat_result = run_bounded_checked({"/usr/bin/stat", "-f%Su", "/dev/console"},
-                                               yuzu::agent::SubprocessOptions{
-                                                   .deadline = stat_deadline},
-                                               "console-user stat /dev/console");
-        if (!stat_result.ok) {
-            // The `stat` spawn itself failed/timed out -- we do not KNOW whether
-            // anyone is at the console, so we must not answer as though we do.
-            out.outcome = ConsoleUserOutcome::kDegraded;
-            out.degrade_reason = "console-user lookup failed (stat /dev/console)";
-            return out;
-        }
-        username = yuzu::macos::parse_console_user_output(stat_result.output);
-    }
-    if (yuzu::macos::is_no_console_user(username)) {
-        out.outcome = ConsoleUserOutcome::kNoSession; // a real, definite answer
-        return out;
-    }
-    if (!yuzu::macos::is_valid_username(username)) {
-        // A console owner exists but its name failed the allowlist. Refusing to
-        // use it is correct; calling that "no session" is not.
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user name failed validation";
-        return out;
-    }
-
-    // The uid and the home directory both come from ONE passwd read (#3406).
-    // This replaced a second `/usr/bin/id -u <username>` subprocess that asked
-    // the same database for the same uid: once the login-keychain leg needed
-    // pw_dir from here anyway, that spawn was pure redundancy, so it is gone
-    // and sink `certificates/resolve_console_user#2` is retired.
-    //
-    // It STILL clamps to the action budget. Losing the subprocess lost the
-    // runner's SIGKILL-at-deadline, so the bound has to be re-imposed on the
-    // lookup itself -- `getpwnam_r` can block on a wedged Directory Services
-    // with no timeout of its own (adversarial-review finding, #3406). Without
-    // this clamp a single directory-joined host with a sick DS could pin a
-    // plugin-host worker per request and starve unrelated commands.
-    auto pw_budget = clamp_to_action_budget(action_deadline, kPasswdLookupDeadline);
-    if (pw_budget <= std::chrono::milliseconds::zero()) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "passwd lookup skipped: action deadline exceeded";
-        return out;
-    }
-    // Each status is reported as itself. kNotFound is the ONLY one that is a
-    // definite negative, and even it is not "no console session" -- somebody is
-    // at the console, their account just did not resolve.
-    auto pw_res = yuzu::agent::resolve_passwd_bounded(username, pw_budget);
-    switch (pw_res.status) {
-    case yuzu::agent::PasswdLookupStatus::kTimeout:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's directory lookup timed out";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kError:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's directory lookup failed";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kNotFound:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user has no passwd record";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kOk:
-        break;
-    }
-    PasswdEntry pw_entry;
-    pw_entry.uid = std::move(pw_res.record.uid);
-    if (yuzu::macos::is_valid_home_dir(pw_res.record.home_dir))
-        pw_entry.home_dir = std::move(pw_res.record.home_dir);
-    auto* pw = &pw_entry;
-    // Defensive: pw_uid is an integral uid_t, so a decimal format of it is
-    // digits by construction and this can't fail -- kept because every value
-    // this plugin carries into an argv passes its shared guard first, and a
-    // future change to how uid is sourced must not silently skip it.
-    if (!yuzu::macos::is_valid_uid(pw->uid)) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's uid failed validation";
-        return out;
-    }
-
-    out.outcome = ConsoleUserOutcome::kResolved;
-    out.user = yuzu::macos::ConsoleUser{std::move(username), std::move(pw->uid),
-                                        std::move(pw->home_dir)};
-    return out;
-}
-
-// #2318b: re-confirm the console session owner immediately before a
-// login-keychain spawn -- resolve_console_user() above ran a Directory
-// Services lookup that can itself take seconds; this in-process
-// ::stat("/dev/console") needs none, so the window between "who is logged
-// in" and "whose keychain are we about to read" -- a fast-user-switch could
-// change it in between -- shrinks from tens of seconds to microseconds. Not
-// eliminated: see classify_console_owner_recheck's own comment. No new spawn
-// is added by this check, so it adds no sink-manifest row. The single
-// ::stat("/dev/console") site of the login-keychain read.
-struct ConsoleOwnerSnapshot {
-    bool ok = false;
-    unsigned long long uid = 0;
-};
-
-ConsoleOwnerSnapshot snapshot_console_owner() {
-    // Test-only seam (#4374), read per call (never cached): a substitute for
-    // the ::stat() OUTPUT only. The whole value must be digits and fully
-    // consumed by std::from_chars -- any parse failure yields ok=false, the
-    // same "unknown" answer a failed ::stat produces.
-    if (const char* override_uid =
-            std::getenv("YUZU_CERTIFICATES_CONSOLE_OWNER_UID_OVERRIDE");
-        override_uid != nullptr && override_uid[0] != '\0') {
-        ConsoleOwnerSnapshot out;
-        std::string_view value(override_uid);
-        auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), out.uid);
-        out.ok = (ec == std::errc{} && ptr == value.data() + value.size());
-        if (!out.ok)
-            out.uid = 0;
-        return out;
-    }
-    struct stat console_st {};
-    ConsoleOwnerSnapshot out;
-    out.ok = ::stat("/dev/console", &console_st) == 0;
-    out.uid = static_cast<unsigned long long>(console_st.st_uid);
     return out;
 }
 
@@ -486,47 +239,10 @@ bool device_refuses_call(std::string_view action) {
     return yuzu::certificates_governor::refused_by_load(action, busy, watch);
 }
 
-/// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
-/// user's login keychain (`scan` never reads a keychain), read through the launchctl/sudo session hop: the console
-/// owner is resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
+/// What a slice of `discover`, of `walk` and of `delete` shares: the action's stop predicate.
 yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_clock::time_point deadline) {
-    namespace cd = yuzu::certificates_discover;
-    cd::PlatformCtx platform;
+    yuzu::certificates_discover::PlatformCtx platform;
     platform.stop = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
-#ifdef __APPLE__
-    // The console user's login keychain, through the launchctl/sudo session hop: the console owner is resolved and
-    // re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
-    platform.login_keychain = [deadline]() -> cd::LoginKeychain {
-        cd::LoginKeychain lk;
-        auto cu = resolve_console_user(deadline);
-        if (cu.outcome == ConsoleUserOutcome::kNoSession) {
-            lk.state = cd::LoginKeychain::State::no_session;
-            return lk;
-        }
-        if (cu.outcome != ConsoleUserOutcome::kResolved || !cu.user || cu.user->home_dir.empty())
-            return lk; // degraded
-        auto owner = snapshot_console_owner();
-        if (classify_console_owner_recheck(owner.ok, owner.uid, cu.user->uid) != ConsoleOwnerRecheck::kUnchanged)
-            return lk;
-        auto argv = yuzu::macos::build_login_keychain_read_argv(cu.user->uid, cu.user->username, cu.user->home_dir,
-                                                                caller_is_root());
-        auto read_deadline = clamp_to_action_budget(deadline, kKeychainReadDeadline);
-        if (argv.empty() || read_deadline <= std::chrono::milliseconds::zero())
-            return lk;
-        // sink: certificates/discover_macos#1 — rung-2 runner argv (launchctl asuser + sudo -u session hop), see manifest
-        auto injected = injected_login_keychain_read_failure();
-        auto result = injected ? std::move(*injected)
-                               : run_bounded_checked(argv, yuzu::agent::SubprocessOptions{.deadline = read_deadline},
-                                                     "discover login keychain read");
-        if (!result.ok)
-            return lk;
-        lk.state = cd::LoginKeychain::State::read;
-        lk.user = cu.user->username;
-        lk.path = cu.user->home_dir + "/Library/Keychains/login.keychain-db";
-        lk.pem = std::move(result.output);
-        return lk;
-    };
-#endif
     return platform;
 }
 
@@ -570,7 +286,8 @@ struct ActionCall {
 template <class MakePlan>
 yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, const yuzu::certificates_discover::Request& req,
                                                         std::string_view action, const yuzu::certificates_discover::CursorShape& cursor,
-                                                        yuzu::certificates_discover::CarryHolder& kept, MakePlan make_plan) {
+                                                        yuzu::certificates_discover::CarryHolder& kept,
+                                                        const yuzu::certificates_discover::SliceLimits& limits, MakePlan make_plan) {
     namespace cd = yuzu::certificates_discover;
     // The rest of the read the last slice ended inside of is touched only by the call that holds the action's slot: the guard
     // drops it at construction when this call starts a new pass or finds it expired, and at the end of the call unless the
@@ -579,9 +296,10 @@ yuzu::certificates_discover::SliceResult run_plan_slice(const ActionCall& call, 
                                              cd::release_before_slice(!call.hold, req.cursor.empty(),
                                                                       [&kept] { return kept.expired(cd::CarryHolder::Clock::now()); }));
     cd::HeldCarry carry(kept);
-    const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
+    const auto deadline = std::chrono::steady_clock::now() + limits.budget;
     const cd::PlatformCtx platform = slice_platform(deadline);
     cd::SliceEnv env;
+    cd::apply_limits(env, limits);
     env.request = &req;
     env.make_plan = [platform, make_plan] { return make_plan(platform); };
     env.key = discover_key(); // a draw that failed at init is tried again here
@@ -601,7 +319,16 @@ yuzu::certificates_discover::SliceResult run_discover(const ActionCall& call) {
     namespace cd = yuzu::certificates_discover;
     const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
     return run_plan_slice(call, req, "discover", cd::CursorShape{}, cd::discover_carry(),
+                          cd::SliceLimits{kDiscoverActionBudget},
                           [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
+}
+
+yuzu::certificates_discover::SliceResult run_login_keychain(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
+    const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
+    return run_plan_slice(call, req, "login_keychain", cd::kLoginKeychainCursor, cd::login_keychain_carry(),
+                          cd::login_slice_limits(call.ctx.time_left_ms()),
+                          [](const cd::PlatformCtx&) { return cd::build_login_keychain_plan(); });
 }
 
 yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
@@ -617,7 +344,8 @@ yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
     const auto make_plan = [operator_password](const cd::PlatformCtx& platform) {
         return yuzu::certificates_scan::build_scan_plan(platform, operator_password);
     };
-    return run_plan_slice(call, req, "scan", yuzu::certificates_scan::kScanCursor, cd::scan_carry(), make_plan);
+    return run_plan_slice(call, req, "scan", yuzu::certificates_scan::kScanCursor, cd::scan_carry(),
+                          cd::SliceLimits{kDiscoverActionBudget}, make_plan);
 }
 
 /// One slice of `walk` (ADR-3010 D12): the same driver, cursor key and rows, over the stages of certificates_walk.hpp
@@ -796,13 +524,14 @@ struct ActionDescriptor {
 
 constexpr ActionDescriptor kPagedActions[] = {
     {"discover", yuzu::agent::ActionSlotId::certificates_discover, "discover", &run_discover},
+    {"login_keychain", yuzu::agent::ActionSlotId::certificates_discover, "discover", &run_login_keychain},
     {"scan", yuzu::agent::ActionSlotId::certificates_scan, "discover", &run_scan},
     {"walk", yuzu::agent::ActionSlotId::certificates_walk, "discover", &run_walk},
     {"protocols", yuzu::agent::ActionSlotId::certificates_protocols, "protocols", &run_protocols},
     {"delete", yuzu::agent::ActionSlotId::certificates_discover, "delete", &run_delete},
 };
 
-/// The one route of `discover`, `scan`, `walk`, `protocols` and `delete`: the family's slot is taken first, held for the whole call and
+/// The one route of `discover`, `login_keychain`, `scan`, `walk`, `protocols` and `delete`: the family's slot is taken first, held for the whole call and
 /// ahead of any request parse (a second call is answered `busy` before anything is built), the body runs the driver, and the
 /// answer is governed (its log line and its counter). The call is contained at the plugin ABI seam under the one template all
 /// the paged actions share (certificates_contained.hpp): a request parse before the slice's own catch, and the coverage,
@@ -827,13 +556,17 @@ int run_action(const ActionDescriptor& action, YuzuPluginContext* plugin_ctx, yu
 }
 
 
+// The actions that run in a signed-in user's session, never in the daemon (ADR-3003): the login keychain is the user's.
+const YuzuSessionAction kSessionActions[] = {{"login_keychain", YUZU_SESSION_OS_MACOS, 90, nullptr}};
+
+constexpr const char* kLoginKeychainOsNote = "the login keychain is a macOS store; this action is macOS only";
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Each leg declares the rung of the DEEPEST interpreter its call path intentionally invokes, not the shallowest. Windows
 // reads and deletes through CryptoAPI natively (rung 1); Linux reads files in process through libcrypto (rung 1); macOS
-// reads System.keychain and SystemRootCertificates.keychain through the in-process SecItem query (rung 1 on its own) and
-// the login keychain through the launchctl/sudo session hop, a PRE-SPLIT argv through the bounded runner (rung 2, #3406,
-// see build_login_keychain_read_argv()), so the actions that reach that hop declare rung 2 there. macOS delete runs one
+// reads keychains through the in-process SecItem query (rung 1), a login keychain only in its user's session. macOS delete
+// runs one
 // `/usr/bin/security delete-certificate` argv through the bounded subprocess runner (rung 2) and acts on the System keychain
 // only: SystemRootCertificates.keychain is sealed under System Integrity Protection.
 const YuzuActionDescriptor kActionDescriptors[] = {
@@ -848,13 +581,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "that reads the firmware kind can say coverage=complete; a firmware variable that cannot be read is named in "
          "its coverage row and is never reported as empty"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
-         "via subprocess runner (login) + bounded content read of the machine's SSH directory with the in-tree "
-         "SSH decoder",
-         "other users' login keychains and the user trust domain need a user session and are reported "
-         "not_attempted; no system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources "
-         "and the TPM source are reported unsupported (not_supported_here)"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "SecItem keychain pages + trust settings (in-process, bounded) + bounded content read of the machine's SSH "
+         "directory with the in-tree SSH decoder",
+         "the login keychains and the user trust domain need a user session and are reported not_attempted "
+         "(login_keychain reads the signed-in user's); no system OpenPGP keyring location is read; the Secure Boot "
+         "and MOK firmware sources and the TPM source are reported unsupported (not_supported_here)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) + bounded content read of the "
@@ -862,6 +594,16 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the stores of a profile whose hive is not loaded are not read and are reported not_attempted; no "
          "system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources and the TPM "
          "source are reported unsupported (not_supported_here)"},
+    },
+    {
+        /* .action      = */ "login_keychain",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kLoginKeychainOsNote},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "user_session_bridge+SecItem keychain pages of the calling user's own login keychain (in process, bounded)",
+         "it reads only in a signed-in user's session: run as root it reports not_attempted (needs_user_session); the "
+         "user trust domain is not read"},
+        /* .windows_leg = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kLoginKeychainOsNote},
     },
     {
         /* .action      = */ "protocols",
@@ -966,10 +708,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "and the Java default (walk takes no keystore_secret_ref); a directory over 50,000 entries is read in "
          "pages; one walk at a time per device"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
-         "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
-         "over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree CMS, JWK and "
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "discover's stores (SecItem keychain pages and trust settings in process), then bounded content read + "
+         "ordered walker over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree CMS, JWK and "
          "profile readers, the in-tree SSH, OpenPGP and certificate-relative decoders and an in-memory SQLite image",
          "a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below "
          "/Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; "
@@ -1033,7 +774,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"discover", "protocols", "scan", "walk", "delete", nullptr};
+        static const char* acts[] = {"discover", "login_keychain", "protocols", "scan", "walk", "delete", nullptr};
         return acts;
     }
 
@@ -1042,6 +783,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
@@ -1065,6 +811,7 @@ public:
         g_heartbeat.unbind();
         // what an action's slice kept of a read is dropped the same way: only when shutdown takes that action's slot
         for (const auto& [slot, kept] : {std::pair{yuzu::agent::ActionSlotId::certificates_discover, &cd::discover_carry()},
+                                         std::pair{yuzu::agent::ActionSlotId::certificates_discover, &cd::login_keychain_carry()},
                                          std::pair{yuzu::agent::ActionSlotId::certificates_scan, &cd::scan_carry()}}) {
             const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(slot);
             const cd::KeptRelease<cd::CarryHolder> release(*kept, static_cast<bool>(hold));

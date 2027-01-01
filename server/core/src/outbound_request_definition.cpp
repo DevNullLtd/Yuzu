@@ -493,6 +493,74 @@ Check check_variables_used(const Ctx& ctx) {
     return std::nullopt;
 }
 
+// --- response conditions ----------------------------------------------------------------------
+
+/// A string literal is at most kMaxConstantBytes of clean text; every other literal is as it is.
+bool literal_ok(const RuleLiteral& v) {
+    const auto* text = std::get_if<std::string>(&v);
+    return text == nullptr || (text->size() <= kMaxConstantBytes && is_clean_text(*text));
+}
+
+/// The list may be the root (a body that is an array); the field may not (an element is an object).
+bool element_match_ok(const ElementMatch& m) {
+    return pointer_ok(m.list) && pointer_ok(m.field) && !m.field.text.empty() &&
+           literal_ok(m.equals);
+}
+
+/// The literals `op` takes: one integer for an ordered comparison and for any count, one literal of
+/// any type for `eq` and `ne`, and 1 to kMaxConditionSetLiterals of one type, null excluded, for
+/// `in`, which a count does not take.
+bool literals_ok(ConditionOp op, bool count, const std::vector<RuleLiteral>& values) {
+    if (values.empty() || !std::ranges::all_of(values, literal_ok))
+        return false;
+    const auto& first = values.front();
+    switch (op) {
+    case ConditionOp::Equal:
+    case ConditionOp::NotEqual:
+        return values.size() == 1 && (!count || std::holds_alternative<std::int64_t>(first));
+    case ConditionOp::Less:
+    case ConditionOp::LessOrEqual:
+    case ConditionOp::Greater:
+    case ConditionOp::GreaterOrEqual:
+        return values.size() == 1 && std::holds_alternative<std::int64_t>(first);
+    case ConditionOp::InSet:
+        return !count && values.size() <= kMaxConditionSetLiterals &&
+               !std::holds_alternative<std::monostate>(first) &&
+               std::ranges::all_of(
+                   values, [&](const RuleLiteral& v) { return v.index() == first.index(); });
+    case ConditionOp::kCount:
+        break;
+    }
+    return false;
+}
+
+bool condition_ok(const Condition& c) {
+    if (c.pointer.has_value() == c.count.has_value())
+        return false;
+    if (c.pointer.has_value() ? !pointer_ok(*c.pointer) : !element_match_ok(*c.count))
+        return false;
+    return literals_ok(c.op, c.count.has_value(), c.values);
+}
+
+/// Does `c` name a value the vendor sent, as a rejection of a success status needs?
+bool pins_a_value(const Condition& c) noexcept {
+    return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);
+}
+
+/// The lists the conditions and the extractions of `d` read, together: see
+/// kMaxConditionListsPerDefinition. The fault names the rules when they alone are over it.
+Check check_list_reads(const RequestDefinition& d) {
+    std::size_t lists = 0;
+    for (const auto& r : d.rules)
+        lists += static_cast<std::size_t>(
+            std::ranges::count_if(r.when, [](const Condition& c) { return c.count.has_value(); }));
+    const char* where = lists > kMaxConditionListsPerDefinition ? "rules" : "extraction";
+    lists += static_cast<std::size_t>(std::ranges::count_if(
+        d.extraction, [](const ExtractionSpec& e) { return e.first.has_value(); }));
+    return lists > kMaxConditionListsPerDefinition ? fail(Code::ConditionFault, where)
+                                                   : std::nullopt;
+}
+
 // --- outcome rules, not-processed statuses, extraction ---------------------------------------
 
 Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) {
@@ -502,10 +570,13 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         return fail(Code::LiteralWithoutPointer, where);
     if (r.pointer.has_value() && !pointer_ok(*r.pointer))
         return fail(Code::BadPointer, where + ".pointer");
-    if (r.literal.has_value()) {
-        const auto* text = std::get_if<std::string>(&*r.literal);
-        if (text != nullptr && (text->size() > kMaxConstantBytes || !is_clean_text(*text)))
-            return fail(Code::BadConstant, where + ".literal");
+    if (r.literal.has_value() && !literal_ok(*r.literal))
+        return fail(Code::BadConstant, where + ".literal");
+    if (r.when.size() > kMaxConditionsPerRule)
+        return fail(Code::ConditionFault, where + ".when");
+    for (std::size_t i = 0; i < r.when.size(); ++i) {
+        if (!condition_ok(r.when[i]))
+            return fail(Code::ConditionFault, std::format("{}.when[{}]", where, i));
     }
     if (r.outcome >= RuleOutcome::kCount)
         return fail(Code::RuleOutcomeNotAllowed, where);
@@ -517,7 +588,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         break;
     case RuleOutcome::Rejected:
         // The root pointer ("") with no literal matches every JSON body, so it justifies nothing.
-        if (meets_2xx &&
+        // So does a condition that only says what the value is not, or how many there are.
+        if (meets_2xx && std::ranges::none_of(r.when, pins_a_value) &&
             (!r.pointer.has_value() || (r.pointer->text.empty() && !r.literal.has_value())))
             return fail(Code::RejectedOn2xxNeedsPointer, where);
         break;
@@ -527,7 +599,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Ambiguous:
-        if (!mutation || meets_2xx)
+        // A success status alone is never unclear; what the body says under it can be.
+        if (!mutation || (meets_2xx && r.when.empty()))
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::EffectAssumed:
@@ -612,11 +685,16 @@ Check check_extraction(const Ctx& ctx) {
         case ExtractionSource::JsonPointer:
             // The empty root pointer would read the whole body.
             if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
-                !e.header.empty())
+                !e.header.empty() || e.first.has_value())
+                return fail(Code::ExtractionFault, where);
+            break;
+        case ExtractionSource::FirstElement:
+            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
+                !e.header.empty() || !e.first.has_value() || !element_match_ok(*e.first))
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::ResponseHeader:
-            if (e.pointer.has_value() || !is_token(e.header) ||
+            if (e.pointer.has_value() || e.first.has_value() || !is_token(e.header) ||
                 is_credential_response_header(e.header))
                 return fail(Code::ExtractionFault, where);
             break;
@@ -741,6 +819,8 @@ Check check_all(const RequestDefinition& d) {
     if (auto f = check_rules(d))
         return f;
     if (auto f = check_extraction(ctx))
+        return f;
+    if (auto f = check_list_reads(d))
         return f;
     if (auto f = check_matches(ctx))
         return f;

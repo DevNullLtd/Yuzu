@@ -25,11 +25,17 @@
 ///      condition holds decides. A rule with a pointer needs the response body as strict JSON
 ///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once; the rules parse it
 ///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
-///      pointer). If the body is not usable (empty, not identity-encoded, or refused by the
-///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
-///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
-///      and `undecidable` is set. A rule whose status range does not hold the status is skipped
-///      and never stops the evaluation, whatever the body.
+///      pointer or a first element). If the body is not usable (empty, not identity-encoded, or
+///      refused by the parser), the rule cannot be decided and the evaluation stops: a mutation
+///      with a 2xx status is `EffectAssumed` when no rule for that status has `when` and
+///      `Ambiguous` when one has, any other status on a mutation is `Ambiguous`, a read is
+///      `ReadFailed`, and `undecidable` is set. A rule whose status range does not hold the status
+///      is skipped and never stops the evaluation, whatever the body. A rule with `when` needs the
+///      body in the same way, and its conditions must hold as well as its pointer. The rule's own
+///      `pointer` is read first: when it does not match, `when` is not read. A false condition
+///      makes the rule not match even when another is in doubt. Otherwise a condition in doubt (see
+///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
+///      rule, not-processed status or table row is consulted.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
 ///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any
@@ -53,8 +59,9 @@
 /// `rule_index`; an effect outside the enum gives `Ambiguous`. The rules, the not-processed list
 /// and the table are not consulted, nothing is extracted, and Retry-After (step 0) is still read.
 /// Every refusal of the validator does this, among them: a not-processed status outside 400-599
-/// or ambiguous-only; a 2xx rule that says `Rejected`, `AuthFailed` or `Throttled` with no
-/// pointer; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
+/// or ambiguous-only; a 2xx rule that says `AuthFailed` or `Throttled`; a 2xx rule that says
+/// `Rejected` with no pointer and no `eq` or `in` condition on a pointer, or `Ambiguous` with no
+/// condition; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
 /// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
 /// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
 /// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
@@ -89,6 +96,7 @@
 #include <utility>
 #include <vector>
 
+#include "outbound_conditions.hpp"
 #include "outbound_registry.hpp"
 #include "outbound_request_definition.hpp"
 #include "outbound_retry_after.hpp"
@@ -101,8 +109,9 @@ namespace yuzu::server::outbound {
 ///   AuthFailed: the credential was refused.
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
-///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference or body
-///                  could not be read, or a transport result that says the same).
+///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference could not
+///                  be read, or whose body could not when no rule for the status has conditions,
+///                  or a transport result that says the same).
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
 enum class ContractOutcome : std::uint8_t {
@@ -154,15 +163,17 @@ struct Evaluation {
     ContractOutcome outcome = ContractOutcome::Ambiguous;
     bool by_rule = false;                  ///< true only when a rule matched
     std::optional<std::size_t> rule_index; ///< set exactly when by_rule is
-    bool undecidable = false; ///< a rule needed the body and it was unusable, or fail closed
+    bool undecidable = false; ///< a rule needed the body and it was unusable, one of its
+                              ///< conditions was in doubt, or fail closed
     /// Set whenever a readable Retry-After header exists, whatever the outcome.
     std::optional<RetryAfter> retry_after;
 };
 
 /// Why one extraction gave no value. `kCount` is the number of codes, not a code.
 enum class ExtractFault : std::uint8_t {
-    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, or a
-                 ///< reference whose text is empty
+    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, a
+                 ///< reference whose text is empty, a list with no match, or a list whose first
+                 ///< match is not certain
     NotScalar,   ///< an object, an array, a float or null, or a boolean reference
     TooLong,     ///< more than kMaxExtractedBytes
     ControlByte, ///< a byte below 0x20 or DEL
@@ -198,10 +209,21 @@ struct ResponseVerdict {
 /// is also refused when it is a bool (NotScalar) or its text is empty (Absent): neither names a
 /// record. A ResponseHeader spec reads `headers` only, never `scope`: the first header whose name
 /// equals the spec's, ignoring case, as opaque text (never parsed as a URL or a date); none is
-/// Absent. A value is then refused as TooLong (over kMaxExtractedBytes), ControlByte (a byte below
+/// Absent. A FirstElement spec finds the first matching element of its list in `scope`
+/// (first_match, which takes its visits from `budget`) and reads `pointer` in that element by the
+/// JsonPointer rules; no match, and a match in doubt, are Absent. A value is then refused as
+/// TooLong (over kMaxExtractedBytes), ControlByte (a byte below
 /// 0x20 or DEL), or NotUtf8, in that order. A spec whose source is outside the enum gives Absent.
-[[nodiscard]] std::expected<std::string, ExtractFault>
-extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
+[[nodiscard]] std::expected<std::string, ExtractFault> extract_one(const ExtractionSpec& spec,
+                                                                   const nlohmann::json* scope,
+                                                                   HeaderView headers,
+                                                                   VisitBudget& budget);
+/// The same with a visit budget of its own, for a caller that reads one value.
+[[nodiscard]] inline std::expected<std::string, ExtractFault>
+extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers) {
+    VisitBudget budget;
+    return extract_one(spec, scope, headers, budget);
+}
 
 /// What a probe found: no row for our key, exactly one, or more than one.
 enum class ProbeFinding : std::uint8_t { None, One, Many, kCount };
@@ -295,6 +317,9 @@ inline constexpr ContractRow kRowsExtractionSource[] = {
      "T-SWEEP extraction source: every source extracts",
      "T-EXT extraction source: faults per source"},
     {static_cast<std::uint8_t>(ExtractionSource::ResponseHeader),
+     "T-SWEEP extraction source: every source extracts",
+     "T-EXT extraction source: faults per source"},
+    {static_cast<std::uint8_t>(ExtractionSource::FirstElement),
      "T-SWEEP extraction source: every source extracts",
      "T-EXT extraction source: faults per source"},
 };

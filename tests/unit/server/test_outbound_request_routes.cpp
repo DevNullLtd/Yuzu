@@ -8,10 +8,12 @@
 #include "outbound_request_routes.hpp"
 
 #include "body_cap_policy.hpp"
+#include "json_value_budget.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_read_scope.hpp"
 #include "outbound_request_support.hpp"
 #include "outbound_request_visibility.hpp"
+#include "outbound_submit_batch.hpp"
 #include "step_up_policy.hpp"
 #include "test_route_sink.hpp"
 
@@ -19,6 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -36,6 +39,8 @@ using json = nlohmann::json;
 namespace {
 
 constexpr const char* kBase = "/api/v1/outbound/requests";
+constexpr const char* kBatchPath = "/api/v1/outbound/requests/batch";
+constexpr const char* kBatchVerb = "outbound.request.submit_batch";
 
 struct AuditRow {
     std::string action, result, target_type, target_id, detail;
@@ -77,6 +82,19 @@ struct StoredRow {
     bool unreadable{false};
 };
 
+/// An outcome that queued `n` items, in order.
+[[nodiscard]] BatchOutcome all_queued(std::size_t n) {
+    BatchOutcome outcome;
+    for (std::size_t i = 0; i < n; ++i) {
+        BatchEntry entry;
+        entry.result = BatchResult::Queued;
+        entry.request_id = "req-" + std::to_string(i + 1);
+        entry.state = RequestState::Pending;
+        outcome.entries.push_back(std::move(entry));
+    }
+    return outcome;
+}
+
 struct Harness {
     // The session and the gates.
     std::string username{"alice"};
@@ -92,6 +110,15 @@ struct Harness {
     std::vector<std::string> perm_calls;
     std::vector<std::string> step_up_labels;
     std::vector<AuditRow> audit;
+
+    // The batch runner. A batch goes to `batch_override` when it is set, else to `batch_answer`,
+    // else every item is answered queued.
+    bool wire_batch{true};
+    std::vector<BatchArguments> batches;
+    std::vector<std::chrono::seconds> batch_ttls;
+    std::vector<BatchCaller> batch_callers;
+    std::function<BatchOutcome(const BatchArguments&)> batch_override;
+    std::optional<BatchOutcome> batch_answer;
 
     // The service and the stores.
     std::vector<SubmitRequest> submitted;
@@ -169,6 +196,7 @@ struct Harness {
         deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
                                  const auth::Session&, const std::string& label) {
             step_up_labels.push_back(label);
+            events.push_back("step_up");
             if (!step_up_ok) {
                 res.status = 401;
                 return false;
@@ -184,6 +212,20 @@ struct Harness {
                 return submit_override(request);
             return submit_answer;
         };
+        if (wire_batch) {
+            deps.batch_fn = [this](const BatchArguments& batch, std::chrono::seconds ttl,
+                                   const BatchCaller& caller) {
+                events.push_back("batch");
+                batches.push_back(batch);
+                batch_ttls.push_back(ttl);
+                batch_callers.push_back(caller);
+                if (batch_override)
+                    return batch_override(batch);
+                if (batch_answer)
+                    return *batch_answer;
+                return all_queued(batch.items.size());
+            };
+        }
         deps.get_fn =
             [this](std::string_view id,
                    const RequestReadScope& scope) -> std::expected<RequestRecord, RequestError> {
@@ -282,6 +324,9 @@ struct Harness {
     }
     std::unique_ptr<httplib::Response> post(const std::string& body) {
         return call("POST", kBase, body);
+    }
+    std::unique_ptr<httplib::Response> post_batch(const std::string& body) {
+        return call("POST", kBatchPath, body);
     }
     [[nodiscard]] std::string counters() { return metrics.serialize(); }
 };
@@ -392,6 +437,9 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(lost.retry_after_seconds == 0);
     CHECK(has(std::string{lost.remediation}, "caller key"));
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
+    // A stored request whose pack changed answers this too: a new key could send it twice.
+    CHECK(submit_refusal_of(RequestError::KeyConflict).remediation.find(
+              "read the stored request first") != std::string_view::npos);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
     // Its remediation names the connection's allowed definitions and says a check request cannot be
@@ -2031,4 +2079,708 @@ TEST_CASE("read scope: list filters and the cursor reach the store together with
     CHECK(h.last_limit == 5);
     REQUIRE(h.last_after.has_value());
     CHECK(h.last_after->id == kBobId);
+}
+
+// --- the batch submit: POST /api/v1/outbound/requests/batch
+// ---------------------------------------
+
+namespace {
+
+/// One legal item. `variables` entries are named `v01`, `v02`, ... and hold short strings.
+[[nodiscard]] json batch_item(int n, int variables = 1, bool ordering_key = false) {
+    json vars = json::object();
+    for (int i = 1; i <= variables; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "v%02d", i);
+        vars[name] = "value-" + std::to_string(n);
+    }
+    json item{{"connection_id", 7},
+              {"pack", "example_api"},
+              {"definition_id", "create_record"},
+              {"variables", std::move(vars)},
+              {"caller_key", "batch-key-" + std::to_string(n)}};
+    if (ordering_key)
+        item["ordering_key"] = "order-" + std::to_string(n);
+    return item;
+}
+
+[[nodiscard]] json batch_body(int items, int variables = 1, bool ordering_key = false) {
+    json list = json::array();
+    for (int n = 1; n <= items; ++n)
+        list.push_back(batch_item(n, variables, ordering_key));
+    return {{"items", std::move(list)}};
+}
+
+} // namespace
+
+TEST_CASE(
+    "batch: the body cap is its own row of 1 MiB and 5,000 values; the single row keeps 1,000",
+    "[outbound_request_routes][batch][caps]") {
+    CHECK(kBatchBodyMaxBytes == 1024u * 1024);
+    const auto cap = resolve_body_cap("POST", kBatchPath);
+    CHECK(cap.max_body_bytes == kBatchBodyMaxBytes);
+    CHECK(cap.max_json_values == kBatchBodyMaxJsonValues);
+    CHECK(kBatchBodyMaxJsonValues == 5'000);
+    CHECK(cap.requires_measurable);
+    CHECK(cap.path_class == "outbound_requests_batch");
+    // The single submit, and every route under /requests/{id}/, keep the one row.
+    for (const char* path :
+         {"/api/v1/outbound/requests", "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",
+          "/api/v1/outbound/requests/batchevil"}) {
+        const auto single = resolve_body_cap("POST", path);
+        INFO(path);
+        CHECK(single.max_json_values == kSubmitBodyMaxJsonValues);
+        CHECK(single.path_class == "outbound_requests");
+    }
+    CHECK(kSubmitBodyMaxJsonValues == 1'000);
+}
+
+TEST_CASE(
+    "batch: the largest legal body of 100 items of 32 variables fits the value budget, and the "
+    "single row's budget would refuse it",
+    "[outbound_request_routes][batch][caps]") {
+    // The server counts `[`, `{` and `,` outside string literals (json_value_budget.hpp). Per item:
+    // the item object (1), the variables object (1), five commas between six fields and 31 between
+    // 32 variables; over the call: the outer object (1), the items array (1), 99 commas between
+    // items and the one before ttl_seconds.
+    const std::string body = [] {
+        auto b = batch_body(static_cast<int>(kRestBatchMaxItems), 32, /*ordering_key=*/true);
+        b["ttl_seconds"] = 600;
+        return b.dump();
+    }();
+    constexpr std::size_t kExpectedValues = 100 * (1 + 1 + 5 + 31) + 1 + 1 + 99 + 1;
+    CHECK(kExpectedValues == 3'902);
+    CHECK_FALSE(json_exceeds_value_count(body, kExpectedValues));
+    CHECK(json_exceeds_value_count(body, kExpectedValues - 1));
+    CHECK_FALSE(json_exceeds_value_count(body, kBatchBodyMaxJsonValues));
+    CHECK(json_exceeds_value_count(body, kSubmitBodyMaxJsonValues));
+    CHECK(body.size() <= kBatchBodyMaxBytes);
+    // And the route accepts it.
+    Harness h;
+    h.start();
+    const auto res = h.post_batch(body);
+    CHECK(res->status == 200);
+    REQUIRE(h.batches.size() == 1);
+    CHECK(h.batches[0].items.size() == kRestBatchMaxItems);
+}
+
+TEST_CASE("batch: the route has a kRequired step-up row under its own label",
+          "[outbound_request_routes][batch][stepup]") {
+    const auto* row = step_up_policy_for("POST", R"(/api/v1/outbound/requests/batch)");
+    REQUIRE(row != nullptr);
+    CHECK(row->cls == StepUpClass::kRequired);
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests/batch") == row);
+    // The single submit keeps its own row and label.
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/requests") !=
+          step_up_policy_for_label("POST /api/v1/outbound/requests/batch"));
+}
+
+TEST_CASE("batch: an unwired gate answers 503 and nothing runs",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.wire_auth = false;
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 503);
+    CHECK(h.batches.empty());
+}
+
+TEST_CASE("batch: no session answers 401 and nothing runs",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.authenticated = false;
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 401);
+    CHECK(h.batches.empty());
+    CHECK(h.perm_calls.empty());
+}
+
+TEST_CASE(
+    "batch: it asks OutboundRequest:Execute and a caller without it is refused before step-up",
+    "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 200);
+    REQUIRE(h.perm_calls.size() == 1);
+    CHECK(h.perm_calls[0] == "OutboundRequest:Execute");
+
+    Harness denied;
+    denied.denied_op = "Execute";
+    denied.start();
+    CHECK(denied.post_batch(batch_body(1).dump())->status == 403);
+    CHECK(denied.batches.empty());
+    CHECK(denied.step_up_labels.empty());
+    CHECK(has(denied.counters(),
+              "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
+}
+
+TEST_CASE("batch: the gates run in the single submit's order, then the runner",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.start();
+    REQUIRE(h.post_batch(batch_body(2).dump())->status == 200);
+    CHECK(h.events == std::vector<std::string>{"auth", "perm", "step_up", "batch"});
+    Harness single;
+    single.start();
+    REQUIRE(single.post(valid_body().dump())->status == 202);
+    CHECK(single.events == std::vector<std::string>{"auth", "perm", "step_up"});
+}
+
+TEST_CASE("batch: an engine principal is refused 403 with one denied row under the batch verb",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.principal_kind = "engine";
+    h.auth_source = "engine_token";
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 403);
+    CHECK(h.batches.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == kBatchVerb);
+    CHECK(h.audit[0].result == "denied");
+}
+
+TEST_CASE("batch: a federated principal is refused 403, once audited under the batch verb",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.username = "oidc:https://idp.example#sub-1";
+    h.start();
+    const auto res = h.post_batch(batch_body(1).dump());
+    CHECK(res->status == 403);
+    CHECK(h.batches.empty());
+    CHECK(h.step_up_labels.empty());
+    CHECK(body_of(*res)["error"]["reason"] == "federated_principal");
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == kBatchVerb);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].target_type == "OutboundRequest");
+    CHECK(has(h.audit[0].detail, "reason=federated_principal"));
+    CHECK_FALSE(has(h.audit[0].detail, "idp.example"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"forbidden\"} 1"));
+}
+
+TEST_CASE("batch: a cross-site cookie write is refused 403 before step-up",
+          "[outbound_request_routes][batch][auth]") {
+    Harness h;
+    h.auth_source = "local"; // a cookie session with no Origin or Referer
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 403);
+    CHECK(h.batches.empty());
+    CHECK(h.step_up_labels.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == "csrf.denied");
+    CHECK(h.audit[0].target_id == kBatchVerb);
+}
+
+TEST_CASE("batch: step-up runs with the batch label and a stale proof stops the batch",
+          "[outbound_request_routes][batch][stepup]") {
+    Harness h;
+    h.start();
+    CHECK(h.post_batch(batch_body(1).dump())->status == 200);
+    REQUIRE(h.step_up_labels.size() == 1);
+    CHECK(h.step_up_labels[0] == "POST /api/v1/outbound/requests/batch");
+
+    Harness stale;
+    stale.step_up_ok = false;
+    stale.start();
+    CHECK(stale.post_batch(batch_body(1).dump())->status == 401);
+    CHECK(stale.batches.empty());
+}
+
+TEST_CASE("batch: a service that is not open, or a runner that is not wired, answers 503 with the "
+          "5 second hint and counts one unavailable submit",
+          "[outbound_request_routes][batch][auth]") {
+    for (const bool wired : {false, true}) {
+        Harness h;
+        h.wire_batch = wired;
+        h.ready = !wired;
+        h.start();
+        const auto res = h.post_batch(batch_body(1).dump());
+        INFO("batch_fn wired: " << wired);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+        CHECK(h.batches.empty());
+        CHECK(has(h.counters(),
+                  "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 1"));
+    }
+}
+
+TEST_CASE("batch: a runner that is not wired does not stop the single submit",
+          "[outbound_request_routes][batch]") {
+    Harness h;
+    h.wire_batch = false;
+    h.start();
+    CHECK(h.post(valid_body().dump())->status == 202);
+}
+
+TEST_CASE("batch and single submit: every shared gate answers the same, apart from the audit verb",
+          "[outbound_request_routes][batch][auth]") {
+    struct Scenario {
+        const char* name;
+        std::function<void(Harness&)> set;
+    };
+    const Scenario scenarios[] = {
+        {"unwired",
+         [](Harness& h) {
+             h.wire_auth = false;
+         }},
+        {"no session",
+         [](Harness& h) {
+             h.authenticated = false;
+         }},
+        {"no Execute",
+         [](Harness& h) {
+             h.denied_op = "Execute";
+         }},
+        {"engine",
+         [](Harness& h) {
+             h.principal_kind = "engine";
+             h.auth_source = "engine_token";
+         }},
+        {"federated",
+         [](Harness& h) {
+             h.username = "saml:alice@example.com";
+         }},
+        {"cross-site",
+         [](Harness& h) {
+             h.auth_source = "local";
+         }},
+        {"stale step-up",
+         [](Harness& h) {
+             h.step_up_ok = false;
+         }},
+        {"not ready",
+         [](Harness& h) {
+             h.ready = false;
+         }},
+    };
+    for (const auto& scenario : scenarios) {
+        Harness single;
+        scenario.set(single);
+        single.start();
+        const auto a = single.post(valid_body().dump());
+        Harness batch;
+        scenario.set(batch);
+        batch.start();
+        const auto b = batch.post_batch(batch_body(1).dump());
+        INFO(scenario.name);
+        CHECK(a->status == b->status);
+        CHECK(((a->body.empty() && b->body.empty()) ||
+               without_correlation(*a) == without_correlation(*b)));
+        CHECK(a->get_header_value("Retry-After") == b->get_header_value("Retry-After"));
+        REQUIRE(single.audit.size() == batch.audit.size());
+        // A row's detail may end in the correlation id of its own request, which differs.
+        const auto without_cid = [](const std::string& detail) {
+            return detail.substr(0, detail.find(" correlation_id="));
+        };
+        for (std::size_t i = 0; i < single.audit.size(); ++i) {
+            CHECK(single.audit[i].result == batch.audit[i].result);
+            CHECK(single.audit[i].target_type == batch.audit[i].target_type);
+            CHECK(without_cid(single.audit[i].detail) == without_cid(batch.audit[i].detail));
+        }
+        CHECK(single.counters() == batch.counters());
+    }
+}
+
+TEST_CASE("batch: a body over 1 MiB is 413 and is not parsed",
+          "[outbound_request_routes][batch][parser]") {
+    Harness h;
+    h.start();
+    const auto res = h.post_batch(std::string(kBatchBodyMaxBytes + 1, 'a'));
+    CHECK(res->status == 413);
+    CHECK(h.batches.empty());
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+    // A body of exactly the cap is read, and fails as a shape fault, not as too large.
+    Harness exact;
+    exact.start();
+    CHECK(exact.post_batch(std::string(kBatchBodyMaxBytes, 'a'))->status == 400);
+}
+
+TEST_CASE("batch: a body that is not one object with unique keys is 400 bad_body, audited once",
+          "[outbound_request_routes][batch][parser]") {
+    const std::string bodies[] = {
+        "", "not json", "[]", R"({"items":[]} trailing)", R"({"items":[],"items":[]})",
+    };
+    for (const auto& body : bodies) {
+        Harness h;
+        h.start();
+        const auto res = h.post_batch(body);
+        INFO(body);
+        CHECK(res->status == 400);
+        CHECK(body_of(*res)["error"]["reason"] == "bad_body");
+        CHECK(h.batches.empty());
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == kBatchVerb);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(has(h.audit[0].detail, "reason=bad_body"));
+        CHECK(has(h.counters(),
+                  "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+    }
+}
+
+TEST_CASE("batch: every fault of the whole call answers 400 with its reason and fixed text, queues "
+          "nothing, and names no value",
+          "[outbound_request_routes][batch][parser]") {
+    struct Case {
+        const char* name;
+        std::function<json()> make;
+    };
+    const Case cases[] = {
+        {"no items",
+         [] {
+             return json{{"items", json::array()}};
+         }},
+        {"items missing",
+         [] {
+             return json::object();
+         }},
+        {"101 items",
+         [] {
+             return batch_body(101);
+         }},
+        {"unknown field",
+         [] {
+             auto b = batch_body(1);
+             b["extra"] = "SECRETVALUE";
+             return b;
+         }},
+        {"approval_id is unknown over REST",
+         [] {
+             auto b = batch_body(1);
+             b["approval_id"] = "SECRETVALUE";
+             return b;
+         }},
+        {"ttl over seven days",
+         [] {
+             auto b = batch_body(1);
+             b["ttl_seconds"] = 7 * 24 * 60 * 60 + 1;
+             return b;
+         }},
+        {"ttl zero",
+         [] {
+             auto b = batch_body(1);
+             b["ttl_seconds"] = 0;
+             return b;
+         }},
+        {"ttl in an item",
+         [] {
+             auto b = batch_body(2);
+             b["items"][1]["ttl_seconds"] = 60;
+             return b;
+         }},
+        {"approval_id in an item",
+         [] {
+             auto b = batch_body(2);
+             b["items"][1]["approval_id"] = "SECRETVALUE";
+             return b;
+         }},
+        {"caller_key missing",
+         [] {
+             auto b = batch_body(2);
+             b["items"][0].erase("caller_key");
+             return b;
+         }},
+        {"variable value not a string",
+         [] {
+             auto b = batch_body(2);
+             b["items"][1]["variables"]["v01"] = 5;
+             return b;
+         }},
+        {"same connection, definition and key twice",
+         [] {
+             auto b = batch_body(3);
+             b["items"][2]["caller_key"] = b["items"][0]["caller_key"];
+             return b;
+         }},
+    };
+    for (const auto& c : cases) {
+        Harness h;
+        h.start();
+        const auto body = c.make();
+        const auto res = h.post_batch(body.dump());
+        INFO(c.name);
+        CHECK(res->status == 400);
+        CHECK(h.batches.empty());
+        CHECK_FALSE(has(res->body, "SECRETVALUE"));
+        CHECK_FALSE(has(res->body, "batch-key-"));
+        CHECK_FALSE(has(res->body, "value-"));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == kBatchVerb);
+        CHECK(h.audit[0].result == "denied");
+        CHECK_FALSE(has(h.audit[0].detail, "SECRETVALUE"));
+        CHECK_FALSE(has(h.audit[0].detail, "batch-key-"));
+        CHECK_FALSE(has(h.audit[0].detail, "value-"));
+        const auto j = body_of(*res);
+        REQUIRE(j["error"].contains("reason"));
+        // The answer says what parse_batch says.
+        const auto parsed = parse_batch(body, kRestBatchLimits);
+        REQUIRE_FALSE(parsed);
+        CHECK(j["error"]["reason"] == std::string{parsed.error().reason});
+        CHECK(j["error"]["message"] == batch_fault_text(parsed.error()));
+    }
+}
+
+TEST_CASE("batch: 100 items are accepted, 101 are refused, with their own reason",
+          "[outbound_request_routes][batch][parser]") {
+    Harness h;
+    h.start();
+    CHECK(h.post_batch(batch_body(static_cast<int>(kRestBatchMaxItems)).dump())->status == 200);
+    const auto res = h.post_batch(batch_body(static_cast<int>(kRestBatchMaxItems) + 1).dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == std::string{kBatchTooManyItemsReason});
+    CHECK(body_of(*res)["error"]["message"] ==
+          "the call holds more items than it may (100 over REST, 25 over MCP)");
+    CHECK(h.batches.size() == 1);
+    // An argument the call does not take says what it does take, and names no value.
+    auto extra = batch_body(1);
+    extra["approval_id"] = "SECRETVALUE";
+    const auto unknown = h.post_batch(extra.dump());
+    CHECK(unknown->status == 400);
+    CHECK(body_of(*unknown)["error"]["message"] ==
+          "the call takes only items, ttl_seconds and, over MCP, approval_id");
+    CHECK_FALSE(has(unknown->body, "SECRETVALUE"));
+    // A lifetime over the longest says both transports' limits.
+    auto long_ttl = batch_body(1);
+    long_ttl["ttl_seconds"] = 7 * 24 * 60 * 60 + 1;
+    const auto ttl = h.post_batch(long_ttl.dump());
+    CHECK(ttl->status == 400);
+    CHECK(body_of(*ttl)["error"]["message"] ==
+          "ttl_seconds is above the longest lifetime of this call "
+          "(7 days over REST, 24 hours over MCP)");
+}
+
+TEST_CASE("batch: the same key on another connection or definition is not a repeat",
+          "[outbound_request_routes][batch][parser]") {
+    Harness h;
+    h.start();
+    auto b = batch_body(3);
+    for (auto& item : b["items"])
+        item["caller_key"] = "same";
+    b["items"][1]["connection_id"] = 8;
+    b["items"][2]["definition_id"] = "other_definition";
+    CHECK(h.post_batch(b.dump())->status == 200);
+    CHECK(h.batches.size() == 1);
+}
+
+TEST_CASE(
+    "batch: the runner is given the items in order, the default lifetime or the asked one, and "
+    "the caller",
+    "[outbound_request_routes][batch][submit]") {
+    Harness h;
+    h.api_token_id = "tok-abc";
+    h.start();
+    auto b = batch_body(3, 2, /*ordering_key=*/true);
+    const auto res = h.post_batch(b.dump());
+    REQUIRE(res->status == 200);
+    REQUIRE(h.batches.size() == 1);
+    const auto& batch = h.batches[0];
+    REQUIRE(batch.items.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(batch.items[i].caller_key == "batch-key-" + std::to_string(i + 1));
+        REQUIRE(batch.items[i].ordering_key.has_value());
+        CHECK(*batch.items[i].ordering_key == "order-" + std::to_string(i + 1));
+        CHECK(batch.items[i].connection_id == 7);
+        CHECK(batch.items[i].variables.size() == 2);
+    }
+    CHECK_FALSE(batch.ttl.has_value());
+    CHECK_FALSE(batch.approval_id.has_value());
+    REQUIRE(h.batch_ttls.size() == 1);
+    CHECK(h.batch_ttls[0] == kDefaultTtl);
+
+    REQUIRE(h.batch_callers.size() == 1);
+    const auto& caller = h.batch_callers[0];
+    CHECK(caller.principal == "alice");
+    CHECK(caller.surface == SubmitSurface::Rest);
+    CHECK(caller.token_id == "tok-abc");
+    CHECK(caller.correlation_id == res->get_header_value("X-Correlation-Id"));
+    CHECK_FALSE(caller.correlation_id.empty());
+    CHECK(caller.attribution.principal_class == "agent");
+    CHECK(caller.attribution.source_ip == "203.0.113.9");
+    CHECK(caller.attribution.user_agent == "test-agent");
+    CHECK(caller.attribution.session_id == "sess-digest");
+    CHECK(caller.attribution.principal_role == "admin");
+}
+
+TEST_CASE(
+    "batch: an asked lifetime reaches the runner; no token id is passed when there is none or "
+    "it is past the column",
+    "[outbound_request_routes][batch][submit]") {
+    Harness h;
+    h.start();
+    auto b = batch_body(1);
+    b["ttl_seconds"] = 600;
+    REQUIRE(h.post_batch(b.dump())->status == 200);
+    REQUIRE(h.batch_ttls.size() == 1);
+    CHECK(h.batch_ttls[0] == std::chrono::seconds{600});
+    CHECK(h.batches[0].ttl == std::chrono::seconds{600});
+    CHECK(h.batch_callers[0].token_id.empty());
+
+    Harness longer;
+    longer.api_token_id = std::string(kMaxTokenIdBytes + 1, 't');
+    longer.start();
+    REQUIRE(longer.post_batch(batch_body(1).dump())->status == 200);
+    CHECK(longer.batch_callers[0].token_id.empty());
+
+    Harness seven_days;
+    seven_days.start();
+    auto max = batch_body(1);
+    max["ttl_seconds"] = 7 * 24 * 60 * 60;
+    REQUIRE(seven_days.post_batch(max.dump())->status == 200);
+    CHECK(seven_days.batch_ttls[0] == kMaxTtl);
+}
+
+TEST_CASE("batch: the answer is 200 with the batch view, however the items ended, and no Location",
+          "[outbound_request_routes][batch][submit]") {
+    BatchOutcome outcome;
+    {
+        BatchEntry queued;
+        queued.result = BatchResult::Queued;
+        queued.request_id = "req-1";
+        outcome.entries.push_back(queued);
+        BatchEntry existing;
+        existing.result = BatchResult::Existing;
+        existing.request_id = "req-2";
+        existing.state = RequestState::Delivered;
+        outcome.entries.push_back(existing);
+        BatchEntry refused;
+        refused.result = BatchResult::Refused;
+        refused.reason = "key_conflict";
+        refused.message = "the caller key was used for another request";
+        outcome.entries.push_back(refused);
+        BatchEntry rest;
+        rest.result = BatchResult::NotAttempted;
+        rest.reason = kBatchTimeLimitReason;
+        outcome.entries.push_back(rest);
+    }
+    Harness h;
+    h.batch_answer = outcome;
+    h.start();
+    const auto res = h.post_batch(batch_body(4).dump());
+    REQUIRE(res->status == 200);
+    const auto j = body_of(*res);
+    CHECK(j["data"] == batch_view(outcome));
+    CHECK(j["meta"]["api_version"] == "v1");
+    CHECK(res->get_header_value("Location").empty());
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(j["data"]["queued"] == 1);
+    CHECK(j["data"]["existing"] == 1);
+    CHECK(j["data"]["refused"] == 1);
+    CHECK(j["data"]["not_attempted"] == 1);
+    CHECK(j["data"]["unknown"] == 0);
+    CHECK(j["data"]["items"].size() == 4);
+}
+
+TEST_CASE("batch: a batch whose items were all refused for their own faults still answers 200",
+          "[outbound_request_routes][batch][submit]") {
+    BatchOutcome outcome;
+    for (int i = 0; i < 2; ++i) {
+        BatchEntry refused;
+        refused.result = BatchResult::Refused;
+        refused.reason = "bad_variables";
+        refused.message = "the variables were refused";
+        outcome.entries.push_back(refused);
+    }
+    Harness h;
+    h.batch_answer = outcome;
+    h.start();
+    const auto res = h.post_batch(batch_body(2).dump());
+    CHECK(res->status == 200);
+    CHECK(body_of(*res)["data"]["refused"] == 2);
+}
+
+TEST_CASE("batch: a closing audit row that was not stored keeps the 200 and says so",
+          "[outbound_request_routes][batch][submit]") {
+    BatchOutcome outcome = all_queued(2);
+    outcome.audit_persisted = false;
+    Harness h;
+    h.batch_answer = outcome;
+    h.start();
+    const auto res = h.post_batch(batch_body(2).dump());
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(body_of(*res)["data"]["audit_persisted"] == false);
+    CHECK(body_of(*res)["data"] == batch_view(outcome));
+}
+
+TEST_CASE("batch: an error that stopped the first item answers exactly as the single submit does",
+          "[outbound_request_routes][batch][submit]") {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(RequestError::kCount); ++i) {
+        const auto error = static_cast<RequestError>(i);
+        BatchOutcome outcome = all_queued(1);
+        outcome.call_error = error;
+        Harness h;
+        h.batch_answer = outcome;
+        h.start();
+        const auto res = h.post_batch(batch_body(1).dump());
+
+        Harness single;
+        single.submit_answer = std::unexpected(error);
+        single.start();
+        const auto expected = single.post(valid_body().dump());
+
+        INFO(request_error_name(error));
+        CHECK(res->status == expected->status);
+        CHECK(without_correlation(*res) == without_correlation(*expected));
+        CHECK(res->get_header_value("Retry-After") == expected->get_header_value("Retry-After"));
+        CHECK_FALSE(res->has_header("Location"));
+        // The entries are not shown.
+        CHECK_FALSE(has(res->body, "\"items\""));
+    }
+}
+
+TEST_CASE("batch: an error that stopped the first item says when an audit row of the call was "
+          "lost",
+          "[outbound_request_routes][batch][submit][audit_flag]") {
+    struct Row {
+        RequestError error;
+        int status;
+        const char* retry_after; // "": none
+    };
+    const Row rows[] = {
+        {RequestError::QueueFull, 429, "30"},
+        {RequestError::Busy, 503, "5"},
+        {RequestError::AuditUnavailable, 503, "5"},
+        {RequestError::OutcomeUnknown, 503, ""},
+    };
+    for (const auto& row : rows) {
+        INFO(request_error_name(row.error));
+        // A row of the call was not stored: the status and the wait are the single submit's, and
+        // the header says the trail has a gap.
+        BatchOutcome lost = all_queued(2);
+        lost.call_error = row.error;
+        lost.audit_persisted = false;
+        Harness h;
+        h.batch_answer = lost;
+        h.start();
+        const auto res = h.post_batch(batch_body(2).dump());
+        CHECK(res->status == row.status);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(res->get_header_value("Retry-After") == row.retry_after);
+        CHECK_FALSE(has(res->body, "\"items\""));
+
+        // Every row stored: the same answer, with no such header.
+        BatchOutcome whole = all_queued(2);
+        whole.call_error = row.error;
+        Harness g;
+        g.batch_answer = whole;
+        g.start();
+        const auto ok = g.post_batch(batch_body(2).dump());
+        CHECK(ok->status == row.status);
+        CHECK_FALSE(ok->has_header("Sec-Audit-Failed"));
+        CHECK(ok->get_header_value("Retry-After") == row.retry_after);
+    }
+}
+
+TEST_CASE("batch: a repeat of the same body gives the runner the same items",
+          "[outbound_request_routes][batch][submit]") {
+    Harness h;
+    h.start();
+    const auto body = batch_body(5, 3, true).dump();
+    REQUIRE(h.post_batch(body)->status == 200);
+    REQUIRE(h.post_batch(body)->status == 200);
+    REQUIRE(h.batches.size() == 2);
+    for (std::size_t i = 0; i < 5; ++i) {
+        CHECK(h.batches[0].items[i].caller_key == h.batches[1].items[i].caller_key);
+        CHECK(h.batches[0].items[i].variables == h.batches[1].items[i].variables);
+    }
 }

@@ -425,3 +425,11 @@ Three clauses elsewhere in this ADR stand as written and are contradicted by thi
 **Effective item (e).** Settled by ADR-3020 D4: foreground time is attributed per signed-in user, stored on the device under the account's SID and read only through the operator's single-target `foreground` action. ADR-3018 Decision 15's machine-scope daily-sync source is unchanged and carries no foreground row.
 
 **Window titles.** The commitment that the helper never reads window titles holds for this consumer and is enforced by `tests/test_app_usage_no_window_text_lexical.py`.
+
+## Update (2026-12-29) -- the certificates login keychain read is a flagged action
+
+A clause not named here is as the earlier text states it.
+
+**The certificates login keychain.** In place of every sentence that describes a `launchctl asuser` plus `sudo -u` hop for the `certificates` plugin (Context, the certificates note after the decisions, and the parenthesis in "Decision 1, Tier A: withdrawn"): on macOS the login keychain is read by `certificates.login_keychain`, an action the plugin flags for the user-session helper. It runs as the signed-in user. The daemon makes no per-user hop and reads no user's login keychain.
+
+**Decision 4: this read is not consent-class.** It returns certificates and no private key, under the same permission as `discover`, and its stored rows are in the restricted forensics tier. It is therefore enabled by default, carries no dedicated securable, and may target more than one device. The per-action enablement switch stops it.

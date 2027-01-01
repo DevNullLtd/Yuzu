@@ -370,16 +370,20 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_client_identity.hpp" // the client key source of the outbound connections
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
+#include "outbound_pack_routes.hpp" // /api/v1/outbound/packs
+#include "outbound_pack_store.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
+#include "outbound_submit_batch.hpp" // many submits in one call (REST and MCP)
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -3857,7 +3861,8 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
                           "Bearer-token creates refused because the calling token may not carry "
-                          "SSO administrator authority and the requested token could.",
+                          "SSO administrator authority and the requested token could (with the "
+                          "authority switched off, any oidc: token with no scope or MCP tier).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -9736,11 +9741,34 @@ public:
             }
         }
 
+        // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
+        // refused when the store cannot open or a pack cannot be recorded. A stored version with
+        // other contents is logged and counted, and the start goes on: nothing sends from this
+        // store, the sender uses the catalogue loaded above.
+        if (pg_pool_ && !startup_failed_) {
+            outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+            if (!outbound_pack_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: outbound pack store migration/open failed");
+                startup_failed_ = true;
+            } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                       yuzu::kFullVersionString, metrics_)) {
+                spdlog::error(
+                    "[PG] Refusing to start: a shipped outbound pack could not be recorded");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
         // (migrates `outbound_connection_store` and registers connection.credential and
         // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
+            // The client keys live in a folder of their own inside the CA folder, so a connection
+            // can name none of the CA or encryption keys beside it. One source serves the routes,
+            // the sender and the credential test.
+            outbound_client_identities_ = std::make_unique<outbound::FileClientIdentitySource>(
+                (cfg_.ca_dir.empty() ? auth::default_cert_dir() : cfg_.ca_dir) /
+                std::string{outbound::kClientKeyFolder});
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
                 *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
@@ -9832,7 +9860,8 @@ public:
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
-                                    }});
+                                    },
+                                .client_identities = outbound_client_identities_.get()});
                     }
                 }
             }
@@ -9982,6 +10011,7 @@ public:
                     {},
                     {},
                     &metrics_};
+                sender_deps.client_identities = outbound_client_identities_.get();
                 // Keep a handle on the sender's own breaker for the health read; no second
                 // breaker is made.
                 outbound_circuit_ = sender_deps.circuit;
@@ -14747,6 +14777,9 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
+        // Borrows the pool only; its other readers are the health routes and the pack reads (REST
+        // and MCP), whose listener is joined.
+        outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
         // those three, per the exact ordering discipline the RuntimeConfigStore comment
@@ -20351,6 +20384,7 @@ private:
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
                              .outbound_connection_store = outbound_connection_store_.get(),
+                             .outbound_pack_store = outbound_pack_store_.get(),
                              .outbound_request_store = outbound_request_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
@@ -24472,6 +24506,31 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // The pack store's two reads: one pair of closures for the REST routes and the MCP tools,
+        // so the two cannot disagree. The store is read at call time and a store that did not
+        // open answers StoreUnavailable; stop() resets it after the web listener is joined.
+        const outbound::PackReads outbound_pack_reads{
+            .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->list();
+            },
+            .get = [this](std::int64_t id)
+                -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->get(id);
+            }};
+
+        // OutboundPackRoutes - /api/v1/outbound/packs: the stored versions of request packs.
+        // perm_fn gates the OutboundPack securable (seeded to Administrator only, Read floored
+        // under RBAC off). The MCP twins read the same closures (ToolDeps::outbound_pack_reads).
+        outbound_pack_routes_ = std::make_unique<OutboundPackRoutes>();
+        outbound_pack_routes_->register_routes(
+            *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                                   .perm_fn = perm_fn,
+                                                   .reads = outbound_pack_reads});
+
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
         // off); there is no second administrator gate. The MCP reads are wired to the SAME store
@@ -24488,7 +24547,31 @@ private:
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
                 .health_fn = outbound_health_fn,
-                .trial = outbound_credential_trial_.get()});
+                .trial = outbound_credential_trial_.get(),
+                .client_identities = outbound_client_identities_.get()});
+
+        // The batch runner over the enqueue service, for the REST route and the MCP tool. The service
+        // is read once per call; stop() resets it only after the web server has stopped.
+        const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+            [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+                   const outbound::BatchCaller& caller) {
+                outbound::BatchPorts ports;
+                if (auto* service = outbound_enqueue_service_.get()) {
+                    ports.submit = [service](const outbound::SubmitRequest& request) {
+                        return service->submit(request);
+                    };
+                    ports.audit = [service](const outbound::SubmitAuditRow& row) {
+                        return service->write_batch_row(row);
+                    };
+                    ports.now = [] { return std::chrono::steady_clock::now(); };
+                    // stop() waits a bounded time for the web workers, so a batch ends after the
+                    // item in hand.
+                    ports.stopping = [this] {
+                        return stop_requested_.load(std::memory_order_acquire);
+                    };
+                }
+                return outbound::run_batch(batch, ttl, caller, ports);
+            };
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
         // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
@@ -24514,6 +24597,7 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
+                .batch_fn = outbound_batch_fn,
                 .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
@@ -28033,6 +28117,7 @@ private:
                 };
                 tool_deps.outbound_health_fn = outbound_health_fn;
             }
+            tool_deps.outbound_pack_reads = outbound_pack_reads;
             // The three outbound request tools (mcp_tools_outbound.cpp) and the approval gate for
             // submit_outbound_request (mcp_server.cpp): the SAME service and request store the REST
             // routes use. Every closure reads its owner at call time and answers Unavailable (or no
@@ -28052,6 +28137,17 @@ private:
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->submit(request);
+            };
+            tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+            tool_deps.outbound_request_ports.stopping = [this] {
+                return stop_requested_.load(std::memory_order_acquire);
+            };
+            tool_deps.outbound_request_ports.batch_room =
+                [this](std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)
+                -> std::expected<bool, outbound::RequestError> {
+                if (!outbound_enqueue_service_)
+                    return std::unexpected(outbound::RequestError::Unavailable);
+                return outbound_enqueue_service_->room_for(submitter, body_bytes, requests);
             };
             tool_deps.outbound_request_ports.list =
                 [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
@@ -29894,6 +29990,10 @@ private:
     // Outbound connections (ADR-0077). Declared in this order, so destruction tears down the
     // store first, then the codec it borrows, then the catalogue it reads.
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_; // borrows the pool only
+    // The client key source. Declared before everything that borrows it (the credential test, the
+    // sender and the connection routes), so it is destroyed after all of them.
+    std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
     // The test of a staged credential: borrows the connection store, owns its transport.
@@ -29957,6 +30057,7 @@ private:
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
     std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;
+    std::unique_ptr<OutboundPackRoutes> outbound_pack_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;

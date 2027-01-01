@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 
+#include "outbound_client_identity.hpp"
 #include "outbound_connection.hpp"
 #include "outbound_connection_store.hpp"
 #include "outbound_destination_guard.hpp"
@@ -91,6 +92,9 @@ public:
         std::optional<DestinationPolicy> policy;
         /// Test seam: the deadline of the call. Empty: kTokenFetchDeadline.
         std::optional<std::chrono::milliseconds> deadline;
+        /// Where the client key is read, as a send reads it. May be null: a connection whose
+        /// token call carries a client certificate then ends in `ClientKeyUnavailable`.
+        const ClientIdentitySource* client_identities = nullptr;
     };
 
     /// The right to run one test of one connection. Gives its place back when it is destroyed;
@@ -127,8 +131,10 @@ public:
 
     /// Open the staged credential the two numbers name and make the one token call. An error is
     /// the one `open` gave, `NextUnusable` when the credential cannot be sent as the connection's
-    /// client authentication says, or `StoreUnavailable` once the server is stopping: no call was
-    /// made. An exception gives the place back (through the permit) and propagates.
+    /// client authentication says, `ClientKeyUnavailable` or `ClientCertificateExpired` when the
+    /// token call is to carry our client certificate and the key cannot be loaded, or
+    /// `StoreUnavailable` once the server is stopping: no call was made. An exception gives the
+    /// place back (through the permit) and propagates.
     [[nodiscard]] std::expected<TrialResult, ConnectionError>
     run(Permit permit, std::int64_t revision, std::int64_t next_revision);
 

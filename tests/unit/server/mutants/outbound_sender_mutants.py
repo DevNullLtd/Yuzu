@@ -51,7 +51,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_backoff",
+    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_tls",
+    "outbound_backoff",
     "outbound_send_pacer", "outbound_audit_reconciler", "outbound_connection_store", "auth"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_backoff",
@@ -177,6 +178,65 @@ MUTANTS = [
         ("            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n",
          "            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n"
          "        else\n            deps_.metrics->gauge(kAuditOwedOldestMetric).set(0);\n")]),
+    # The request is prepared with no TLS settings. Killed by "sender: the connection's TLS
+    # settings are on the mutation it sends" and its twins for a read and a check.
+    ("41-prepared-request-drops-the-tls-settings", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n", "")]),
+    # Only the floor is carried. Killed by the same cases (the CA bundle and the pins are absent).
+    ("42-prepared-request-carries-only-the-floor", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            if (snapshot.spec.tls)\n"
+         "                made->request.tls =\n"
+         "                    TlsSettings{std::string{}, {}, snapshot.spec.tls->min_version};\n")]),
+    # The pins are dropped and the rest kept. Killed by the same cases.
+    ("43-prepared-request-drops-the-pins", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            made->request.tls = snapshot.spec.tls;\n"
+         "            if (made->request.tls)\n"
+         "                made->request.tls->spki_pins.clear();\n")]),
+    # -- our client certificate (the key file of a connection that names one). Each comment names the
+    # test case of test_outbound_sender.cpp, "sender client key: ...", that kills the mutant. A
+    # twin for a duplicate look belongs to the duplicate look suite.
+    # Both faults are refused outright instead of held. Killed by "a fault the source reports maps
+    # to its own refusal" and "a key that cannot be used holds the request with no intent and no
+    # attempt, and the same request sends once it can".
+    ("44-client-key-faults-are-denials", "outbound_sender.hpp", [
+        ("    case SendRefusal::TokenRefused:\n    case SendRefusal::ClientKeyUnavailable:\n"
+         "    case SendRefusal::ClientCertificateExpired:\n        return true;",
+         "    case SendRefusal::TokenRefused:\n        return true;")]),
+    # The key is read after the intent audit row. Killed by "the key is read after the credential
+    # and before the intent, and the send carries it" and "a key that cannot be used holds the request
+    # with no intent and no attempt...".
+    ("45-client-key-read-after-the-intent-row", "outbound_sender.cpp", [
+        ("        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n", ""),
+        ("            return refuse(SendRefusal::AuditUnavailable);\n        const auto f = fence();",
+         "            return refuse(SendRefusal::AuditUnavailable);\n        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n        const auto f = fence();")]),
+    # A connection that names a certificate is sent with no identity on it when there is no source
+    # to read it from. Killed by "with no source a connection that names a certificate is held and
+    # nothing is sent".
+    ("46-client-key-no-source-sends-without-the-certificate", "outbound_sender.cpp", [
+        ("            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n",
+         "            auto identity = deps_.client_identities == nullptr\n"
+         "                                ? std::expected<ClientIdentityPtr, ClientIdentityFault>{ClientIdentityPtr{}}\n"
+         "                                : load_client_identity(deps_.client_identities, snapshot.spec.tls);\n")]),
+    # The identity is read and not put on the request. Killed by "the key is read after the
+    # credential and before the intent, and the send carries it".
+    ("47-client-identity-not-put-on-the-request", "outbound_sender.cpp", [
+        ("            prepared_->request.client_identity = std::move(*identity);\n", "")]),
+    # The sender re-validates a stored connection by the policy of a write: a stored client chain
+    # that the policy refuses ends the request as connection_invalid and is no hold. Killed by
+    # "sender client key: a stored chain that the write policy refuses holds the request, and a
+    # request of another connection is delivered".
+    ("49-stored-chain-judged-by-the-write-policy", "outbound_sender.cpp", [
+        ("        if (validate_stored_connection(checked, deps_.catalogue))\n",
+         "        if (validate_connection(checked, deps_.catalogue))\n")]),
+    # An expired certificate is held under the key's reason. Killed by "an expired certificate holds
+    # under its own reason, and sends again once the clock is right".
+    ("48-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [
+        ("                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n"
+         "                                  ? SendRefusal::ClientCertificateExpired\n"
+         "                                  : SendRefusal::ClientKeyUnavailable);",
+         "                return refuse(SendRefusal::ClientKeyUnavailable);")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
