@@ -966,14 +966,15 @@ MUTANTS = [
     # 113 the rows are compared by id and effect only
     ("113-comparison-ignores-the-class", ("admin",), A_DAMAGED, [
         (ADMIN_CPP, replace_once("class_of(def) == row.guarantee_class;", "true;"))]),
-    # 114 the fault code does not say which fault of the JSON it was
+    # 114 the fault code does not say which fault of the JSON it was. The `if` above the line keeps
+    # an empty statement, here and in 115: without one it would take in the statement after it
     ("114-fault-code-lacks-the-json-fault", ("admin",), A_UNREADABLE, [
         (ADMIN_CPP, replace_once('code += ":" + std::string{json_fault_name(*pack.error().json)};',
-                                 ""))]),
+                                 ";"))]),
     # 115 the fault code does not say which fault of the definition it was
     ("115-fault-code-lacks-the-definition-fault", ("admin",), A_UNREADABLE, [
         (ADMIN_CPP, replace_once('code += ":" + std::string{definition_fault_name('
-                                 "*pack.error().definition)};", ""))]),
+                                 "*pack.error().definition)};", ";"))]),
     # 116 a list that holds every version reads as cut
     ("116-truncated-at-the-edge", ("admin",), A_LIST, [
         (ADMIN_CPP, replace_once("list.total > static_cast<std::int64_t>(list.packs.size())",
