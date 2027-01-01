@@ -21,8 +21,9 @@ on:
     # first-party C++ directly (no meson/vcpkg), and their entire compile
     # closure is the families listed below (under server/core/src/, agents/shared/,
     # the certificates plugin, the components ZIP reader, a few agent-core and SDK
-    # headers) plus tests/fuzz/ itself. The third-party sources the full-parser
-    # targets link are pinned in .clusterfuzzlite/Dockerfile, which is listed too.
+    # headers, and common/include/yuzu/log_token.hpp for the outbound family) plus
+    # tests/fuzz/ itself. The third-party sources the full-parser targets link are
+    # pinned in .clusterfuzzlite/Dockerfile, which is listed too.
     # Family globs (not exact files) so a sibling header/impl added
     # to a family stays covered. KEEP IN SYNC with BOTH
     # .clusterfuzzlite/build.sh's inputs AND cflite-batch.yml's identical
@@ -76,6 +77,20 @@ on:
       - 'server/core/src/guardian_resilience_schema*'
       - 'server/core/src/guardian_schema_registry*'
       - 'server/core/src/result_parsing*'
+      - 'server/core/src/outbound_pack*'
+      - 'server/core/src/outbound_request_definition*'
+      - 'server/core/src/outbound_conditions*'
+      - 'server/core/src/outbound_outcome_rules*'
+      - 'server/core/src/outbound_strict_json*'
+      - 'server/core/src/outbound_retry_after*'
+      - 'server/core/src/outbound_registry*'
+      - 'server/core/src/outbound_encoders*'
+      - 'server/core/src/outbound_url_policy*'
+      - 'server/core/src/outbound_sha256*'
+      - 'server/core/src/json_value_budget*'
+      - 'server/core/src/mcp_jsonrpc*'
+      - 'common/include/yuzu/log_token.hpp'
+      - 'sdk/include/yuzu/secure_zero.hpp'
       - 'sdk/include/yuzu/plugin.h'
       - 'sdk/include/yuzu/string_utils.hpp'
       - 'agents/shared/zip_directory*'

@@ -96,9 +96,11 @@ that reads it. It claims no control: the store is a record, not an integrity con
    the error log line, the gauge, and the sample alert if an operator loads it; how long the
    log is kept is the operator's choice. A later feature that sends from a stored version must
    check that version when it uses it, refuse a bad one, and decide whether that refusal is audited.
-   The parser accepts exactly one registry version, so after `kOutboundRegistryVersion` is raised
-   it refuses a stored version that states another one. A later feature that parses a stored
-   version must expect that, and an imported pack then needs a new version to be accepted.
+   The parser accepts registry versions 6 and 7 (`kMinOutboundRegistryVersion` to
+   `kOutboundRegistryVersion`), so it refuses a stored version that states a number outside that
+   range, and raising the minimum refuses more of them. A later feature that parses a stored
+   version must expect that, and an imported pack that states a refused number must be revised and
+   stored as a new pack version.
 7. **Provenance means "first recorded by this database".** `recorded_at` and `recorded_build` say
    when and by which build this database first stored the version. A version that this database
    does not hold is stored at the next start, with that start's time and build. For a shipped row

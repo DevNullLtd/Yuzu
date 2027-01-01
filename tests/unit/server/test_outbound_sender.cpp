@@ -72,6 +72,41 @@ const char* sender_pack_json() {
 })json";
 }
 
+/// A pack whose rules read conditions: a class D mutation and a class C one with the same rules.
+std::string conditions_pack_json() {
+    const auto mutation = [](std::string_view id, std::string_view body, std::string_view cls) {
+        return std::string{R"json({"id": ")json"} + std::string{id} +
+               R"json(", "effect": "mutation", "method": "post", "path_segments": ["api", ")json" +
+               std::string{id} + R"json("],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": )json" +
+               std::string{body} + R"json(,
+    "rules": [{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+               "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                         "op": "eq", "value": 0}]},
+              {"status_lo": 200, "status_hi": 200, "outcome": "ambiguous",
+               "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                         "op": "gt", "value": 0}]}],
+    "guarantee": )json" +
+               std::string{cls} + "}";
+    };
+    return R"json({
+  "pack_format": 1, "registry_version": 7, "name": "conditions_api", "version": 1,
+  "definitions": [)json" +
+           mutation("create_record", R"json({"title": {"$var": "title"}})json",
+                    R"json({"class": "none"})json") +
+           "," +
+           mutation("create_checked",
+                    R"json({"title": {"$var": "title"}, "ref": {"$wire_key": true}})json",
+                    R"json({"class": "probe_reconcile", "body_pointer": "/ref",
+                  "probe": "find_record", "settle_delay_seconds": 30, "on_absent": "hold"})json") +
+           R"json(,
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
+})json";
+}
+
 /// A pack that declares the headers that carry its budget: the count left in the window and the
 /// time the window ends, as epoch seconds. `scope` is "group" or "definition". It has two
 /// definitions, so a budget shared by both and one kept per definition can be told apart.
@@ -174,7 +209,7 @@ DefinitionCatalogue make_catalogue() {
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
           budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()},
-          probe_budget_pack_json()}) {
+          probe_budget_pack_json(), conditions_pack_json()}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -441,6 +476,8 @@ struct Rig {
                           {"probe_api", "find_record"},        {"probe_api", "create_ref"},
                           {"probe_api", "find_ref"},           {"probe_api", "create_strict"},
                           {"probe_api", "find_strict"}};
+        for (const char* id : {"create_record", "create_checked", "find_record"})
+            c.spec.allowed.push_back({"conditions_api", id});
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -2102,6 +2139,45 @@ TEST_CASE("sender: an unclear send of a class C mutation opens its check and sen
     CHECK_FALSE(settle.duplicate_found);
     CHECK((settle.reason == "ambiguous_send" || settle.reason == "sender_exception"));
     CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: a success a condition cannot be read from is not recorded as delivered",
+          "[outbound_sender]") {
+    const char* id = "create_record";
+    const char* body = "";
+    auto probe = ProbeStep::None;
+    SECTION("a list that is not a list") {
+        body = R"({"items":"x"})";
+    }
+    SECTION("a body that is not JSON") {
+        body = "<html>";
+    }
+    SECTION("a rule that calls it ambiguous") {
+        body = R"({"items":[{"state":"failed"}]})";
+    }
+    SECTION("a class C mutation opens its check") {
+        id = "create_checked";
+        body = R"({"items":"x"})";
+        probe = ProbeStep::Open;
+    }
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("conditions_api", id)};
+    rig.transport.result = definite(200, body);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].reason == "ambiguous_send");
+    CHECK(rig.backend.settles[0].probe == probe);
+    // The same definition, with an answer that can be read.
+    Rig clean;
+    clean.backend.queue = {clean.pack_record("conditions_api", id)};
+    clean.transport.result = definite(200, R"({"items":[{"state":"ok"}]})");
+    CHECK(clean.tick() == 1);
+    REQUIRE(clean.backend.settles.size() == 1);
+    CHECK(clean.backend.settles[0].to == S::Delivered);
+    CHECK(clean.backend.settles[0].reason == "delivered");
 }
 
 TEST_CASE("sender: a mutation of any other class opens no check",

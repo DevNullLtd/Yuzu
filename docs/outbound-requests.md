@@ -186,7 +186,7 @@ sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a 
 A caller key is optional over REST, unless the submit carries an ordering key (then it is required), and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
 submitters can use the same key, and one cannot learn that another used it. A request with a key
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
-the connection, the registry version, the canonical variable bytes and, when one was given, the ordering key.
+the connection, the registry version the pack states, the canonical variable bytes and, when one was given, the ordering key.
 
 - The submit checks above run first. If they pass, the same key and the same payload returns the
   first request, with `existing`, whatever its state, and even when the queue is full. A repeat submit is
@@ -1038,7 +1038,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
 - **The payload digest has no secret key.** It is a SHA-256 over the pack, its version and digest,
-  the definition, the connection, the registry version and the values, and the ordering key when
+  the definition, the connection, the registry version the pack states and the values, and the ordering key when
   the request has one, and it is kept on the request and on its dedup record. A reader of the database or of a backup who already holds a candidate set
   of values can check whether it matches, so for a short or guessable value the digest is not a
   pseudonym. Keep database and backup access to the people who may see the values themselves.

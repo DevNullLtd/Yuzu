@@ -106,7 +106,10 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
    of the sender thread covers every worker.
 10. **Per-result handling replaces the conservative table.** Delivered, and a success whose
     reference or body could not be read (`delivered_reference_unknown`, flagged in the audit row),
-    end `delivered`; a definite refusal ends `dead`; a refused credential (401) waits 15 minutes in
+    end `delivered`. The exception is a definition whose rules for that status have conditions on the
+    body: a complete success answer whose body or conditions cannot be read, or that such a rule calls
+    ambiguous, is ambiguous and waits as every ambiguous answer does. A definite refusal ends `dead`;
+    a refused credential (401) waits 15 minutes in
     `retry_wait` and holds the connection for the same time (a rotated credential is an operator's
     fix, and ending the request `dead` would burn every request queued behind one bad credential;
     the delivery contract's original table says `dead` for a definite rejection, so this departs from it for 401 only); a

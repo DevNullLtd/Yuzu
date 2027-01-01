@@ -256,6 +256,8 @@ was given, never its value.
   [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
+  The vendor may have done only part of the work: see
+  [how to decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
 - **A class C request checks first.** A request of a pack that declares guarantee class C
@@ -481,7 +483,7 @@ a caller key, a small record (the key, the payload digest, the final state and r
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
 of the same key and payload within 210 days of the request ending returns the original answer.
 The digest is a SHA-256 with no secret key, over the pack, its version and digest, the definition,
-the connection, the registry version and the values, and the ordering key when the request has one. A reader of the database or of a backup who
+the connection, the registry version the pack states and the values, and the ordering key when the request has one. A reader of the database or of a backup who
 already holds a candidate set of values can check whether it matches, so for a short or guessable
 value the digest is not a pseudonym. This is a design limit: keep database and backup access to the
 people who may see the values themselves. Keying the digest is tracked in #10961.

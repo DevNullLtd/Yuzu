@@ -1786,8 +1786,9 @@ MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
         wait(RequestState::RetryWait, reason::kReadFailed, reason::kReadFailed);
         return out;
     case ContractOutcome::EffectAssumed:
-        // A success whose reference or body could not be read: the effect almost certainly
-        // happened, and waiting for an operator would invite a duplicate. Delivered, flagged.
+        // A success whose reference could not be read, or whose body could not when no rule for the
+        // status has conditions: the effect almost certainly happened, and waiting for an operator
+        // would invite a duplicate. Delivered, flagged.
         set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,
             reason::kDeliveredReferenceUnknown);
         return out;

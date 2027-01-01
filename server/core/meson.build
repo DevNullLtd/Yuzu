@@ -756,6 +756,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
     'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure leaf)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
