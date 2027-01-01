@@ -10806,6 +10806,18 @@ McpServer::HandlerFn McpServer::build_handler(
                 return true;
             };
 
+            // Keep missing, unowned and concurrently deleted sets indistinguishable.
+            auto rs_not_found = [&](const std::string& rs_id) {
+                const auto cid = yuzu::server::detail::make_correlation_id();
+                const auto reason = "not found or not owned correlation_id=" + cid;
+                const bool tool_ok = mcp_audit("denied", "id=" + rs_id + " reason=" + reason);
+                const bool access_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "result_set.access", "denied", "ResultSet", rs_id, reason);
+                res.set_content(a4_error(kInvalidParams, "RESULT_SET_NOT_FOUND: result set not found",
+                                         {}, /*retry_after_ms=*/-1, cid, tool_ok && access_ok),
+                                "application/json");
+            };
+
             // #2146 Batch B2 — shared across the 12 result-set MCP tools.
             //
             // `rs_load_owned`: owner-scoped result-set fetch, matching
@@ -10836,23 +10848,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::optional<ResultSet>& row = *row_result;
                 if (!row || row->owner_principal != session->username) {
-                    mcp_audit("denied", "id=" + rs_id + " reason=not found or not owned");
-                    // #2146 Batch B2 review fix: also emit the structured
-                    // result_set.access audit REST's own load_owned twin uses
-                    // (target_type=ResultSet, target_id=rs_id) - the generic
-                    // mcp_audit call above records this under target_type=
-                    // mcp_tool with the id only in free text, so an auditor
-                    // filtering by ResultSet target/id previously missed every
-                    // MCP-sourced ownership-probe denial across all 12 tools
-                    // that share this helper.
-                    (void)audit_fn(req, "result_set.access", "denied", "ResultSet", rs_id,
-                                   "not found or not owned");
-                    // retry-hint-exempt: not found/not owned, a permanent
-                    // outcome — existence-oracle-safe (matches REST's 404).
-                    res.set_content(
-                        error_response(id, kInvalidParams,
-                                       "RESULT_SET_NOT_FOUND: result set not found"),
-                        "application/json");
+                    rs_not_found(rs_id);
                     return std::nullopt;
                 }
                 return row;
@@ -21823,13 +21819,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                                                static_cast<int>(limit), gate.scope);
                 if (!page) {
                     if (page.error() == ResultSetError::NotFound) {
-                        mcp_audit("denied", "id=" + rs_id + " reason=not found or not owned");
-                        (void)audit_fn(req, "result_set.access", "denied", "ResultSet", rs_id,
-                                       "not found or not owned");
-                        // retry-hint-exempt: the set no longer exists.
-                        res.set_content(error_response(id, kInvalidParams,
-                                                       "RESULT_SET_NOT_FOUND: result set not found"),
-                                        "application/json");
+                        rs_not_found(rs_id);
                         return;
                     }
                     const bool audit_ok = mcp_audit("failure", rs_id);

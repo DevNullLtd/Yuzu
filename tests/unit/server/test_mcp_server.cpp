@@ -54537,9 +54537,10 @@ TEST_CASE("MCP get_result_set_members: deletion after ownership validation retur
         return {.admitted = true, .scope = std::nullopt};
     };
     ts.start();
-    auto res = ts.call(
+    const std::string request =
         R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_result_set_members","arguments":{"id":")" +
-        seeded->id + R"("}}})");
+        seeded->id + R"("}}})";
+    auto res = ts.call(request);
     REQUIRE(res);
     REQUIRE(deleted.load());
     auto body = nlohmann::json::parse(res->body);
@@ -54548,6 +54549,18 @@ TEST_CASE("MCP get_result_set_members: deletion after ownership validation retur
     CHECK(body["error"]["code"] == kInvalidParams);
     CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_NOT_FOUND") !=
           std::string::npos);
+    const auto& data = body.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    CHECK(data.at("retry_after_ms").is_null());
+
+    // An initially missing set must return the same public failure shape.
+    auto again = ts.call(request);
+    REQUIRE(again);
+    const auto missing = nlohmann::json::parse(again->body).at("error");
+    CHECK(missing.at("code") == body.at("error").at("code"));
+    CHECK(missing.at("message") == body.at("error").at("message"));
+    CHECK_FALSE(missing.at("data").at("correlation_id").get<std::string>().empty());
+    CHECK(missing.at("data").at("retry_after_ms").is_null());
 }
 
 TEST_CASE("MCP get_result_set_members: the caller's CURRENT fleet-read scope reaches the SQL "
