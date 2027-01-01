@@ -2458,6 +2458,7 @@ endpoint per event, with the server receipt time as `last_seen` (ADR-0012: the s
 owner of its schema, and the write is fail-soft). A report that breaks the record grammar is
 acknowledged and counted as `dropped`, never asked for again. A hash-only report is answered
 `need_full`. There is no read surface; the authority rule for the date is in ADR-0070's update.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
