@@ -815,6 +815,21 @@ TEST_CASE("walk plan: a resumed disk slice whose plan the deadline ended asks ag
     CHECK(next.trailer().find("coverage=complete") != std::string::npos);
 }
 
+TEST_CASE("walk plan: a share spelling the plan gives no row of its own is still a note", "[certificates_walk][plan]") {
+    // A local volume listed under the Data volume, and a share listed root-relative inside it: the volume's walk
+    // leaves out the share's other spelling, and this walk's leg names nothing there.
+    const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data/mnt", "apfs", 2),
+                                 mount("/mnt/x", "nfs4", 3)},
+                                fsr::Os::macos);
+    const std::string other = "/System/Volumes/Data/mnt/x";
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/System/Volumes/Data/mnt"});
+    CHECK(std::ranges::count(v.units[1].prune, other) == 1);
+    const auto* note = note_named(v, "walk:" + other);
+    REQUIRE(note != nullptr);
+    CHECK(note->status.state == cd::CoverageState::not_attempted);
+    CHECK(note->status.reason.view() == "network_mount");
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);

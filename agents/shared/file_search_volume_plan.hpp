@@ -358,6 +358,17 @@ struct VolumePlan {
     return trees(plan.units);
 }
 
+/// The refused rows of a plan of "/" for a caller whose walk takes no Unit::respelled list: the plan's own, then a
+/// network_mount row per re-spelled entry. A plan of "/" with no firmlink list re-spells one thing, a share's other
+/// spelling that the share's own row does not stand for.
+[[nodiscard]] inline std::vector<Refused> refused_with_respelled(const VolumePlan& plan) {
+    std::vector<Refused> out = plan.refused;
+    for (const Unit* tree : trees(plan))
+        for (const std::string& path : tree->respelled)
+            out.push_back({path, {}, Reason::network_mount});
+    return out;
+}
+
 /// The fstype column of a refused row whose volume the kernel marks removable (a Windows removable drive reads the same).
 inline constexpr std::string_view kRemovableVolume = "removable";
 

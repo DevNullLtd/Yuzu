@@ -106,6 +106,18 @@ TEST_CASE("imprint volumes: a macOS table keeps the system volume, refuses its d
           Strs{"/System/Volumes/Data", "/System/Volumes/Update/mnt1", "/dev"});
 }
 
+TEST_CASE("imprint volumes: a share spelling the plan gives no row of its own is still refused", "[imprint][volumes]") {
+    // A local volume listed under the Data volume, and a share listed root-relative inside it.
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/Data/mnt", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/mnt/x", "nfs4", "0:9", "/", "server:/x");
+    const ImprintPlan p = plan_posix(m.table(), Os::macos);
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/", "/System/Volumes/Data/mnt"});
+    CHECK(reason_of(p, "/System/Volumes/Data/mnt/x") == "network_mount");
+}
+
 TEST_CASE("imprint volumes: a removable macOS volume is indexed", "[imprint][volumes]") {
     Mounts m;
     m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/card", "apfs", "1:3", "/", "/dev/disk5s1");

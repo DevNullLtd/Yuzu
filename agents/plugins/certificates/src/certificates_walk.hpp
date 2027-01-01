@@ -218,7 +218,7 @@ using scan::without_volume;
             }
             v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os), u.network});
         }
-        for (const fsr::Refused& r : plan->refused) {
+        for (const fsr::Refused& r : fsr::refused_with_respelled(*plan)) {
             if (in_user_dir(r.mount_point, v))
                 continue;
             if (r.mount_point.size() > kMaxWalkPathBytes) {
