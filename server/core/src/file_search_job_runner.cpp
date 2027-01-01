@@ -78,7 +78,8 @@ AuditEvent job_event(std::int64_t now_ms, const std::string& principal,
 /// The detail of a create row: the refusal token (absent on `requested`), then the request by its
 /// counts and its bounded texts. The target ids are counted, never written.
 std::string create_detail(const FileSearchJobRunner::JobSpec& spec, std::size_t targets, bool confirm,
-                          std::string_view reason, std::string_view approval_id) {
+                          std::string_view reason, std::string_view approval_id,
+                          std::string_view selector) {
     std::string out;
     if (!reason.empty()) {
         out += "reason=";
@@ -88,6 +89,11 @@ std::string create_detail(const FileSearchJobRunner::JobSpec& spec, std::size_t 
     out += "targets=" + std::to_string(targets) + " confirmed=" + (confirm ? "true" : "false") +
            " kinds=" + bounded_token(spec.kinds) + " root=" + bounded_token(spec.root) +
            " pattern=" + bounded_token(spec.pattern);
+    // Neutralised and bounded where it was built.
+    if (!selector.empty()) {
+        out += ' ';
+        out += selector;
+    }
     // Only the head of an approval id is evidence: enough to find the ticket, never the whole.
     if (!approval_id.empty())
         out += " approval=" + ::yuzu::log_token(approval_id.substr(0, 8));
@@ -303,7 +309,8 @@ FileSearchJobRunner::create(const JobSpec& spec, std::vector<std::string> target
     const auto row = [&](std::string_view result, std::string_view job_id,
                          std::string_view reason) {
         return job_event(d_.now_ms(), creator, origin, kCreateVerb, result, job_id,
-                         create_detail(spec, named, confirm, reason, approval_id));
+                         create_detail(spec, named, confirm, reason, approval_id,
+                                       origin.target_selector));
     };
     // A refusal for a reason that is the caller's is evidenced by one row, best effort: a row
     // that does not persist changes nothing, and the caller gets the same token.

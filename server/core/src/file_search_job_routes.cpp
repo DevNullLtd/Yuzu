@@ -205,6 +205,12 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
     return ::yuzu::log_token(approval_id.substr(0, 8));
 }
 
+/// How an audit row names a selector: the expression, bounded and neutralised, and its arm.
+[[nodiscard]] std::string selector_text(const software_sync::Selector& sel) {
+    return "scope=" + software_sync::audit_token(sel.expr) +
+           " arm=" + std::string(dispatch_arm_label(sel.arm));
+}
+
 /// The creator needs an approval and named none: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
@@ -227,7 +233,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         // row. Under `role_or_approval`, `create` judged it moments ago and passed: a fault since.
         if (rule == ApprovalRule::approval_always && subject.error() != "unavailable")
             (void)audit("denied", "reason=" + subject.error() +
-                                      " targets=" + std::to_string(rq.agent_ids.size()));
+                                      " targets=" + std::to_string(rq.agent_ids.size()) +
+                                      (rq.selector ? " " + selector_text(*rq.selector) : ""));
         return refused(subject.error());
     }
     const auto pending = p.pending_count_for(username);
@@ -334,13 +341,20 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
     if (!rq.selector)
         return create_or_approve(ports, metrics, rule, rq, session.username, origin, audit);
     auto ids = resolve_selector(ports, session, *rq.selector);
-    if (!ids)
+    if (!ids) {
+        // A refusal of the selector is the caller's and leaves one row; a fault of the server
+        // leaves none.
+        if (ids.error() != "unavailable")
+            (void)audit("denied", "reason=" + ids.error() + " " + selector_text(*rq.selector));
         return refused(ids.error());
+    }
     // From here a selector request is the id request of the devices it names: the same judgment,
-    // approval subject and audit counts.
+    // approval subject and audit counts. Its rows also name the selector.
     api::CreateRequest named = rq;
     named.agent_ids = std::move(*ids);
-    return create_or_approve(ports, metrics, rule, named, session.username, origin, audit);
+    FileSearchJobRunner::Origin named_origin = origin;
+    named_origin.target_selector = selector_text(*rq.selector);
+    return create_or_approve(ports, metrics, rule, named, session.username, named_origin, audit);
 }
 
 FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
@@ -353,7 +367,8 @@ FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for
             .source_ip = std::move(ev.source_ip),
             .user_agent = std::move(ev.user_agent),
             .session_id = std::move(ev.session_id),
-            .principal_class = std::move(ev.principal_class)};
+            .principal_class = std::move(ev.principal_class),
+            .target_selector = {}}; // `start` fills it for a selector request
 }
 
 void count_results(yuzu::MetricsRegistry* metrics, std::string_view result) {

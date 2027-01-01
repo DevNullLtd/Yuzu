@@ -1883,6 +1883,7 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
         int status;
         const char* reason;
         bool resolves; ///< `resolve` was asked
+        const char* named; ///< how the denied row names the selector; unused for a fault
     };
     using Status = software_sync::Resolved::Status;
     const auto group = selector_body("scope", "group:g1");
@@ -1890,25 +1891,25 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
     const auto expr = selector_body("scope_expression", "ostype ==");
     const std::vector<Case> cases{
         {"visibility unknown", group, [](Rig& r) { r.unfiltered_answer.reset(); }, 503,
-         "unavailable", false},
+         "unavailable", false, ""},
         {"fleet grant unknown", all, [](Rig& r) { r.fleet_admin_answer.reset(); }, 503,
-         "unavailable", false},
+         "unavailable", false, ""},
         {"all devices by a filtered caller who holds the grant", all,
-         [](Rig& r) { r.unfiltered_answer = false; }, 403, "fleet_wide_required", false},
+         [](Rig& r) { r.unfiltered_answer = false; }, 403, "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
         {"all devices without the grant", all, [](Rig& r) { r.fleet_admin_answer = false; }, 403,
-         "fleet_wide_required", false},
+         "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
         {"all devices spelled as an expression", selector_body("scope_expression", "__all__"),
-         [](Rig& r) { r.fleet_admin_answer = false; }, 403, "fleet_wide_required", false},
+         [](Rig& r) { r.fleet_admin_answer = false; }, 403, "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
         {"an expression that does not parse", expr,
-         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 400, "invalid_scope", true},
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 400, "invalid_scope", true, "scope=ostype___ arm=scope"},
         {"a group is never an invalid expression", group,
-         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 503, "unavailable", true},
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 503, "unavailable", true, ""},
         {"an aborted read", group, [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503,
-         "unavailable", true},
+         "unavailable", true, ""},
         {"a list that may be missing devices", all,
-         [](Rig& r) { r.resolved_answer.partial_list = true; }, 503, "unavailable", true},
+         [](Rig& r) { r.resolved_answer.partial_list = true; }, 503, "unavailable", true, ""},
         {"the resolver saw other visibility", group,
-         [](Rig& r) { r.resolved_answer.caller_unfiltered = false; }, 503, "unavailable", true}};
+         [](Rig& r) { r.resolved_answer.caller_unfiltered = false; }, 503, "unavailable", true, ""}};
     for (const auto& c : cases) {
         for (const char* approval : {"", "ticket-1"}) {
             INFO(c.name << " approval=" << approval);
@@ -1924,6 +1925,15 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
             CHECK(rig.selectors.size() == (c.resolves ? 1u : 0u));
             CHECK(rig.calls.size() == (c.resolves ? 3u : 2u)); // nothing past the resolution
             CHECK(has_header(*res, "Retry-After") == (c.status == 503));
+            // A refusal of the caller's own is one row naming the selector; a fault is none.
+            if (c.status == 503) {
+                CHECK(rig.audit.empty());
+            } else {
+                REQUIRE(rig.audit.size() == 1);
+                CHECK(rig.audit.front().result == "denied");
+                CHECK(rig.audit.front().detail ==
+                      std::string("reason=") + c.reason + " " + c.named);
+            }
         }
     }
     // A filtered caller may name a group: the resolver confines it.
@@ -1934,4 +1944,42 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
     CHECK(rig.post(group)->status == 202);
     REQUIRE(rig.selectors.size() == 1);
     CHECK(rig.selectors.front().arm == DispatchArm::Group);
+}
+
+TEST_CASE("file search job routes: every create row of a selector request names the selector, "
+          "bounded and neutralised",
+          "[file_search_job][routes]") {
+    SECTION("the job's own rows get it through the origin") {
+        Rig rig;
+        CHECK(rig.post(selector_body("scope", "group:g1"))->status == 202);
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().origin.target_selector == "scope=group:g1 arm=group");
+        CHECK(rig.post(create_body())->status == 202);
+        CHECK(rig.creates.back().origin.target_selector.empty());
+    }
+    SECTION("an expression longer than a row keeps is cut") {
+        Rig rig;
+        rig.resolved_answer.status = software_sync::Resolved::Status::InvalidScope;
+        const std::string expr(1000, '=');
+        CHECK(rig.post(selector_body("scope_expression", expr.c_str()))->status == 400);
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().detail ==
+              "reason=invalid_scope scope=" + std::string(128, '_') + "... arm=scope");
+    }
+    SECTION("a refusal before an approval is asked for names it too") {
+        Rig rig;
+        rig.precheck_answer = std::unexpected(std::string("confirmation_required"));
+        const auto request = api::parse_create_request(selector_body());
+        REQUIRE(request.has_value());
+        std::vector<std::string> rows;
+        const routes::CreateAudit audit = [&](std::string_view, const std::string& detail) {
+            rows.push_back(detail);
+            return true;
+        };
+        CHECK(routes::start(rig.ports(), &rig.metrics, routes::ApprovalRule::approval_always,
+                            *request, rig.session, {}, audit)
+                  .token == "confirmation_required");
+        CHECK(rows == std::vector<std::string>{
+                          "reason=confirmation_required targets=2 scope=__all__ arm=broadcast"});
+    }
 }

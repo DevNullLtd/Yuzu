@@ -197,6 +197,10 @@ public:
         std::string user_agent;
         std::string session_id;
         std::string principal_class;
+        /// The selector a `scope` / `scope_expression` request named its devices by, as
+        /// `scope=<token> arm=<arm>` with the expression bounded and neutralised. Empty for a
+        /// request that named ids. The create rows carry it.
+        std::string target_selector;
     };
 
     /// What `cancel` answers: the job's status and reason after the call, and whether this call
@@ -331,8 +335,9 @@ public:
     /// that passes every check writes its `requested` row BEFORE the job is stored and is refused
     /// `audit_unavailable`, with nothing stored, when that row did not persist; a store failure
     /// after it writes a `failure` row, best effort. Each row names the request by the number of
-    /// target ids it carried, never the ids, and every caller-supplied text is cut to 256 bytes
-    /// and neutralised, so a row is small whatever the request held.
+    /// target ids it carried, never the ids (and, from `origin`, the selector that named them),
+    /// and every caller-supplied text is cut to 256 bytes and neutralised, so a row is small
+    /// whatever the request held.
     ///
     /// Approval. A non-empty `approval_id` replaces the administrator check: the ticket must be
     /// well formed (`is_valid_approval_id`, else `approval_refused`), `Deps::approval_covers` must
