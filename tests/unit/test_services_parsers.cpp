@@ -1100,6 +1100,33 @@ TEST_CASE("set_start_mode_linux: disabled never reads a prior state, so its mask
 
 // ── list with resolve: systemctl show ────────────────────────────────────────
 
+// ── list with resolve: Windows names the enumeration left out ────────────────
+
+TEST_CASE("services: a Windows list looks up only the watched names it did not print",
+          "[services][windows][resolve]") {
+    using yuzu::services::windows_unlisted_names;
+    CHECK(windows_unlisted_names("spooler,MSSQL$X,Hidden Svc,a|b,,", {"Spooler"}) ==
+          Argv{"MSSQL$X", "Hidden Svc"});
+    CHECK(windows_unlisted_names("", {}).empty());
+    std::string many;
+    for (int i = 0; i < 40; ++i)
+        many += std::format("s{},", i);
+    CHECK(windows_unlisted_names(many, {}).size() == yuzu::services::kMaxResolveUnits);
+}
+
+TEST_CASE("services: a Windows service is absent only when opening it says so",
+          "[services][windows][resolve]") {
+    using yuzu::services::windows_unlisted_verdict;
+    using enum yuzu::services::WinUnlisted;
+    CHECK(windows_unlisted_verdict(1060 /*does not exist*/, false, 0) == absent);
+    CHECK(windows_unlisted_verdict(5 /*access denied*/, false, 0) == unread);
+    CHECK(windows_unlisted_verdict(1115 /*shutting down*/, false, 0) == unread);
+    CHECK(windows_unlisted_verdict(0, false, 0) == unread); // opened, state not read
+    CHECK(windows_unlisted_verdict(0, true, 0x10 /*own process*/) == listed);
+    CHECK(windows_unlisted_verdict(0, true, 0x20 /*shared process*/) == listed);
+    CHECK(windows_unlisted_verdict(0, true, 0x1 /*kernel driver*/) == absent);
+}
+
 TEST_CASE("services: a resolve list asks only about names systemd can be asked about",
           "[services][linux][resolve]") {
     using yuzu::services::systemd_resolve_units;

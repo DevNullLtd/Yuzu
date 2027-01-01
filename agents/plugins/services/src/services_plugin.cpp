@@ -247,6 +247,53 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complet
     return services;
 }
 
+static_assert(yuzu::services::kWinErrorServiceDoesNotExist == ERROR_SERVICE_DOES_NOT_EXIST);
+static_assert(yuzu::services::kWinServiceWin32 == SERVICE_WIN32);
+
+// One `svc|` row for each watched name of `resolve` that the enumeration left out and that is a
+// service all the same. False, with the result status set, when a name cannot be told.
+bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
+                         const std::vector<ServiceInfo>& listed) {
+    std::vector<std::string> listed_names;
+    for (const auto& s : listed)
+        listed_names.push_back(s.name);
+    const auto names = yuzu::services::windows_unlisted_names(resolve, listed_names);
+    if (names.empty())
+        return true;
+
+    yuzu::win::ScHandle scm;
+    scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    bool whole = static_cast<bool>(scm);
+    for (const auto& name : names) {
+        if (!scm)
+            break;
+        yuzu::win::ScHandle svc;
+        svc.reset(OpenServiceW(scm.get(), to_wide(name).c_str(), SERVICE_QUERY_STATUS));
+        const DWORD open_error = svc ? ERROR_SUCCESS : GetLastError();
+        SERVICE_STATUS_PROCESS status{};
+        DWORD needed = 0;
+        const bool status_read =
+            svc && QueryServiceStatusEx(svc.get(), SC_STATUS_PROCESS_INFO,
+                                        reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed);
+        switch (yuzu::services::windows_unlisted_verdict(open_error, status_read,
+                                                         status.dwServiceType)) {
+        case yuzu::services::WinUnlisted::listed:
+            ctx.write_output(yuzu::services::windows_service_row(
+                name, name, service_state_str(status.dwCurrentState), "unknown"));
+            break;
+        case yuzu::services::WinUnlisted::unread:
+            whole = false;
+            break;
+        case yuzu::services::WinUnlisted::absent:
+            break;
+        }
+    }
+    if (!whole)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "services:service_unreadable");
+    return whole;
+}
+
 #elif defined(__linux__)
 
 using ServiceInfo = yuzu::services::SystemdUnitEntry;
@@ -725,7 +772,8 @@ private:
 #endif
     }
 
-    // `resolve` is read by the Linux leg alone.
+    // `resolve` carries the watched names: Linux asks systemd about each, Windows opens each one
+    // the enumeration left out.
     int do_list(yuzu::CommandContext& ctx, bool running_only,
                 [[maybe_unused]] std::string_view resolve = {}) {
 #ifdef _WIN32
@@ -740,6 +788,8 @@ private:
             ctx.write_output(yuzu::services::windows_service_row(s.name, s.display_name, s.status,
                                                                  s.startup_type));
         }
+        if (!write_unlisted_rows(ctx, resolve, services))
+            return 1;
 #elif defined(__linux__)
         yuzu::agent::SubprocessResult list_res;
         bool whole = true;

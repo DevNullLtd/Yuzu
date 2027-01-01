@@ -291,6 +291,10 @@ _LIST_PINS = {
         r'set_result_status\(\s*YUZU_RESULT_STATUS_OK,\s*YUZU_RESULT_COMPLETENESS_FULL,\s*""\s*\);\s*return 0;',
     "a failed Windows enumeration returns 1 before any declaration":
         r'"services:enumeration_failed"\);\s*return 1;\s*\}',
+    "a watched name the Windows enumeration left out is opened before the list is declared":
+        r'if \(!write_unlisted_rows\(ctx, resolve, services\)\)\s*return 1;',
+    "a watched name that cannot be told is typed":
+        r'"services:service_unreadable"\);\s*return whole;',
     "the macOS row cap is typed and returns before the clean declaration":
         r'"services:row_cap"\);\s*return 0;\s*\}',
     "a damaged list-units read is typed and marked degraded":
@@ -332,6 +336,7 @@ def main():
     for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
                    '"services:enumeration_failed");\n            return 1;',
                    '"services:row_cap");\n            return 0;',
+                   "if (!write_unlisted_rows(ctx, resolve, services))\n            return 1;",
                    "degraded = !write_alias_rows(ctx, resolve, services);",
                    '"services:malformed_unit_list");\n            degraded = true;',
                    "if (forward_list_degrade(ctx, outcome.res))\n        return false;",

@@ -32,6 +32,7 @@
 #pragma once
 
 #include <launchctl_list.hpp> // yuzu::shared::{LaunchctlRow,LaunchctlParseResult,parse_launchctl_list}
+#include <protection_row_schema.hpp> // yuzu::shared::protection_service_name_ok
 #include <sudo_argv.hpp>      // yuzu::shared::sudo_wrap (the portable two-argument form)
 
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::classify_runner_failure
@@ -321,8 +322,65 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
 
 // ── Linux `list` with `resolve`: the other names systemd gives a unit ────
 
-/// The most units one `resolve` parameter asks systemd about.
+/// The most names of one `resolve` parameter that are acted on.
 inline constexpr std::size_t kMaxResolveUnits = 32;
+
+/// The names of a `resolve` parameter, which joins them with ','.
+[[nodiscard]] inline std::vector<std::string_view> split_resolve(std::string_view resolve) {
+    std::vector<std::string_view> names;
+    while (!resolve.empty()) {
+        const std::size_t comma = std::min(resolve.find(','), resolve.size());
+        names.push_back(resolve.substr(0, comma));
+        resolve.remove_prefix(std::min(comma + 1, resolve.size()));
+    }
+    return names;
+}
+
+// ── Windows `list` with `resolve`: watched names the enumeration left out ─
+
+/// The names of `resolve` that no listed service has, without regard to ASCII case. A name outside
+/// the watched-name grammar is left out, and so is every name past kMaxResolveUnits.
+[[nodiscard]] inline std::vector<std::string>
+windows_unlisted_names(std::string_view resolve, const std::vector<std::string>& listed) {
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    std::vector<std::string> out;
+    for (const std::string_view name : split_resolve(resolve)) {
+        if (out.size() >= kMaxResolveUnits)
+            break;
+        if (yuzu::shared::protection_service_name_ok(name) &&
+            std::ranges::none_of(listed, [&](const std::string& have) {
+                return std::ranges::equal(have, name, {}, lower, lower);
+            }))
+            out.emplace_back(name);
+    }
+    return out;
+}
+
+/// The two Win32 values the verdict below reads (services_plugin.cpp asserts them against
+/// windows.h).
+inline constexpr unsigned long kWinErrorServiceDoesNotExist = 1060;
+inline constexpr unsigned long kWinServiceWin32 = 0x30;
+
+enum class WinUnlisted {
+    absent, ///< no Win32 service of that name: `list` writes no row
+    listed, ///< a Win32 service the enumeration did not print: `list` writes its row
+    unread, ///< it cannot be told: the list is not complete
+};
+
+/// EnumServicesStatusExW leaves out a service the agent may not query, so a name it did not print
+/// is absent only when opening it says the service does not exist, or it is a driver, which the
+/// list never holds. `open_error` is 0 for a successful open.
+[[nodiscard]] inline WinUnlisted windows_unlisted_verdict(unsigned long open_error,
+                                                          bool status_read,
+                                                          unsigned long service_type) {
+    if (open_error == kWinErrorServiceDoesNotExist)
+        return WinUnlisted::absent;
+    if (open_error != 0 || !status_read)
+        return WinUnlisted::unread;
+    return (service_type & kWinServiceWin32) != 0 ? WinUnlisted::listed : WinUnlisted::absent;
+}
 
 /// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
 /// reaches argv only if is_safe_service_name accepts it; `.service` is appended when absent. A
@@ -330,10 +388,9 @@ inline constexpr std::size_t kMaxResolveUnits = 32;
 /// its 255-byte limit) is left out rather than refused, and so is every name past kMaxResolveUnits.
 [[nodiscard]] inline std::vector<std::string> systemd_resolve_units(std::string_view resolve) {
     std::vector<std::string> units;
-    while (!resolve.empty() && units.size() < kMaxResolveUnits) {
-        const std::size_t comma = std::min(resolve.find(','), resolve.size());
-        const std::string_view name = resolve.substr(0, comma);
-        resolve.remove_prefix(std::min(comma + 1, resolve.size()));
+    for (const std::string_view name : split_resolve(resolve)) {
+        if (units.size() >= kMaxResolveUnits)
+            break;
         if (!is_safe_service_name(name))
             continue;
         std::string unit{name};
