@@ -122,7 +122,8 @@ enum class GapCause {
 inline constexpr std::size_t kGapCauseCount = static_cast<std::size_t>(GapCause::slice_cut) + 1;
 
 /// Whether a gap list bounded by `cap` takes a gap of `cause`: any under the cap, past it only the first of its
-/// cause, so no cause is ever only counted. A list holds at most `cap` plus one per cause.
+/// cause, so the first gap of each cause is never left out for the number of gaps. A list holds at most `cap` plus one
+/// per cause.
 // ponytail: a linear scan per gap past the cap; a seen-cause mask if a profile shows it.
 template <class Gaps>
 [[nodiscard]] bool gap_list_takes(const Gaps& gaps, std::size_t cap, GapCause cause) noexcept {
