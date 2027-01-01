@@ -1503,24 +1503,6 @@ TEST_CASE("T-PACK jobs: the bounds hold at both edges", "[outbound_pack]") {
     expect_ok(j);
 }
 
-TEST_CASE("T-PACK jobs: a shipped pack states the lowest version and uses no job word",
-          "[outbound_pack]") {
-    CHECK_FALSE(yuzu::server::kBundledOutboundPacks.empty());
-    for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
-        INFO(file);
-        const auto r = parse_pack(bytes);
-        REQUIRE(r.has_value());
-        CHECK(r->registry_version() == kMinOutboundRegistryVersion);
-        for (const auto& d : r->definitions()) {
-            INFO(d.id);
-            CHECK_FALSE(d.job.has_value());
-            CHECK_FALSE(is_job_poll(d));
-            for (const auto& rule : d.rules)
-                CHECK(rule.outcome != RuleOutcome::JobStarted);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Name, evidence
 // ---------------------------------------------------------------------------------------------

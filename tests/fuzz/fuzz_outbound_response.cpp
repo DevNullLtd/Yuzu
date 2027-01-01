@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -137,7 +138,7 @@ void check_start_verdict(const ob::RequestDefinition& def, int status,
 /// The answer to the poll of `start`, judged again against conditions_hold.
 void judge_job_poll(const ob::RequestDefinition& start, const ob::RequestDefinition& poll,
                     int status, std::string_view body, const ob::EvalContext& ctx,
-                    const std::optional<nlohmann::json>& doc) {
+                    const std::expected<nlohmann::json, ob::JsonFault>& doc) {
     using Out = ob::ContractOutcome;
     const ob::CompleteResponse response{status, {}, body, false};
     const auto v = ob::evaluate_job_poll(start, poll, response, ctx);

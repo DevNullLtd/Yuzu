@@ -287,7 +287,7 @@ TEST_CASE("registry: is_job_reference accepts a plain reference and refuses ever
             b >= 0x21 && b <= 0x7E && c != '/' && c != '\\' && c != '%' && c != '?' && c != '#';
         INFO("byte " << b);
         const std::string alone(1, c);
-        CHECK(is_job_reference(alone) == allowed);
+        CHECK(is_job_reference(alone) == (allowed && c != '.')); // "." alone is a dot segment
         CHECK(is_job_reference("a" + alone + "b") == allowed);
         CHECK(is_job_reference(alone + "b") == allowed);
         CHECK(is_job_reference("a" + alone) == allowed);

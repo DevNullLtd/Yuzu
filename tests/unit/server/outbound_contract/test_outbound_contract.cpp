@@ -32,6 +32,7 @@
 
 #ifndef OUTBOUND_CONTRACT_PURE_ONLY
 #include "../outbound_test_support.hpp"
+#include "bundled_content.hpp"
 #include "outbound_credential_injection.hpp"
 #include "outbound_prepare.hpp"
 #endif
@@ -1064,6 +1065,24 @@ TEST_CASE("T-CON wire: a 5xx with a body is ambiguous, a 2xx over the cap is ass
                 CHECK(v.verdict.evaluation.outcome == Out::EffectAssumed);
                 CHECK_FALSE(v.verdict.extracted.reference.has_value());
             }
+        }
+    }
+}
+
+TEST_CASE("T-CON job: a shipped pack states the lowest version and uses no job word",
+          "[outbound_contract]") {
+    CHECK_FALSE(yuzu::server::kBundledOutboundPacks.empty());
+    for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
+        INFO(file);
+        const auto r = ob::parse_pack(bytes);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == ob::kMinOutboundRegistryVersion);
+        for (const auto& d : r->definitions()) {
+            INFO(d.id);
+            CHECK_FALSE(d.job.has_value());
+            CHECK_FALSE(ob::is_job_poll(d));
+            for (const auto& rule : d.rules)
+                CHECK(rule.outcome != ob::RuleOutcome::JobStarted);
         }
     }
 }
