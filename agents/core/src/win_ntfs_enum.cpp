@@ -33,9 +33,11 @@
 // facts and names reads are over 4x the worst time seen there (ADR-3008 D6): 1.32 ms and, warm,
 // 115.8 ms for 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them
 // in use, ran past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the
-// figures and what stays unbounded. Not measured: the two journal reads (kUsnJournalDeadline), HDD,
-// SATA, USB, a gap above 2.9 million slots, ReFS, a cache cold for the whole MFT, a journal that
-// wraps between two pages.
+// figures and what stays unbounded. The two journal reads (kUsnJournalDeadline) were timed on one
+// Windows 11 host with one SSD, a debug build, elevated: worst 4.2 ms (position) and 5.5 ms (batch),
+// so 5000 ms is over 4x (ADR-3008 D6). Not measured: a journal read after a restart or in a release
+// build, HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache cold for the whole MFT, a
+// journal that wraps between two pages.
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 
