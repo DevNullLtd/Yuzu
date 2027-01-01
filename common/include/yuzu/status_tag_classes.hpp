@@ -77,7 +77,7 @@ inline constexpr std::array<std::string_view, 6> kIntervalKeys = {
 /// Every static state key the agent core emits, in byte order. `yuzu.uptime_s`
 /// is listed while the agent still emits it; ADR-0073 D1 retires it in slice 5
 /// (for `yuzu.started_at`), and that change edits this list.
-inline constexpr std::array<std::string_view, 141> kStateKeys = {
+inline constexpr std::array<std::string_view, 143> kStateKeys = {
     "yuzu.agent_version",
     "yuzu.arch",
     "yuzu.clock_jumps",
@@ -218,6 +218,8 @@ inline constexpr std::array<std::string_view, 141> kStateKeys = {
     "yuzu.spark_running",
     "yuzu.spark_watch_faults",
     "yuzu.sync.installed_software.completeness_unknown_total",
+    "yuzu.sync.installed_software.components_busy_slices_total",
+    "yuzu.sync.installed_software.components_refused_slices_total",
     "yuzu.uptime_s",
 };
 // END kStateKeys

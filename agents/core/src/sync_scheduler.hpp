@@ -375,11 +375,15 @@ template <typename TagMap>
 void emit_sync_component_slice_tags(
     TagMap& tags,
     const std::function<std::optional<std::string>(const std::string& key)>& get_fn) {
-    for (const char* key : {kComponentRefusedSlicesTotalKey, kComponentBusySlicesTotalKey}) {
+    const auto emit = [&](const char* key, const char* tag) {
         const auto total = get_fn(SyncScheduler::kv_key("installed_software", key));
         if (total && positive_digits(*total, 9))
-            tags[std::string("yuzu.sync.installed_software.") + key] = *total;
-    }
+            tags[tag] = *total;
+    };
+    emit(kComponentRefusedSlicesTotalKey,
+         "yuzu.sync.installed_software.components_refused_slices_total");
+    emit(kComponentBusySlicesTotalKey,
+         "yuzu.sync.installed_software.components_busy_slices_total");
 }
 
 } // namespace yuzu::agent
