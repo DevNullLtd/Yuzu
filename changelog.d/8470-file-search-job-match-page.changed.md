@@ -1,1 +1,1 @@
-- **File search jobs search a device with many matches to its end.** The job keeps the first 50 distinct matches of each device and goes on searching. `capped` means the search finished and more matches were found than are kept; `row_capped` is `true` as soon as a match is dropped. (#8470)
+- **File search jobs search a device with many matches to its end.** The job keeps the first 50 distinct matches of each device and goes on searching. `capped` means the search finished and more matches were found than are kept; `row_capped` is `true` as soon as a match is dropped.
