@@ -122,11 +122,11 @@ TEST_CASE(
 TEST_CASE("step-up policy: the request pack import is a kRequired row under its label and the "
           "pack reads have none",
           "[stepup][policy][outbound]") {
-    const auto* import = step_up_policy_for("POST", R"(/api/v1/outbound/packs)");
-    REQUIRE(import != nullptr);
-    CHECK(import->cls == StepUpClass::kRequired);
-    CHECK(import->action_label == "POST /api/v1/outbound/packs");
-    CHECK(step_up_policy_for_label("POST /api/v1/outbound/packs") == import);
+    const auto* import_row = step_up_policy_for("POST", R"(/api/v1/outbound/packs)");
+    REQUIRE(import_row != nullptr);
+    CHECK(import_row->cls == StepUpClass::kRequired);
+    CHECK(import_row->action_label == "POST /api/v1/outbound/packs");
+    CHECK(step_up_policy_for_label("POST /api/v1/outbound/packs") == import_row);
     // The reads are not mutations, and the one write has no other verb.
     CHECK(step_up_policy_for("GET", R"(/api/v1/outbound/packs)") == nullptr);
     CHECK(step_up_policy_for("PUT", R"(/api/v1/outbound/packs)") == nullptr);

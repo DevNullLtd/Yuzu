@@ -4613,7 +4613,9 @@ TEST_CASE("openapi_spec_json(): the request pack import names its parameters, it
     // does is said.
     for (const char* name : {"OutboundPackSummary", "OutboundPackResult"}) {
         INFO(name);
-        const json& schema = schemas.at(name);
+        const json& schema = std::string_view{name} == "OutboundPackResult"
+                                 ? schemas.at(name).at("properties").at("data")
+                                 : schemas.at(name);
         CHECK(schema.at("properties").contains("source_note"));
         CHECK(schema.at("properties").at("source_note").at("enum") ==
               json({"shipped with this server's packs", "imported, not checked by Yuzu"}));

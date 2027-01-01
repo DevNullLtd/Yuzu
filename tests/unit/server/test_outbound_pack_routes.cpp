@@ -748,8 +748,8 @@ TEST_CASE("outbound pack import: each refusal before the store answers its statu
     const std::string octet = "application/octet-stream";
     const std::vector<Case> cases{
         {"no sha256", "origin=o", good, octet, 400, "invalid_sha256", "reason=invalid_sha256"},
-        {"sha256 twice", "sha256=" + d + "&sha256=" + d + "&origin=o", good, octet, 400,
-         "invalid_sha256", "reason=invalid_sha256"},
+        {"sha256 twice", "sha256=" + d + "&sha256=" + std::string(64, '0') + "&origin=o", good,
+         octet, 400, "invalid_sha256", "reason=invalid_sha256"},
         {"sha256 short", "sha256=" + d.substr(0, 63) + "&origin=o", good, octet, 400,
          "invalid_sha256", "reason=invalid_sha256"},
         {"sha256 not hex", "sha256=" + std::string(64, 'g') + "&origin=o", good, octet, 400,

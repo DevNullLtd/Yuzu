@@ -15281,8 +15281,8 @@ protect it like an administrator credential. One person is enough. The check app
 
 | Parameter | Rule |
 |---|---|
-| `sha256` | 64 hexadecimal digits, either case, the SHA-256 of the body's exact bytes. `400` `invalid_sha256` when it is absent, repeated or not 64 hex digits. It shows that the file arrived as sent; it does not show who wrote it |
-| `origin` | 1 to 200 bytes of printable ASCII (`0x20` to `0x7E`), such as a link or a change number. `400` `invalid_origin` when it is absent, repeated, empty, longer or holds another byte. Stored as `source_ref` and shown as what the importer said; the server does not check it. Percent-encode characters that a URL does not allow |
+| `sha256` | 64 hexadecimal digits, either case, the SHA-256 of the body's exact bytes. `400` `invalid_sha256` when it is absent, given with different values or not 64 hex digits. It shows that the file arrived as sent; it does not show who wrote it |
+| `origin` | 1 to 200 bytes of printable ASCII (`0x20` to `0x7E`), such as a link or a change number. `400` `invalid_origin` when it is absent, given with different values, empty, longer or holds another byte. Stored as `source_ref` and shown as what the importer said; the server does not check it. Percent-encode characters that a URL does not allow |
 
 **Request.** `Content-Type` must be `application/octet-stream` or `application/json` (parameters after a
 semicolon are allowed, the name is not case-sensitive); any other type, including the form type that `curl -d`

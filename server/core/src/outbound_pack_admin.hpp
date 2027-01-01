@@ -138,10 +138,10 @@ enum class PackAudience : std::uint8_t { Rest, Mcp };
 enum class PackImportError : std::uint8_t {
     TooLarge,             ///< 413 too_large
     UnsupportedMediaType, ///< 415 unsupported_media_type
-    BadDigestParameter,   ///< 400 invalid_sha256: absent, repeated or not 64 hex digits (either
-                          ///< case is accepted and compared as lower case)
-    BadOrigin, ///< 400 invalid_origin: absent, repeated, empty, over kMaxOriginBytes, or a byte
-               ///< outside 0x20-0x7E
+    BadDigestParameter,   ///< 400 invalid_sha256: absent, given with different values or not 64 hex
+                        ///< digits (either case is accepted and compared as lower case)
+    BadOrigin, ///< 400 invalid_origin: absent, given with different values, empty, over
+               ///< kMaxOriginBytes, or a byte outside 0x20-0x7E
     DigestMismatch,   ///< 400 digest_mismatch
     InvalidPack,      ///< 400 invalid_pack: the parser refused the bytes
     NameReserved,     ///< 400 name_reserved: the name does not start with kImportedNamePrefix
