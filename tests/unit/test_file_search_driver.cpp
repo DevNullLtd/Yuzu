@@ -2456,6 +2456,13 @@ TEST_CASE("file_search driver: a changed unit set between slices ends the search
     CHECK(two.cursor.empty());
     CHECK(starts(row_of(two, "coverage|"), "coverage|partial|"));
     CHECK(starts(row_of(two, "search|"), "search|failed|mount_table_changed|"));
+
+    // a unit that turns into a share between the slices keeps its own row beside the changed table
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "ext4", "8:1").add("/r/data", "nfs4", "0:40");
+    const SliceResult three = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+    CHECK(three.reason == "mount_table_changed");
+    CHECK(count_rows(Run{{three}}, "volume|/r/data|nfs4|not_searched|network_mount|") == 1);
 }
 
 /// Two lettered NTFS volumes, a control file on each, searched as every volume: C: is unit 0, D: unit 1.
@@ -2499,6 +2506,9 @@ TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or i
             CHECK(two.reason == "mount_table_changed");
             CHECK(two.cursor.empty());
             CHECK(count_rows(Run{{two}}, "match|") == 0);
+            // the volume that stopped answering is named beside the changed table, not only lost to it
+            CHECK(count_rows(Run{{two}}, "volume|/D:|unreadable|not_searched|volume_unreadable|") ==
+                  (change == Change::unreadable ? 1 : 0));
         }
     }
 }

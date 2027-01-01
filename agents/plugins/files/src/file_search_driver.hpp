@@ -776,30 +776,31 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
                         fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable), {}, 0);
     }
-    if (outer && outer->units_hash != plan.units_hash) {
-        // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
-        // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
-        const auto why = outer->units_hash == plan.other_source_hash ? fsr::Reason::source_changed
-                                                                       : fsr::Reason::mount_table_changed;
-        return conclude(seed_envelope(inner, plan), {}, Status::failed, fsr::to_token(why), {}, 0);
-    }
-    const std::vector<const Unit*> tree_list = trees(plan); // what the cursor index counts
-    if (outer && outer->index >= tree_list.size())
-        return bare(Status::invalid, to_token(RequestError::bad_cursor));
-
-    const std::size_t index = outer ? outer->index : 0;
     const bool emit_refused = !outer || outer->refused_hash != plan.refused_hash;
-    const std::size_t refused_counted = emit_refused ? plan.refused.size() : 0;
-    // A volume the plan could not list is never searched. The running count carries that, once, so a later slice
-    // whose plan lists every volume (a refused mount went away) still reads partial.
-    const std::size_t dropped_counted = inner.prior_gaps == 0 ? plan.volumes_dropped : 0;
-
     fsr::CoverageEnvelope env = seed_envelope(inner, plan);
     const auto add_refused_rows = [&] {
         if (emit_refused)
             for (const auto& r : plan.refused)
                 env.volumes.push_back(driver_detail::refused_row(r));
     };
+    if (outer && outer->units_hash != plan.units_hash) {
+        // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
+        // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
+        const auto why = outer->units_hash == plan.other_source_hash ? fsr::Reason::source_changed
+                                                                       : fsr::Reason::mount_table_changed;
+        // a mount that is refused now (a volume that stopped answering) is named beside the reason the search ends
+        add_refused_rows();
+        return conclude(env, {}, Status::failed, fsr::to_token(why), {}, 0);
+    }
+    const std::vector<const Unit*> tree_list = trees(plan); // what the cursor index counts
+    if (outer && outer->index >= tree_list.size())
+        return bare(Status::invalid, to_token(RequestError::bad_cursor));
+
+    const std::size_t index = outer ? outer->index : 0;
+    const std::size_t refused_counted = emit_refused ? plan.refused.size() : 0;
+    // A volume the plan could not list is never searched. The running count carries that, once, so a later slice
+    // whose plan lists every volume (a refused mount went away) still reads partial.
+    const std::size_t dropped_counted = inner.prior_gaps == 0 ? plan.volumes_dropped : 0;
 
     // Nothing to walk: every mount in scope was refused (or none could be planned). Never complete.
     if (tree_list.empty()) {
