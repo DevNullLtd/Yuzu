@@ -118,7 +118,7 @@ spec:
         type: string
         displayName: Search Root
         description: >
-          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search. On Linux
+          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search, counting the volumes searched and the mounts refused together. On Linux
           and macOS a root of / is the whole filesystem and * plans exactly as /. A
           trailing slash is ignored; empty, . and .. components, a doubled slash and a NUL
           byte are refused. On Windows the root is a drive path (C:\Users or C:/Users), a
@@ -255,7 +255,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
+        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped: how many gaps were left out of the answer. volumes_dropped: how many searched volumes and refused mounts past the 64 of a plan were left out, the most any slice counted. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_2
