@@ -38,7 +38,7 @@
 #include "tag_store.hpp"
 #include "web_utils.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 #include <yuzu/log_token.hpp>
 
 namespace yuzu::server::detail {

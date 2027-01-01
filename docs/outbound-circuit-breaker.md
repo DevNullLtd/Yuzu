@@ -38,7 +38,7 @@ A 5xx answer to a mutation is never read as a throttle. Each send result is one 
 | A complete response with a 2xx, 3xx or 4xx status other than 429 that was not read as a throttle (this includes 401, 403, 404 and 422: the vendor answered) | Success |
 | A 2xx status line was read but the body was over the cap, truncated, unreadable or encoded | Success |
 | A complete 429 response, or any answer the sender read as a throttle (for example a status on a mutation's not-processed list that carries a `Retry-After`) | Neutral |
-| A refusal by the sender's own policy or capacity (an invalid request, a destination the guard refused, a busy resolver, a local resource limit, a deadline that ran out before the connect) | Neutral |
+| A refusal by the sender's own policy or capacity (an invalid request, a destination the guard refused, a busy resolver, this server's own addresses that could not be read, a local resource limit, a deadline that ran out before the connect) | Neutral |
 | A 2xx answer before the body was acknowledged, an unrecognised outcome, or a status outside 200 to 599 | Neutral |
 | Anything that stops a send before it starts: a paused or denied connection, an unknown authority, a claim that is too short, an unavailable audit store, a spacing or quota hold, a failed token call of an OAuth connection (no access token could be had, so nothing went to the resource), a lost leadership, a stop request | no signal |
 

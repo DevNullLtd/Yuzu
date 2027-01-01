@@ -37,7 +37,7 @@
 /// The crypto (CRL build, CA-key access) is injected as a callback so this module
 /// links no `x509_ca`/`key_provider`; it only reads `CaStore` + calls back.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "ca_store.hpp"
 #include "crypto_api.hpp"               // the filtered /issued list (pure seam)

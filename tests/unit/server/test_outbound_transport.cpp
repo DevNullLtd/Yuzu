@@ -74,8 +74,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2457,6 +2459,257 @@ TEST_CASE("outbound_transport: a vendor that does not ask for a certificate is s
     CHECK(cs[0].head_complete);
     CHECK_FALSE(cs[0].client_cert_requested);
     CHECK(cs[0].client_chain_sha256.empty());
+}
+
+// ── Address rules: this server's own addresses and declared NAT64 prefixes ────
+
+namespace {
+
+using yuzu::server::AddressRules;
+using yuzu::server::net::IpAddr;
+
+/// Rules whose own-address reader answers `own` (nullopt = the set could not be determined) and
+/// counts its calls.
+std::shared_ptr<const AddressRules>
+own_rules(std::optional<std::vector<std::string>> own, std::shared_ptr<std::atomic<int>> reads,
+          std::vector<yuzu::server::oidc::egress::Nat64Prefix> prefixes = {}) {
+    AddressRules r;
+    r.nat64_prefixes = std::move(prefixes);
+    r.own_addresses = [own = std::move(own), reads]() -> std::optional<std::set<IpAddr>> {
+        reads->fetch_add(1);
+        if (!own)
+            return std::nullopt;
+        std::set<IpAddr> out;
+        for (const auto& text : *own)
+            out.insert(*yuzu::server::net::parse_ip_addr(text));
+        return out;
+    };
+    return std::make_shared<const AddressRules>(std::move(r));
+}
+
+ob::TransportConfig with_rules(const HookCounter& hooks,
+                               std::shared_ptr<const AddressRules> rules) {
+    auto c = hooks.config();
+    c.address_rules = std::move(rules);
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("outbound_transport: an own address is NotSent DestinationRefused and is read again on "
+          "each send",
+          "[outbound_transport][outbound_address_rules]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    HookCounter hooks;
+    ob::HttplibOutboundTransport t(with_rules(hooks, own_rules({{"127.0.0.1"}}, reads)),
+                                   fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    // A literal, then a name that resolves to it, then the IPv4-mapped spelling of it.
+    const std::string port = std::to_string(l.port());
+    int expected_reads = 0;
+    for (const auto& url : {l.url(), l.host_url(), "http://[::ffff:7f00:1]:" + port + "/"}) {
+        CAPTURE(url);
+        const auto tr = timed_send(t, post(url, "{}"), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationRefused);
+        CHECK(tr.r.attempts == 0);
+        CHECK(reads->load() == ++expected_reads);
+    }
+    CHECK(hooks.calls->load() == 0); // no client object existed
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 0);
+}
+
+TEST_CASE("outbound_transport: an address that is not the server's own is sent to",
+          "[outbound_transport][outbound_address_rules]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    auto cfg = test_config();
+    cfg.address_rules = own_rules({{"192.0.2.10", "2001:db8::10"}}, reads);
+    ob::HttplibOutboundTransport t(cfg, fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    const auto tr = timed_send(t, request(l.url()), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    CHECK(reads->load() == 1);
+}
+
+TEST_CASE("outbound_transport: a declared prefix refuses a metadata address and finds an own one",
+          "[outbound_transport][outbound_address_rules]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto prefix = yuzu::server::oidc::egress::parse_nat64_prefix("2001:db8:64::/96");
+    REQUIRE(prefix.has_value());
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    HookCounter hooks;
+    // 169.254.169.254 and 127.0.0.1 under the declared prefix; the second is the server's own.
+    ob::HttplibOutboundTransport t(with_rules(hooks, own_rules({{"127.0.0.1"}}, reads, {*prefix})));
+    for (const char* host : {"2001:db8:64::a9fe:a9fe", "2001:db8:64::7f00:1"}) {
+        CAPTURE(host);
+        const auto tr = timed_send(
+            t, post(std::string("http://[") + host + "]:" + std::to_string(l.port()) + "/", "{}"),
+            deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationRefused);
+        CHECK(tr.r.attempts == 0);
+    }
+    CHECK(reads->load() == 1); // the metadata address is refused before the set is read
+    CHECK(hooks.calls->load() == 0);
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 0);
+}
+
+TEST_CASE("outbound_transport: an unreadable or missing own-address set is NotSent "
+          "DestinationResolverBusy",
+          "[outbound_transport][outbound_address_rules]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    struct Case {
+        const char* what;
+        std::shared_ptr<const AddressRules> rules;
+        int want_reads;
+    };
+    std::vector<Case> cases;
+    cases.push_back({"the set could not be determined", own_rules(std::nullopt, reads), 1});
+    cases.push_back({"no reader", std::make_shared<const AddressRules>(), 0});
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        reads->store(0);
+        HookCounter hooks;
+        ob::HttplibOutboundTransport t(with_rules(hooks, c.rules), fixed_lookup({"127.0.0.1"}),
+                                       std::make_shared<net::ResolverPool>());
+        for (const auto& url : {l.url(), l.host_url()}) {
+            const auto tr = timed_send(t, post(url, "{}"), deadline_in(3s));
+            YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationResolverBusy);
+            CHECK(tr.r.attempts == 0);
+        }
+        CHECK(reads->load() == 2 * c.want_reads);
+        CHECK(hooks.calls->load() == 0);
+    }
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 0);
+}
+
+TEST_CASE("outbound_transport: a refused destination is refused with a client certificate too, and "
+          "the certificate is never shown",
+          "[outbound_transport][outbound_address_rules][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+    REQUIRE(l.ok());
+    const auto settings = fx.settings();
+    const auto identity = fx.identity(settings);
+    REQUIRE(identity);
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    struct Case {
+        const char* what;
+        std::shared_ptr<const AddressRules> rules;
+        R want;
+    };
+    const std::vector<Case> cases{
+        {"an own address", own_rules({{"127.0.0.1"}}, reads), R::DestinationRefused},
+        {"the set could not be determined", own_rules(std::nullopt, reads),
+         R::DestinationResolverBusy},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        reads->store(0);
+        HookCounter hooks;
+        ob::HttplibOutboundTransport t(with_rules(hooks, c.rules), fixed_lookup({"127.0.0.1"}),
+                                       std::make_shared<net::ResolverPool>());
+        const auto tr = timed_send(t, identity_request(l, settings, identity), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, c.want);
+        CHECK(tr.r.attempts == 0);
+        CHECK(reads->load() == 1);
+        CHECK(hooks.calls->load() == 0); // no client object existed
+    }
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 0);
+}
+
+TEST_CASE("outbound_transport: the warning for an unreadable own-address set names the cause, "
+          "the host and no address, once per host",
+          "[outbound_transport][outbound_address_rules]") {
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    HookCounter hooks;
+    ob::HttplibOutboundTransport t(with_rules(hooks, own_rules(std::nullopt, reads)),
+                                   fixed_lookup({"198.51.100.7"}),
+                                   std::make_shared<net::ResolverPool>());
+    // The throttle is per process: each host name here is used by this case only.
+    yuzu::test::LogCapture log;
+    for (const char* url :
+         {"http://own-unknown-a.example.test/x?y=1", "http://own-unknown-a.example.test/x?y=2",
+          "http://own-unknown-b.example.test/x?y=1"}) {
+        const auto tr = timed_send(t, post(url, "{}"), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationResolverBusy);
+    }
+    log.stop();
+    const std::string text = log.text();
+    CHECK(count_of(text, "this server's network interfaces could not be read") == 2);
+    // Each send also logs its own result line, which names the host: count the warning only.
+    for (const char* host : {"own-unknown-a.example.test", "own-unknown-b.example.test"}) {
+        CAPTURE(host);
+        CHECK(count_of(text, std::string("send to http://") + host +
+                                 ": this server's network interfaces could not be read") == 1);
+    }
+    CHECK(text.find("198.51.100.7") == std::string::npos);
+    CHECK(text.find("/x?y=") == std::string::npos);
+}
+
+TEST_CASE("outbound_transport: the warning for a refused destination names the host and the "
+          "class, never an address, once per host",
+          "[outbound_transport][outbound_address_rules]") {
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    HookCounter hooks;
+    struct Case {
+        const char* host;
+        const char* address; // what the host resolves to; 192.0.2.10 is the server's own
+        const char* refused_class;
+    };
+    // The throttle is per process: each host name here is used by this case only.
+    const std::vector<Case> cases = {
+        {"refused-own-a.example.test", "192.0.2.10", "own-address"},
+        {"refused-own-b.example.test", "192.0.2.10", "own-address"},
+        {"refused-link-local.example.test", "169.254.169.254", "link-local"},
+        {"refused-metadata.example.test", "100.100.100.200", "cloud-metadata"},
+    };
+    yuzu::test::LogCapture log;
+    for (const auto& c : cases) {
+        CAPTURE(c.host);
+        ob::HttplibOutboundTransport t(with_rules(hooks, own_rules({{"192.0.2.10"}}, reads)),
+                                       fixed_lookup({c.address}),
+                                       std::make_shared<net::ResolverPool>());
+        for (const char* path : {"/x?y=1", "/x?y=2"}) {
+            const auto tr =
+                timed_send(t, post(std::string("http://") + c.host + path, "{}"), deadline_in(3s));
+            YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationRefused);
+        }
+    }
+    log.stop();
+    const std::string text = log.text();
+    CHECK(count_of(text, ": destination refused (") == cases.size());
+    for (const auto& c : cases) {
+        CAPTURE(c.host);
+        // Each send also logs its own result line, which names the host: count the warning only.
+        CHECK(count_of(text, std::string("send to http://") + c.host + ": destination refused (" +
+                                 c.refused_class + "); nothing was sent") == 1);
+        CHECK(text.find(c.address) == std::string::npos);
+    }
+    CHECK(text.find("/x?y=") == std::string::npos);
+}
+
+TEST_CASE("outbound_transport: no rules leaves the destination answers alone",
+          "[outbound_transport][outbound_address_rules]") {
+    fv::Listener l;
+    REQUIRE(l.ok());
+    ob::TransportConfig cfg = test_config();
+    REQUIRE(cfg.address_rules == nullptr);
+    ob::HttplibOutboundTransport t(cfg, fixed_lookup({"127.0.0.1"}),
+                                   std::make_shared<net::ResolverPool>());
+    const auto sent = timed_send(t, request(l.url()), deadline_in(3s));
+    YUZU_CHECK_SEND(sent.r, O::Definite, R::Complete);
+    const auto refused = timed_send(t, request("http://169.254.169.254/"), deadline_in(3s));
+    YUZU_CHECK_SEND(refused.r, O::NotSent, R::DestinationRefused);
 }
 
 #endif // !YUZU_TSAN_BUILD

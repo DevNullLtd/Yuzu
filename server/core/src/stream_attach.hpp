@@ -10,7 +10,7 @@
 /// (`authz::FleetReadGate::session`) for ownership, the lease, the audit rows and the recheck, and
 /// refuse the attach when another lookup on the way answers with a different credential.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

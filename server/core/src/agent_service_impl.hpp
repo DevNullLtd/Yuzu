@@ -25,7 +25,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 #include "agent.grpc.pb.h"
 #include "agent_registry.hpp"
@@ -43,6 +43,10 @@
 #include "response_provenance.hpp"
 #include "rundown_gate.hpp"
 #include "unverified_frame_registry.hpp"
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

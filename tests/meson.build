@@ -2461,6 +2461,7 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_server_own_addresses.cpp', # own-address comparison (embedded forms, declared prefixes) and the own-address reader
       'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
@@ -5992,6 +5993,15 @@ test('agent tag key custody lexical gate',
   _python3_test,
   args: [files('test_tag_key_custody_lexical.py')],
   suite: 'agent',
+  timeout: 30,
+)
+
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: ['server', 'docs'],
   timeout: 30,
 )
 

@@ -39,6 +39,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1666,6 +1667,26 @@ namespace {
     return out;
 }
 
+/// This server's own addresses as a test sets them; `rules()` borrows this object.
+struct OwnSet {
+    std::vector<std::string> addresses;
+    bool unknown{false}; ///< every read answers "could not be determined"
+    std::atomic<int> reads{0};
+    [[nodiscard]] std::shared_ptr<const yuzu::server::AddressRules> rules() {
+        yuzu::server::AddressRules r;
+        r.own_addresses = [this]() -> std::optional<std::set<yuzu::server::net::IpAddr>> {
+            ++reads;
+            if (unknown)
+                return std::nullopt;
+            std::set<yuzu::server::net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*yuzu::server::net::parse_ip_addr(text));
+            return out;
+        };
+        return std::make_shared<const yuzu::server::AddressRules>(std::move(r));
+    }
+};
+
 struct WireRig {
     std::unique_ptr<fv::Listener> listener;
     std::unique_ptr<HttplibOutboundTransport> transport;
@@ -1673,12 +1694,14 @@ struct WireRig {
     std::string client_id{"wire-client"};
     std::string client_secret{"Wire-Secret_9"};
 
-    explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s) {
+    explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s,
+                     std::shared_ptr<const yuzu::server::AddressRules> rules = {}) {
         listener = std::make_unique<fv::Listener>(std::move(options));
         REQUIRE(listener->ok());
+        auto config = tst::test_config();
+        config.address_rules = std::move(rules);
         transport = std::make_unique<HttplibOutboundTransport>(
-            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
-            std::make_shared<tst::net::ResolverPool>());
+            config, tst::fixed_lookup({"127.0.0.1"}), std::make_shared<tst::net::ResolverPool>());
         source = std::make_unique<OAuthTokenSource>(OAuthTokenSource::Config{
             .transport = *transport,
             .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
@@ -1911,12 +1934,14 @@ struct CallWire {
     std::unique_ptr<fv::Listener> listener;
     std::unique_ptr<HttplibOutboundTransport> transport;
 
-    explicit CallWire(fv::ListenerOptions options) {
+    explicit CallWire(fv::ListenerOptions options,
+                      std::shared_ptr<const yuzu::server::AddressRules> rules = {}) {
         listener = std::make_unique<fv::Listener>(std::move(options));
         REQUIRE(listener->ok());
+        auto config = tst::test_config();
+        config.address_rules = std::move(rules);
         transport = std::make_unique<HttplibOutboundTransport>(
-            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
-            std::make_shared<tst::net::ResolverPool>());
+            config, tst::fixed_lookup({"127.0.0.1"}), std::make_shared<tst::net::ResolverPool>());
     }
 
     [[nodiscard]] OAuthSettings oauth(OAuthClientAuth style) const {
@@ -1996,6 +2021,59 @@ TEST_CASE("T-TOK call wire: a destination in a private range is refused and noth
     }
     std::this_thread::sleep_for(tst::kQuiet);
     CHECK(rig.listener->accepted() == 0);
+}
+
+TEST_CASE("T-TOK call wire: this server's own address is not called, and the set is read again "
+          "on each call",
+          "[outbound_token][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    CallWire rig{answering(fv::Script::token_response("wire-token-7", 600)), own.rules()};
+    const auto refused = [](const TokenCall& call) {
+        CHECK_FALSE(call.token.has_value());
+        CHECK(call.kind == TokenFaultKind::Unavailable);
+        REQUIRE(call.note.has_value());
+        CHECK(call.note->result == "unavailable");
+        CHECK(call.note->status_class == "none");
+    };
+    // The token endpoint is on an address the server holds.
+    own.addresses = {"127.0.0.1"};
+    for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form})
+        refused(rig.call(style, DestinationPolicy::legacy_delivery()));
+    CHECK(own.reads == 2);
+    // The set cannot be read.
+    own.unknown = true;
+    refused(rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery()));
+    CHECK(own.reads == 3);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+    // Readable, and not the endpoint's address: the retry is sent.
+    own.unknown = false;
+    own.addresses = {"192.0.2.1"};
+    const TokenCall call = rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery());
+    REQUIRE(call.token.has_value());
+    CHECK(own.reads == 4);
+    CHECK(tst::settled(*rig.listener, 1).size() == 1);
+}
+
+TEST_CASE("T-TOK wire: the token source does not call this server's own address",
+          "[outbound_token][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    own.addresses = {"127.0.0.1"};
+    WireRig rig{answering(fv::Script::token_response("wire-token-8", 600)), 3s, own.rules()};
+    const auto refused = rig.source->acquire(rig.connection());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().kind == TokenFaultKind::Unavailable);
+    CHECK(own.reads == 1);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+
+    OwnSet other;
+    other.addresses = {"192.0.2.1"};
+    WireRig open{answering(fv::Script::token_response("wire-token-9", 600)), 3s, other.rules()};
+    const auto lease = open.source->acquire(open.connection());
+    REQUIRE(lease.has_value());
+    CHECK(lease_text(*lease) == "wire-token-9");
+    CHECK(other.reads == 1);
 }
 
 TEST_CASE("T-TOK call wire: a slow endpoint ends at the deadline the caller gave",

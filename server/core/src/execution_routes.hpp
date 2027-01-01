@@ -115,7 +115,7 @@
 #include "authz_gates.hpp"
 #include "authz_model.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
