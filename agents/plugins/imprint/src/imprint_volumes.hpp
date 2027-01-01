@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -93,8 +94,10 @@ struct ImprintPlan {
 }
 
 /// The plan of a POSIX device: the shared volume rules over the mount table, planned from "/".
-/// `table` is the mount reader's answer; nullopt is a failed read.
-[[nodiscard]] inline ImprintPlan plan_posix(const std::optional<yuzu::shared::MountTable>& table, Os os) {
+/// `table` is the mount reader's answer; nullopt is a failed read. `stop` (when set) ends the planning: a stopped plan
+/// is not ok, so nothing is read into the store from it.
+[[nodiscard]] inline ImprintPlan plan_posix(const std::optional<yuzu::shared::MountTable>& table, Os os,
+                                            const std::function<bool()>& stop = {}) {
     namespace fs = yuzu::shared::file_search;
     ImprintPlan out;
     if (!table)
@@ -104,7 +107,7 @@ struct ImprintPlan {
     yuzu::shared::MountTable mounts = *table;
     for (auto& entry : mounts.entries)
         entry.removable = false;
-    const fs::VolumePlan plan = fs::build_plan(mounts, "/", os);
+    const fs::VolumePlan plan = fs::build_plan(mounts, "/", os, stop);
     if (!plan.valid)
         return out;
     out.ok = true;

@@ -114,6 +114,10 @@ server stores one row per frame up to a per-agent cap, so `kSliceRowBytes // kOu
 both the store's default and the server setting (rule id `frame-count`). The four numbers are read from their
 source lines as products of integer literals; one that cannot be read that way is named.
 
+PART 6, the planner's stop. `build_plan` keeps a defaulted stop for tests, so every call of it under `agents/` must
+pass a fourth argument (a stop, or the step budget that holds one) (rule id `plan-stop`), and the calls above it that
+hand the stop down are pinned statement by statement (rule id `plan-stop-wiring`).
+
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
@@ -662,6 +666,67 @@ def frame_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             for cap in ("kDefaultResponseMaxRowsPerAgent", "response_max_rows_per_agent") if frames > value[cap]]
 
 
+# ---- part 6 ----
+
+PLANNER_HPP = os.path.join(SHARED, "file_search_volume_plan.hpp")
+PLAN_CALL = re.compile(_ID + r"build_plan\(")
+_CERT_SRC = os.path.join("agents", "plugins", "certificates", "src")
+_IMPRINT_SRC = os.path.join("agents", "plugins", "imprint", "src")
+# (file, the statement, canonicalised like the text it is looked for in): the calls that hand a stop to the planner.
+STOP_WIRING = (
+    (os.path.join(_CERT_SRC, "certificates_plugin.cpp"), "return cw::read_walk_volumes(stop);"),
+    (os.path.join(_CERT_SRC, "certificates_walk_linux.cpp"), "}, stop);"),
+    (os.path.join(_CERT_SRC, "certificates_walk_macos.cpp"), "fsr::Os::macos, {}, stop);"),
+    (os.path.join(_IMPRINT_SRC, "imprint_fs_posix.cpp"), "kHostOs, stop);"),
+)
+STOP_HINT = (" (this gate pins that every production caller of the volume planner can be stopped: pass the caller's "
+             "stop; see tests/test_file_search_source_tripwire.py part 6)")
+
+
+def load_planner(root: str = REPO_ROOT) -> dict[str, str]:
+    """{path relative to the repo: canonical text} for every source under agents/ that calls the planner or is wired."""
+    wired = {path for path, _ in STOP_WIRING}
+    out: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(os.path.join(root, AGENTS)):
+        for name in files:
+            if not name.endswith(_SRC_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            if rel != PLANNER_HPP and ("build_plan" in raw or rel in wired):
+                out[rel] = canonical(raw)
+    return out
+
+
+def _arguments(text: str, start: int) -> int:
+    """The number of top-level arguments of the call whose `(` ends at `start`."""
+    depth, commas = 0, 0
+    for i in range(start, len(text)):
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return commas + 1 if text[start:i].strip() else 0
+            depth -= 1
+        elif c == "," and depth == 0:
+            commas += 1
+    return 0
+
+
+def planner_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """Every violated part-6 rule as (id, message); empty when the gate holds."""
+    found = [("plan-stop", f"{path} calls build_plan with no stop{STOP_HINT}")
+             for path, text in sorted(texts.items())
+             for m in PLAN_CALL.finditer(text) if _arguments(text, m.end()) < 4]
+    for path, snippet in STOP_WIRING:
+        if texts.get(path, "").count(canonical(snippet).strip()) != 1:
+            found.append(("plan-stop-wiring", f"{path} must hold `{snippet}` exactly once{STOP_HINT}"))
+    return found
+
+
 def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str],
              binding: dict[str, str]) -> list[tuple[str, str]]:
     return source_problems(src) + cover_problems(srv) + opener_problems(agents) + binding_problems(binding)
@@ -1190,6 +1255,21 @@ def selftest() -> int:
         "if (caller.continuation_binding == b) {}")})),
            "binding-wiring: a comparison must not count as an assignment")
 
+    # Part 6: a production call with no stop, and a wiring statement removed, are each named.
+    planner = load_planner()
+    expect(planner_problems(planner) == [], "plan-stop: the real tree must pass")
+    expect(sum(len(PLAN_CALL.findall(t)) for t in planner.values()) >= 4, "plan-stop: the callers are gone (stale gate)")
+    for call in ('auto p = build_plan(t, "/", os);', "auto p = fsr::build_plan(*table, root(a, b), os);"):
+        expect("plan-stop" in {r for r, _ in planner_problems(dict(planner, **{second: canonical(call)}))},
+               f"plan-stop: `{call}` was NOT detected")
+    for call in ('auto p = build_plan(t, "/", os, stop);', "auto v = iptables_build_plan(a, b);"):
+        expect(planner_problems(dict(planner, **{second: canonical(call)})) == [],
+               f"plan-stop: `{call}` must pass")
+    for path, snippet in STOP_WIRING:
+        gone = planner.get(path, "").replace(canonical(snippet).strip(), "x")
+        expect("plan-stop-wiring" in {r for r, _ in planner_problems(dict(planner, **{path: gone}))},
+               f"plan-stop-wiring: removing `{snippet}` from {path} was NOT detected")
+
     frames = load_frames()
     expect(frame_problems(frames) == [], "frame-count: the real tree must pass")
     for name, (path, pattern) in FRAME_SIZES.items():
@@ -1210,7 +1290,8 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
+    found = (problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
+             + planner_problems(load_planner()))
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

@@ -242,11 +242,14 @@ using scan::without_volume;
 /// it is asked only about the mount points of the plan's units: such a mount leaves the table, the plan is built again
 /// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
 /// asked about and stays in the table: its note and its prune are what keep the walk off it.
+///
+/// `stop` (when set) ends the planning: a stopped plan is no plan, so the one note and no unit.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
-                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {}) {
+                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {},
+                                                  const std::function<bool()>& stop = {}) {
     std::optional<fsr::VolumePlan> plan;
     if (table && table->malformed == 0) {
-        plan = fsr::build_plan(*table, "/", os);
+        plan = fsr::build_plan(*table, "/", os, stop);
         if (os == fsr::Os::linux_os && is_file_mount) {
             yuzu::shared::MountTable kept = *table;
             std::set<std::string> asked;
@@ -261,7 +264,7 @@ using scan::without_volume;
                         dropped = true;
                     }
                 if (dropped)
-                    plan = fsr::build_plan(kept, "/", os);
+                    plan = fsr::build_plan(kept, "/", os, stop);
             }
         }
     }
@@ -480,8 +483,8 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
 // Defined by the one shell compiled for this OS (certificates_walk_{linux,macos,win}.cpp); no unit test links them.
 
 /// The disks of this device, read once per slice: the mount table (POSIX) or the drive list and the profile list
-/// (Windows), judged by volumes_of or windows_volumes.
-[[nodiscard]] WalkVolumes read_walk_volumes();
+/// (Windows), judged by volumes_of or windows_volumes. `stop` ends the planning of the mount table (POSIX).
+[[nodiscard]] WalkVolumes read_walk_volumes(const std::function<bool()>& stop);
 
 /// The leg of one unit: the shell's listing, content read and clock, with `stop` as the slice's stop predicate.
 [[nodiscard]] cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop);
