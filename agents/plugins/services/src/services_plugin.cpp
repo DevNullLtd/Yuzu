@@ -264,29 +264,30 @@ bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
     yuzu::win::ScHandle scm;
     scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     bool whole = static_cast<bool>(scm);
-    for (const auto& name : names) {
-        if (!scm)
-            break;
-        yuzu::win::ScHandle svc;
-        const auto wide = to_wide(name); // freed after GetLastError, not before it
-        svc.reset(OpenServiceW(scm.get(), wide.c_str(), SERVICE_QUERY_STATUS));
-        const DWORD open_error = svc ? ERROR_SUCCESS : GetLastError();
-        SERVICE_STATUS_PROCESS status{};
-        DWORD needed = 0;
-        const bool status_read =
-            svc && QueryServiceStatusEx(svc.get(), SC_STATUS_PROCESS_INFO,
-                                        reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed);
-        switch (yuzu::services::windows_unlisted_verdict(open_error, status_read,
-                                                         status.dwServiceType)) {
-        case yuzu::services::WinUnlisted::listed:
-            ctx.write_output(yuzu::services::windows_service_row(
-                name, name, service_state_str(status.dwCurrentState), "unknown"));
-            break;
-        case yuzu::services::WinUnlisted::unread:
-            whole = false;
-            break;
-        case yuzu::services::WinUnlisted::absent:
-            break;
+    if (scm) {
+        for (const auto& name : names) {
+            yuzu::win::ScHandle svc;
+            const auto wide = to_wide(name); // freed after GetLastError, not before it
+            svc.reset(OpenServiceW(scm.get(), wide.c_str(), SERVICE_QUERY_STATUS));
+            const DWORD open_error = svc ? ERROR_SUCCESS : GetLastError();
+            SERVICE_STATUS_PROCESS status{};
+            DWORD needed = 0;
+            const bool status_read =
+                svc &&
+                QueryServiceStatusEx(svc.get(), SC_STATUS_PROCESS_INFO,
+                                     reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed);
+            switch (yuzu::services::windows_unlisted_verdict(open_error, status_read,
+                                                             status.dwServiceType)) {
+            case yuzu::services::WinUnlisted::listed:
+                ctx.write_output(yuzu::services::windows_service_row(
+                    name, name, service_state_str(status.dwCurrentState), "unknown"));
+                break;
+            case yuzu::services::WinUnlisted::unread:
+                whole = false;
+                break;
+            case yuzu::services::WinUnlisted::absent:
+                break;
+            }
         }
     }
     if (!whole)
