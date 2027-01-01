@@ -224,8 +224,13 @@ bool Connection::allows(std::string_view pack, std::string_view id) const {
         spec.allowed, [&](const DefinitionRef& ref) { return ref.pack == pack && ref.id == id; });
 }
 
-std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
-                                                   const DefinitionCatalogue& catalogue) {
+namespace {
+
+/// The one set of rules behind validate_connection and validate_stored_connection. `stored` reads
+/// the TLS settings with validate_stored_tls, which does not judge the policy of the client chain.
+[[nodiscard]] std::optional<ConnectionError> check_connection(const ConnectionSpec& spec,
+                                                              const DefinitionCatalogue& catalogue,
+                                                              bool stored) {
     if (!is_identifier(spec.slug))
         return Error::BadSlug;
     if (auto fault = check_host(spec.host))
@@ -247,7 +252,7 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
     }
     if (!spec.quota_group.empty() && !is_identifier(spec.quota_group))
         return Error::BadQuotaGroup;
-    if (spec.tls && validate_tls(*spec.tls))
+    if (spec.tls && (stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls)))
         return Error::BadTls;
     if (spec.allowed.size() > kMaxAllowedDefinitions)
         return Error::TooManyDefinitions;
@@ -262,6 +267,18 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
             return Error::AuthHeaderClash;
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
+                                                   const DefinitionCatalogue& catalogue) {
+    return check_connection(spec, catalogue, false);
+}
+
+std::optional<ConnectionError> validate_stored_connection(const ConnectionSpec& spec,
+                                                          const DefinitionCatalogue& catalogue) {
+    return check_connection(spec, catalogue, true);
 }
 
 std::optional<ConnectionError>
@@ -421,6 +438,8 @@ std::string oauth_fingerprint(const Connection& connection) {
         for (const auto& pin : spec.tls->spki_pins)
             append_field(out, pin);
         append_field(out, name(spec.tls->min_version));
+        append_field(out, spec.tls->client_cert_pem);
+        append_field(out, spec.tls->client_key);
     }
     return out;
 }

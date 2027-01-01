@@ -11223,6 +11223,35 @@ groups:
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
+
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old
         # requests and dedup tombstones are then not removed or deleted until a pass succeeds;

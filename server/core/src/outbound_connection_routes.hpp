@@ -33,6 +33,13 @@
 /// compares. The success row of those three ends with ` new_revision=<n> new_next_revision=<n>`,
 /// the numbers the call committed.
 ///
+/// CLIENT CERTIFICATE. A create or replace whose `tls` names one loads its key through
+/// `client_identities` before the host is looked up and before the attempted row, then drops it: a
+/// null source answers 503 `client_key_source_unavailable`, which does not occur in a running server
+/// (the server always wires a source); a certificate out of date or a key that
+/// cannot be used answers 400 `bad_client_key` with fixed text that says which. The refusal row
+/// carries that reason. No path, key byte or library text is in the reply, the row or the log.
+///
 /// TEST (`credential/test`; oauth2_client_credentials connections only, paused or not). An
 /// unwired `trial` answers 503 before any gate. After the gates and step-up the route asks for the
 /// store, then reads the body (`revision` and `next_revision`, as for a promote), the connection
@@ -80,6 +87,7 @@ namespace outbound {
 class OutboundConnectionStore;
 class DefinitionCatalogue;
 class CredentialTrial;
+class ClientIdentitySource;
 } // namespace outbound
 
 class OutboundConnectionRoutes {
@@ -120,6 +128,10 @@ public:
         outbound::HealthFn health_fn;
         /// Tests a staged credential. Null = not wired: the test route answers 503.
         outbound::CredentialTrial* trial{nullptr};
+        /// Loads the client key of a connection that names a client certificate. A create or
+        /// replace of such a connection loads it once, drops it at once and stores nothing when
+        /// that fails. Null = not wired: such a write answers 503.
+        const outbound::ClientIdentitySource* client_identities{nullptr};
     };
 
     /// Production overload - wraps `httplib::Server&` in an HttplibRouteSink.

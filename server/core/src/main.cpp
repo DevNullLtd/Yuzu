@@ -411,7 +411,9 @@ int main(int argc, char* argv[]) {
         ->each([&cfg](const std::string&) { cfg.no_default_certs = true; })
         ->envname("YUZU_NO_DEFAULT_CERTS");
     app.add_option("--ca-dir", cfg.ca_dir,
-                   "Directory for the built-in CA + default certs (default: platform cert dir)")
+                   "Directory for the built-in CA + default certs (default: platform cert dir); its "
+                   "subfolder outbound-client-keys holds the private keys of outbound client "
+                   "certificates")
         ->envname("YUZU_CA_DIR");
     app.add_option("--cert-san", cfg.cert_sans,
                    "Extra Subject Alternative Name for the auto-generated default certs "
