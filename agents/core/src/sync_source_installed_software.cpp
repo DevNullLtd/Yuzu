@@ -955,12 +955,12 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     // walked), which keeps what the server holds. A slice end with no cursor row is a pass given up: a budget.
     const bool sweep_constrained = read.sweep.level == Level::constrained;
     bool limited = false;
-    bool busy = false; // a slice the device's load ended, with its rows and cursor
+    bool busy = false; // a slice the device's load ended, with its rows, whether or not the pass goes on
     if (sweep_constrained) {
         const std::string_view cause = cause_of(read.sweep.tokens);
         limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries ||
                   (cause == kComponentSliceEnd && !continues);
-        busy = cause == kComponentDeviceBusy && continues;
+        busy = cause == kComponentDeviceBusy;
         if (!limited && !busy && !(cause == kComponentSliceEnd && continues))
             return status_only(Status::constrained,
                                cause.empty() || cause == "-" ? "constrained" : std::string(cause));
@@ -976,9 +976,9 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
         kind_constrained = kind_constrained || read.kinds[i].status.level == Level::constrained;
     }
-    // A shared budget, or the end of a slice, ends the walk only while a kind still has work, and that kind is
-    // constrained.
-    if ((limited || continues) && !kind_constrained)
+    // A shared budget, the device's load or the end of a slice ends the walk only while a kind still has work, and
+    // that kind is constrained.
+    if ((limited || busy || continues) && !kind_constrained)
         return status_only(Status::constrained, "malformed");
     if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
         return status_only(Status::unsupported, "unsupported");

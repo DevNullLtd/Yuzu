@@ -8372,15 +8372,26 @@ TEST_CASE("component sweep: a slice refused before anything was walked is its ca
         slice_call("status|sweep|constrained|linux:components:mount_table_unreadable\n", kConstrained, kPartial), all);
     CHECK(other.token == "malformed");
     CHECK_FALSE(other.refused);
-    // the same cause beside every kind's row is that cause read the ordinary way: the walk ran
-    const auto walked = classify_component_sweep(
-        slice_call(nl({"status|sweep|constrained|linux:components:device_busy", "status|java|constrained|linux:components:device_busy",
-                       "status|python|supported|-", "status|node|supported|-", "status|native|supported|-",
-                       kCoverageWhole}),
+    // the same cause beside kind rows and no cursor row (the device's load ended a pass the plugin then gave up) is a
+    // slice the device ended too: its rows are kept
+    const auto given_up = classify_component_sweep(
+        slice_call(nl({"status|sweep|constrained|linux:components:device_busy",
+                       "status|java|constrained|linux:components:device_busy", "status|python|supported|-",
+                       "status|node|supported|-", "status|native|supported|-", kJavaRow, kCoveragePartial}),
                    kConstrained, kPartial),
         all);
-    CHECK(walked.token == "device_busy");
-    CHECK_FALSE(walked.refused);
+    CHECK(given_up.status == Status::ok);
+    CHECK(given_up.device_busy);
+    CHECK(given_up.rows.size() == 1);
+    CHECK_FALSE(given_up.refused);
+    // with no requested kind constrained it is not an answer
+    const auto nothing_left = classify_component_sweep(
+        slice_call(nl({"status|sweep|constrained|linux:components:device_busy", "status|java|supported|-",
+                       "status|python|supported|-", "status|node|supported|-", "status|native|supported|-",
+                       kCoveragePartial}),
+                   YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL),
+        all);
+    CHECK(nothing_left.token == "malformed");
 
     // beside the kind rows and a cursor row it is a slice the device ended: its rows are kept, the cursor is not
     // handed on, and the answer says so
@@ -8409,12 +8420,13 @@ FakeComponent::Scripted slice_step(const CompFix& row, std::string_view cursor, 
                 "cursor|" + std::string(cursor)}),
             true};
 }
-// One slice the device's load ended: the same rows and cursor, the cause is the device's.
+// One slice the device's load ended: the same rows, the cause is the device's. An empty `cursor` is a pass the plugin
+// gave up: no cursor row.
 FakeComponent::Scripted busy_step(const CompFix& row, std::string_view cursor, std::size_t n) {
     return {nl({"status|sweep|constrained|linux:components:device_busy", "status|java|constrained|linux:components:device_busy",
                 "status|python|supported|-", "status|node|supported|-", "status|native|supported|-", row.line(),
-                "coverage|partial|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=not_a_snapshot",
-                "cursor|" + std::string(cursor)}),
+                "coverage|partial|slices=" + std::to_string(n) + "|prior_gaps=0|consistency=not_a_snapshot"}) +
+                (cursor.empty() ? std::string{} : "cursor|" + std::string(cursor) + "\n"),
             true};
 }
 // The last slice of a pass that was clean: nothing constrained, coverage complete, no cursor.
@@ -8550,21 +8562,25 @@ TEST_CASE("component facet: a slice refused after the first ends the pass unfini
 TEST_CASE("component facet: a slice the device ended keeps its rows and ends the collection unfinished, handing on no cursor",
           "[sync][collector][component]") {
     for (const bool first : {true, false}) {
-        INFO((first ? "the first slice" : "a later slice"));
-        fake_all_supported();
-        Collector c(component_plugins(), must_complete_tuning());
-        release_hold(c);
-        g_comp.script = first ? std::vector<FakeComponent::Scripted>{busy_step(kJar, "cc1.S1.T", 1)}
-                              : std::vector<FakeComponent::Scripted>{slice_step(kJar, "cc1.S1.T", 1),
-                                                                      busy_step(kPy, "cc1.S2.T", 2)};
-        const auto run = run_cycle(c, true);
-        CHECK(g_comp.calls == (first ? 1 : 2)); // no slice follows the busy one
-        REQUIRE(run.comp.has_value());
-        CHECK(run.comp->status == "full");
-        CHECK(run.comp->token == kAllPart);
-        CHECK(sorted_bodies(run.comp->comps) == (first ? bodies({kJar}) : bodies({kJar, kPy})));
-        for (const auto& [key, value] : c.kv)
-            CHECK(value.find("cc1.") == std::string::npos);
+        for (const bool with_cursor : {true, false}) {
+            INFO((first ? "the first slice" : "a later slice") << (with_cursor ? ", a cursor" : ", no cursor"));
+            fake_all_supported();
+            Collector c(component_plugins(), must_complete_tuning());
+            release_hold(c);
+            g_comp.script =
+                first ? std::vector<FakeComponent::Scripted>{busy_step(kJar, with_cursor ? "cc1.S1.T" : "", 1)}
+                      : std::vector<FakeComponent::Scripted>{slice_step(kJar, "cc1.S1.T", 1),
+                                                             busy_step(kPy, with_cursor ? "cc1.S2.T" : "", 2)};
+            const auto run = run_cycle(c, true);
+            CHECK(g_comp.calls == (first ? 1 : 2)); // no slice follows the busy one
+            REQUIRE(run.comp.has_value());
+            CHECK(run.comp->status == "full");
+            CHECK(run.comp->token == kAllPart);
+            CHECK(sorted_bodies(run.comp->comps) == (first ? bodies({kJar}) : bodies({kJar, kPy})));
+            CHECK(c.kv.at("sync.installed_software.components_busy_slices_total") == "1");
+            for (const auto& [key, value] : c.kv)
+                CHECK(value.find("cc1.") == std::string::npos);
+        }
     }
 }
 
