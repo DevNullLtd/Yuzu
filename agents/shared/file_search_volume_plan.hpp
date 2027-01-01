@@ -148,6 +148,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -956,8 +957,10 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         }
         plan.units.push_back(std::move(u));
     }
-    std::ranges::sort(refused, {}, &Refused::mount_point);
-    const auto repeated = std::ranges::unique(refused, {}, &Refused::mount_point); // two shares at one point
+    // one row per mount point and reason: two shares at one point are one row, a second reason there is its own
+    const auto point_and_reason = [](const Refused& r) { return std::tie(r.mount_point, r.reason); };
+    std::ranges::sort(refused, {}, point_and_reason);
+    const auto repeated = std::ranges::unique(refused, {}, point_and_reason);
     refused.erase(repeated.begin(), repeated.end());
 
     // The cap: units first, then refused rows; whatever does not fit is counted.
