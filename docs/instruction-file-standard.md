@@ -153,7 +153,7 @@ resolved even on the author's own machine.
    (with a directory component) must exist exactly, and a bare filename must match some tracked
    file's name. `STREAM.md` was cited for months and existed nowhere.
 4. **Routed-concern table structure** — no row sits in two tables; the parked table is
-   never imported, and each parked row has exactly one item, carrying all its trigger paths, in its live
+   never imported, and each parked row has exactly one item, carrying every backticked path and symbol of its trigger, in its live
    table's "Parked" list; every row has three populated columns, and no row's
    `Loaded by` column is a copy of its `Doc` column. A literal `|` inside a cell must be escaped as
    `\|`: an unescaped one shifts every column to its right, which is how one CATASTROPHIC row's

@@ -149,6 +149,10 @@ them. Those agents are selected **unconditionally** — see the standing rule un
 the Gate 3 decision matrix. Write the matched rows into your Gate 1 summary so the
 selection is auditable, and repeat this match at **Gate 8** against the fix diff.
 
+**When a PARKED row matches,** also check that it still belongs there: the change must move the row back to
+its live table, or be a mechanical edit, or say why it is a small fix that leaves the row parked. If it does
+none of these, raise it as a finding. The rule is in the header of `.claude/routed-concerns-parked.md`.
+
 Do this by reading the table, not from recall: it is amended often, and a row you
 remember may have been rewritten. (The clock-guarded-retention row alone has been
 rewritten twice since it landed.) Rows are also the reason a one-line change can
@@ -1414,8 +1418,10 @@ POINTERS and lose on conflict:
 - every agent brief in `.claude/agents/`
 - any `changelog.d/` fragment describing a governance change
 - `docs/governance-skill-tuning-2026-07.md`
+- the header of `.claude/routed-concerns-parked.md`, and `docs/instruction-file-standard.md`
+  (both say a parked row still triggers)
 
-The last two were originally omitted from this list, and they are exactly the copies
+The two before that were originally omitted from this list, and they are exactly the copies
 that drifted — **a copy-currency rule only reaches the copies it enumerates.** Adding a
 new restatement anywhere means adding it to this list in the same change.
 

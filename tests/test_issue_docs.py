@@ -140,16 +140,21 @@ def _tokens(text: str, agents: set[str]) -> set[str]:
 def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
     """Parked rows and the live tables' "Parked" lists agree, row for item, in order.
 
-    Not checked, because it needs history and GitHub: whether a row SHOULD be parked. Deleting a row
-    together with its list item is also invisible here; that is for review.
+    Not checked: whether a row SHOULD be parked (that needs history and GitHub), a change to a parked
+    row's text, and a row deleted together with its list item. Those are for review.
     """
     failures = []
     seen: dict[str, str] = {}
+    live: list[tuple[str, set[str]]] = []
     parked: dict[str, list[tuple[str, set[str]]]] = {rel: [] for rel in ROUTED_CONCERN_FILES}
     for rel in (*ROUTED_CONCERN_FILES, PARKED_CONCERN_FILE):
         source = None
+        in_list = False
         for lineno, line in enumerate(texts.get(rel, "").splitlines(), start=1):
             where = f"{rel}:{lineno}"
+            if line.startswith(("<<<<<<<", ">>>>>>>")):
+                failures.append(f"{where}: merge conflict marker.")
+            in_list = in_list or line.startswith("**Parked in ")
             if line.startswith("## "):
                 heading = re.search(r"\(from `([^`]+)`\)", line)
                 source = heading.group(1) if heading else None
@@ -157,6 +162,8 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
                 continue
             if line != line.lstrip():
                 failures.append(f"{where}: indented table row; the other row checks would skip it.")
+            if in_list:
+                failures.append(f"{where}: table row below the 'Parked' list; move it up into the table.")
             cells = line.strip().split("|")
             if len(cells) != 5 or set(line.strip()) <= set("|-: ") or cells[1].strip() == "Concern":
                 continue
@@ -169,14 +176,28 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
                     parked[source].append((where, _tokens(cells[3], agents)))
                 else:
                     failures.append(f"{where}: parked row is not under a '## ... (from `<live table>`)' heading.")
+            else:
+                live.append((where, _tokens(cells[3], agents)))
+
+    # A merge can keep an EDITED live copy beside the parked row, so compare triggers as well as titles.
+    for where, want in (entry for rows in parked.values() for entry in rows):
+        for live_where, have in live:
+            if want and have == want:
+                failures.append(
+                    f"{live_where}: same triggers as the parked row at {where}. Parking MOVES a row; keep one copy."
+                )
 
     for rel, rows in parked.items():
         _, marker, tail = texts.get(rel, "").partition(f"**Parked in `{PARKED_CONCERN_FILE}`")
         items = [line for line in tail.splitlines() if line.startswith("- ")]
-        if bool(marker) != bool(rows) or len(items) != len(rows):
+        if marker and not rows:
+            failures.append(f"{rel}: has a 'Parked' list, but no row is parked from it. Remove the list and its first line.")
+            continue
+        if len(items) != len(rows):
             failures.append(
                 f"{rel}: its 'Parked' list has {len(items)} item(s), but {PARKED_CONCERN_FILE} holds "
-                f"{len(rows)} row(s) from it. Each parked row needs exactly one item; no rows, no list."
+                f"{len(rows)} row(s) from it. Each parked row needs one '- ' item, below a line starting "
+                f"'**Parked in `{PARKED_CONCERN_FILE}`'."
             )
             continue
         for item, (where, want) in zip(items, rows):
@@ -184,7 +205,8 @@ def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
             if have != want:
                 failures.append(
                     f"{rel}: 'Parked' item {item[2:40]!a}... does not match the 'Loaded by' cell at {where} "
-                    f"(missing {ascii(sorted(want - have))}, extra {ascii(sorted(have - want))})."
+                    f"(missing {ascii(sorted(want - have))}, extra {ascii(sorted(have - want))}). "
+                    f"If a name here is a review agent, .claude/agents/ no longer has it: fix the row."
                 )
 
     for rel in ("CLAUDE.md", "AGENTS.md", *ROUTED_CONCERN_FILES):
@@ -223,6 +245,9 @@ def selftest() -> int:
         "list items swapped": edit(live, "- alpha: `a.*`, `b.hpp`\n- beta: `c.cpp`", "- beta: `c.cpp`\n- alpha: `a.*`, `b.hpp`"),
         "list with no parked rows": {**good, other: head + hint},
         "row also live, spaced differently": edit(live, "| Gamma", "|  Alpha   one | `a.md` | `architect` on `a.*` |\n| Gamma"),
+        "row also live, text edited": edit(live, "| Gamma", "| Alpha, reworded | `z.md` | `architect` on `a.*` / `b.hpp` |\n| Gamma"),
+        "row below the list": edit(live, "- beta: `c.cpp`\n", "- beta: `c.cpp`\n| Delta | `d.md` | `architect` on `d.cpp` |\n"),
+        "conflict marker": edit(live, "| Gamma", "<<<<<<< HEAD\n| Gamma"),
         "indented row": edit(P, row2, " " + row2),
         "row under no heading": edit(P, f"(from `{live}`)", ""),
         "exact import": edit("CLAUDE.md", "see", f"@{P}\nsee"),

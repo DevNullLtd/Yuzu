@@ -7284,6 +7284,12 @@ test('issue lifecycle docs',
   suite: 'docs',
   timeout: 30,  # room for one bounded git listing (tests/test_bounded_git.py)
 )
+test('issue lifecycle docs self-test',
+  _python3_test,
+  args: [files('test_issue_docs.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 30,
+)
 
 # The old standalone containment agent plugin is removed and nothing names it again (device
 # containment is the firewall plugin's four actions): no tracked file outside the history
