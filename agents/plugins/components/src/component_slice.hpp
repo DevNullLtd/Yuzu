@@ -199,6 +199,7 @@ template <class Plan, class Walk, class Refuse>
 /// The same for `sweep`: the sweep row alone.
 [[nodiscard]] inline SweepAnswer refusal_sweep(std::string_view os, std::string_view cause) {
     SweepAnswer a;
+    a.refused = true;
     a.provenance = component_token(os, cause);
     a.lines.push_back(
         yuzu::shared::format_status_row(kSweepAction, yuzu::shared::StatusLevel::constrained, a.provenance));

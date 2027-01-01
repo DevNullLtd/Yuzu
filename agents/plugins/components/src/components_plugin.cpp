@@ -453,7 +453,6 @@ public:
                 limits.clock_start = began;
                 limits.max_wall = ci::kWalkWall;
                 std::optional<ci::SweepTargets> st; // planned inside the slice
-                bool refused = false;
                 const ci::SweepAnswer a = ci::run_slice(
                     walk_slot(), req.cursor, cursor_key(), ci::request_of_sweep(kOs, *requested, limits),
                     kit.device_busy(), kit.yield(),
@@ -471,12 +470,9 @@ public:
                         const ci::SweepReaders readers{scan_policy(st->all), native_policy(st->all), kNativeParse};
                         return ci::answer_sweep(kOs, *requested, *st, order, make_fs, readers, log_pruned, limits);
                     },
-                    [&refused](std::string_view cause) {
-                        refused = true;
-                        return ci::refusal_sweep(kOs, cause);
-                    });
+                    [](std::string_view cause) { return ci::refusal_sweep(kOs, cause); });
                 yuzu::PluginContext pctx{plugin_ctx_};
-                ci::emit_sweep(ctx, plugin_ctx_ != nullptr && !refused ? &pctx : nullptr, a, wrote);
+                ci::emit_sweep(ctx, plugin_ctx_ != nullptr ? &pctx : nullptr, a, wrote);
                 return 0; // a degraded read is never a failed command
             }
 #if defined(_WIN32)

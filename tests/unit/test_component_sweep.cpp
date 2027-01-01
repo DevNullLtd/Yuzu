@@ -933,6 +933,12 @@ TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
     emit_sweep(ctx, &kv, a, wrote);
     want.insert(want.end(), {"heartbeat.cycle_entries=7", "heartbeat.cycle_ms=12"});
     CHECK(events == want);
+
+    // a refused slice walked nothing: no key is written, so the figures above stand
+    events.clear();
+    emit_sweep(ctx, &kv, refusal_sweep("linux", kBadCursor), wrote);
+    CHECK(events.size() == 2); // the sweep row and the typed result
+    CHECK(std::ranges::none_of(events, [](const std::string& e) { return e.starts_with("heartbeat."); }));
 }
 
 // ---- the request and the limits ----

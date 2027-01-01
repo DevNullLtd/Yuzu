@@ -296,6 +296,7 @@ struct SweepAnswer {
     std::string provenance;
     std::uint64_t entries{0};    // of the pass so far, this slice included
     std::uint64_t elapsed_ms{0}; // likewise
+    bool refused{false};         // the slice walked nothing: it has no figures to publish
 };
 
 /**
@@ -415,7 +416,8 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
 }
 
 /// Write the answer: rows, the typed result, then the two cycle cost keys (`kv` null = no plugin
-/// context). `wrote` as in emit_answer.
+/// context). A refused slice writes neither key, so the last answered slice's figures stand. `wrote` as in
+/// emit_answer.
 template <class Ctx, class Kv>
 inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
     for (const auto& l : a.lines) {
@@ -423,7 +425,7 @@ inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
         wrote = true;
     }
     ctx.set_result_status(a.status, a.completeness, a.provenance);
-    if (kv != nullptr) {
+    if (kv != nullptr && !a.refused) {
         kv->storage_set("heartbeat.cycle_entries", std::to_string(a.entries));
         kv->storage_set("heartbeat.cycle_ms", std::to_string(a.elapsed_ms));
     }
