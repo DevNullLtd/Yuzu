@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <iso_date.hpp>          // yuzu::shared::iso_date_from_yyyymmdd
 #include <yuzu/string_utils.hpp> // yuzu::util::sanitize_utf8
 
 #include "installed_apps_inventory.hpp"
@@ -196,7 +197,9 @@ int list_inventory(Ctx& ctx, std::span<const UninstallRoot> roots, const Ops& op
         r.name = std::move(app.name);
         r.version = std::move(app.version);
         r.publisher = std::move(app.publisher);
-        r.install_date = std::move(app.install_date);
+        // Recorded as YYYYMMDD; any other text is not a date and reads empty. Only the `inv|`
+        // row converts: `list` and `list_per_user` report the registry text.
+        r.install_date = yuzu::shared::iso_date_from_yyyymmdd(app.install_date);
         r.install_location = std::move(app.install_location);
         r.kind = "app";
         r.ecosystem = "windows";

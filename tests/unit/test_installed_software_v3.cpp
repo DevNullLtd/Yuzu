@@ -46,6 +46,20 @@ const std::string kUpgradeCodeRecord =
                 "x64\x1f\x1f\x1f\x1f" "C:\\Program Files\\Alpha\x1f") +
     kUpgradeCodeAttr + "\x1f" "pkg-a\x1f" "installed_apps.list_inventory\x1e";
 
+// alpha() with `upgrade_code` and a date that is not YYYY-MM-DD: the writer sends the date slot
+// empty. No server twin: the server refuses such a row instead of hashing it. The ISO-date twin is
+// kUpgradeCodeRowHash above.
+constexpr const char* kBadDateRowHash =
+    "5cde754d81d61689db962bf75414bb05fbce677d282f371c96239ed66522b092";
+
+// Dates the writer keeps and dates it blanks (is_iso_date). The server refuses a non-empty date
+// that is_lifecycle_date rejects; trigger_rows() carries the kept dates and one blanked date
+// through the server's parser, which must accept them all.
+constexpr const char* kDatesKept[] = {"1970-01-01", "2024-02-29", "2999-12-31"};
+constexpr const char* kDatesBlanked[] = {
+    "1969-12-31", "1968-07-18", "3000-01-01", "2024-02-31", "2026-02-30",
+    "20260101",   "2026-01-01 ", "1767225600", "Thu Jan  1 00:00:00 1970"};
+
 SwEntry alpha() {
     SwEntry a;
     a.name = "Alpha";
@@ -727,6 +741,16 @@ std::vector<SwEntry> trigger_rows() {
     attr.attributes = kUpgradeCodeAttr;
     rows.push_back(attr);
     rows.push_back(alpha());
+    for (const char* date : kDatesKept) {
+        SwEntry e = alpha();
+        e.name = std::string("date-") + date;
+        e.install_date = date;
+        rows.push_back(e);
+    }
+    SwEntry bad_date = alpha();
+    bad_date.name = "date-not-iso";
+    bad_date.install_date = "21/05/2026, 10:04";
+    rows.push_back(bad_date);
     return rows;
 }
 
@@ -752,6 +776,7 @@ TEST_CASE("the planned section hash is the hash over the server-parsed wire reco
         for (std::size_t i = 0; i < sec.rows.size(); ++i) {
             CAPTURE(i, p.adds[i].name);
             CHECK(sec.rows[i].publisher == p.adds[i].publisher);
+            CHECK(sec.rows[i].install_date == p.adds[i].install_date);
             CHECK(sec.rows[i].install_location == p.adds[i].install_location);
             CHECK(sec.rows[i].attributes == p.adds[i].attributes);
         }
@@ -836,6 +861,27 @@ TEST_CASE("slot 14 attributes: the golden record bytes and hash are pinned, and 
         server_section(write_v3_blob({plan_section(kApps, {e}, std::nullopt, false)}).blob);
     REQUIRE(sec.rows.size() == 1);
     CHECK(sec.rows[0].attributes == kUpgradeCodeAttr);
+}
+
+TEST_CASE("v3: an install_date that is not YYYY-MM-DD is written and hashed as empty",
+          "[v3][writer][hash]") {
+    SwEntry e = alpha();
+    e.attributes = kUpgradeCodeAttr;
+    for (const char* good : kDatesKept) {
+        CAPTURE(good);
+        e.install_date = good;
+        CHECK(v3_normal_form(e).install_date == good);
+    }
+    for (const char* bad : kDatesBlanked) {
+        CAPTURE(bad);
+        e.install_date = bad;
+        CHECK(v3_normal_form(e).install_date.empty());
+        CHECK(v3_row_hash(e) == kBadDateRowHash);
+    }
+    // Blanked before the sort and de-duplication: two rows differing only in a bad date are one.
+    SwEntry other = e;
+    other.install_date = "1968-07-18";
+    CHECK(v3_section_hash({e, other}) == kBadDateRowHash);
 }
 
 TEST_CASE("slot 14 attributes: a value that is not canonical is dropped and the row hashes as if "

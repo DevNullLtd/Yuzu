@@ -87,6 +87,21 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - The ten values are collected by default and are personal data on the same footing as the rest of the record: `timezone` and `directory_site` are location-indicative and `last_boot` is activity-indicative. The three fleet switches above stop their five posture values; `--inventory-disable` on the agent stops the whole device record and is the only opt-out for `os_display_version`, `timezone`, `last_boot`, `os_install_date` and `directory_site`. Only the plugin-wide, all-OS switch reaches the collection, and a new device's first collection reads every switch as on, so it can collect those values and the server stores them until the device's next report replaces the record.
 - A reconnect waits for a device collection in progress. The section reads take at most 1,020 seconds when every section action answers just inside its 60-second limit; the fifteen required actions have no limit and are not in that figure.
 
+## ⚠️ Breaking: installed-software `install_date` is `YYYY-MM-DD` or empty, and a macOS application has no install date
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**In short.** Affected: anything that reads `install_date` from the software inventory (REST, MCP, and the CSV, XLSX and JSON Lines exports). To do: parse the inventory's value as `YYYY-MM-DD`, and treat empty as unknown.
+
+**What this build does.**
+
+- **Inventory rows.** `install_date` is `YYYY-MM-DD` or empty. Windows converts the registry `InstallDate`; rpm, macOS installer receipts and Homebrew formulae give the UTC date of the recorded install time; a device driver row gives the driver date when it is a real date from 1970 on, otherwise empty; dpkg, apk, pacman and the other sources are empty. The agent sends any other value as empty, and the server refuses an installed-software section that carries one (`bad_install_date`).
+- **macOS applications.** A macOS application row has an empty `install_date`: `system_profiler`'s Last Modified is a modification time, not an install time.
+
+**Who is affected.** Scripts, reports and integrations that read or compare `install_date`.
+
+**What to do.** Parse the inventory date as `YYYY-MM-DD`. Do not read an empty value as "not installed".
+
 ## Behaviour change: fleet and host topology replies are returned only after their access row is saved
 
 **Not a Breaking lead:** no flag or route is added or removed. A server whose audit store is writable serves these routes.

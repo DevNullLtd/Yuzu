@@ -21,7 +21,9 @@
 ///              origin label `via:<ecosystem>`; the parser takes it verbatim, see
 ///              product_normalize.hpp kOriginLabelPrefix; `attributes`, slot 14, is empty or the
 ///              canonical `key=value` field of common/include/yuzu/install_row_attributes.hpp, and
-///              a value that is not already canonical refuses the section `bad_attributes`)
+///              a value that is not already canonical refuses the section `bad_attributes`;
+///              `install_date` is empty or a real `YYYY-MM-DD` date of the years 1970 to 2999
+///              (is_lifecycle_date), and any other value refuses the section `bad_install_date`)
 ///       -    | row_hash                                                      a row-hash deletion
 ///       comp | kind | name | version | version_source | path | size | mtime | anchor_app
 ///  - `facet` is a `software_catalog::kSoftwareSources` value or `components`; `status`
@@ -50,6 +52,7 @@
 
 #include "software_catalog_rules.hpp"
 #include "software_inventory_types.hpp"
+#include "software_lifecycle_rules.hpp" // is_lifecycle_date
 #include "utf8_sanitize.hpp"
 
 #include <yuzu/install_row_attributes.hpp>
@@ -150,6 +153,7 @@ enum class V3Refusal {
     kBadRowHash,       ///< a - record that is not 64 lowercase hex
     kBadVersionSource, ///< a comp record with a version_source outside the closed set
     kBadAttributes,    ///< a + record whose slot 14 is not canonical (install_row_attributes.hpp)
+    kBadInstallDate,   ///< a + record whose install_date is neither empty nor `YYYY-MM-DD`
     kRowCap,           ///< kV3MaxRows / kV3MaxDeletions / kV3MaxComponents exceeded
     kNulByte,          ///< a record holding a NUL byte (it could not be stored as it was hashed)
     kUnterminated,     ///< the last record of the blob lacks its 0x1E terminator (truncated)
@@ -183,6 +187,8 @@ enum class V3Refusal {
         return "bad_version_source";
     case V3Refusal::kBadAttributes:
         return "bad_attributes";
+    case V3Refusal::kBadInstallDate:
+        return "bad_install_date";
     case V3Refusal::kRowCap:
         return "row_cap";
     case V3Refusal::kNulByte:
@@ -460,6 +466,9 @@ parse_v3_blob(std::string_view blob) {
                 refuse_sec(sec, V3Refusal::kSourceMismatch);
             } else if (!yuzu::install_attrs::canonical_attributes(f[14])) {
                 refuse_sec(sec, V3Refusal::kBadAttributes);
+            } else if (!f[4].empty() && !is_lifecycle_date(f[4])) {
+                // Refused, never rewritten: a rewritten row would not hash to the sender's digest.
+                refuse_sec(sec, V3Refusal::kBadInstallDate);
             } else {
                 SoftwareEntry e;
                 e.name = std::move(f[1]);
