@@ -114,6 +114,13 @@ fuzz_targets = {
     'deps': [],
     'inc': [include_directories('../../agents/plugins/certificates/src')],
   },
+  # The sealed cursor and the operator root parsers of the components actions: component_cursor.hpp and
+  # component_root.hpp (agents/plugins/components/src, included by relative path) over agents/shared, found
+  # through server_src_inc.
+  'fuzz_component_cursor': {
+    'sources': files('fuzz_component_cursor.cpp'),
+    'deps': [],
+  },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
