@@ -329,8 +329,8 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "spdlog::info(\"{}\", given_up);",
      "a slice that gave up on a busy or abandoned read says so"),
     ("firmlink-probe-question", POSIX_CPP,
-     "auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!mounts)\n"
-     "return std::nullopt;\nauto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts),",
+     "const auto probe = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!probe)\n"
+     "return std::nullopt;\nauto answer =\nyuzu::agent::read_macos_firmlinks(probe->mounts, probe->pairs,",
      "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
      "answers none"),
     ("walk-environment-check", POSIX_CPP,
@@ -353,8 +353,8 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
     ("win-named-root-stop", "depth_limited);\n}, stop);", "depth_limited);\n}, [] { return false; });"),
     ("log-slice-source", "spdlog::warn(\"{}\", failed);",
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
-    ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
-     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
+    ("firmlink-probe-question", "read_macos_firmlinks(probe->mounts, probe->pairs,",
+     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table).mounts, probe->pairs,"),
     ("walk-environment-check", "if (!environment.ok()) {", "body();\nif (!environment.ok()) {"),
     ("walk-cap-read-back",
      "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",

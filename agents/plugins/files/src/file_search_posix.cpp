@@ -108,10 +108,11 @@ namespace {
 /// leave it absent, and the plan then reads the Data volume as firmlinks_only.
 [[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
 verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
-    auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);
-    if (!mounts)
+    const auto probe = yuzu::shared::file_search::firmlink_probe_for(root, table);
+    if (!probe)
         return std::nullopt;
-    auto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts), yuzu::agent::kFirmlinksReadDeadline);
+    auto answer =
+        yuzu::agent::read_macos_firmlinks(probe->mounts, probe->pairs, yuzu::agent::kFirmlinksReadDeadline);
     if (answer.status != yuzu::agent::BoundedStatus::Completed)
         return std::nullopt;
     return std::move(answer.verified);

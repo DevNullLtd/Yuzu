@@ -566,14 +566,29 @@ struct NetworkSpelling {
     return out;
 }
 
-/// The mount paths the macOS firmlink read is given: every listed mount point and both spellings of every share, so
-/// neither its list guard nor its pair filter looks up a directory on a share.
-[[nodiscard]] inline std::vector<std::string> firmlink_probe_mounts(const yuzu::shared::MountTable& table) {
-    std::vector<std::string> out;
-    for (const auto& e : table.entries)
-        out.push_back(e.mount_point);
-    for (NetworkSpelling& n : network_spellings(table, Os::macos))
-        out.push_back(std::move(n.path));
+/// The mount paths the macOS firmlink read is given. Both lists hold both spellings of every share, so neither its
+/// list guard nor its pair filter looks up a directory on a share.
+struct FirmlinkProbe {
+    std::vector<std::string> mounts; ///< every listed mount point: the list guard
+    /// The pair filter's: without the mounts of a searchable local type other than `/` and the Data volume. A pair
+    /// under one is looked up, and verifies where the mount shows at both of its sides, which the Data tree then
+    /// leaves to the mount's own tree.
+    std::vector<std::string> pairs;
+    bool operator==(const FirmlinkProbe&) const = default;
+};
+[[nodiscard]] inline FirmlinkProbe firmlink_probe_mounts(const yuzu::shared::MountTable& table) {
+    const std::string data = detail::plan_spelling(Os::macos, detail::kMacosDataVolume);
+    FirmlinkProbe out;
+    for (const auto& e : table.entries) {
+        out.mounts.push_back(e.mount_point);
+        const std::string at = detail::plan_spelling(Os::macos, e.mount_point);
+        if (at == "/" || at == data || !yuzu::shared::is_searchable_local_fstype(e.fstype))
+            out.pairs.push_back(e.mount_point);
+    }
+    for (NetworkSpelling& n : network_spellings(table, Os::macos)) {
+        out.mounts.push_back(n.path);
+        out.pairs.push_back(std::move(n.path));
+    }
     return out;
 }
 
@@ -581,7 +596,7 @@ struct NetworkSpelling {
 /// not read the list (plan_reads_firmlinks), the table lists no Data volume, or an entry at `/` or at the Data volume's
 /// mount point is not of a searchable local type. The pair filter judges a side by which mount point holds it, not by
 /// that mount's type, so a share at either point would be looked up.
-[[nodiscard]] inline std::optional<std::vector<std::string>>
+[[nodiscard]] inline std::optional<FirmlinkProbe>
 firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table) {
     if (!plan_reads_firmlinks(root))
         return std::nullopt;

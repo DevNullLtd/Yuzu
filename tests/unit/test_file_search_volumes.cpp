@@ -472,7 +472,7 @@ TEST_CASE("file_search volumes: no firmlink probe when the mount at '/' or at th
         shared_data.add(point, "nfs4", "9:9", "/", "server:/share");
         for (const auto& table : tables_of(shared_data, "/", Os::macos)) {
             // the pair filter alone keeps pairs: it places a side by the mount point, whatever the type there
-            CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table)).empty());
+            CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table).pairs).empty());
             CHECK_FALSE(fsr::firmlink_probe_for("/", table));
         }
     }
@@ -2162,7 +2162,7 @@ TEST_CASE("file_search volumes: a root above, at or below a share is judged by b
     for (const std::string listed : {std::string{"/usr/local"}, data + "/usr/local", std::string{"/system/volumes/data/usr/local"}}) {
         Mounts m = boot_container();
         m.add(listed, "nfs4", "9:9", "/", "server:/share");
-        const auto probed = yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(m.table()));
+        const auto probed = yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(m.table()).pairs);
         CHECK(std::ranges::none_of(probed, [](const Firmlink& l) { return l.system == "/usr/local"; }));
         const auto table = with_firmlinks(m, probed);
         for (const std::string& spelling : {std::string{}, data}) {
@@ -2187,12 +2187,31 @@ TEST_CASE("file_search volumes: a root above, at or below a share is judged by b
     }
 }
 
+TEST_CASE("file_search volumes: a local mount on the system side of a firmlink keeps its pair and the Data tree skips it",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/Users", "apfs", "9:9", "/", "/dev/disk9s1").add("/Applications", "exfat", "9:8", "/", "/dev/disk8s1");
+    const auto probe = fsr::firmlink_probe_for("/", m.table());
+    REQUIRE(probe.has_value());
+    CHECK(std::ranges::count(probe->mounts, "/Users") == 1); // the list guard judges every mount
+    CHECK(std::ranges::count(probe->pairs, "/Users") == 0);
+    CHECK(std::ranges::count(probe->pairs, "/Applications") == 1); // a type no search enters is never looked up
+    CHECK(std::ranges::count(probe->pairs, data) == 1);
+    // a reader that finds every pair it is asked about to be one directory
+    const auto verified = yuzu::shared::probeable_firmlinks(kLinks, probe->pairs);
+    CHECK(verified.size() == 2);
+    const VolumePlan p = build_plan(with_firmlinks(m, verified), "/", Os::macos);
+    CHECK(std::ranges::count(unit_at(p, data).prune, data + "/Users") == 1);
+    CHECK(unit_at(p, "/Users").walk_root == "/Users");
+}
+
 TEST_CASE("file_search volumes: the firmlink read is given both spellings of every share",
           "[file_search][file_search_volumes][firmlinks]") {
     // a share over the list's directory, listed only under the Data volume
     Mounts m = boot_container();
     m.add("/System/Volumes/Data/usr/share", "nfs4", "9:9", "/", "server:/share");
-    const Strs probe = fsr::firmlink_probe_mounts(m.table());
+    const Strs probe = fsr::firmlink_probe_mounts(m.table()).mounts;
     CHECK(std::ranges::find(probe, "/usr/share") != probe.end());
     CHECK(std::ranges::find(probe, "/System/Volumes/Data/usr/share") != probe.end());
     CHECK_FALSE(yuzu::shared::firmlink_list_on_root(probe, &yuzu::shared::macos_mount_spelling));

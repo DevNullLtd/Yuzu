@@ -118,7 +118,7 @@ A search rooted at `/` reads `partial`, and says so on every slice that writes a
 
 **Limits of the mount rules.** Each of these is a stated limit of the plan:
 
-- macOS: a local mount on the system side of a firmlink leaves that pair unverified, so the data tree reaches the directory under its data spelling, lists it and only then records an `other_device` gap, as for any mount the walk was not told of.
+- macOS: a pair of the firmlink list under a local mount of a searchable type is looked up like any other. Where it is not one directory it stays unverified, and the data tree then reaches the directory under its data spelling, lists it and only then records an `other_device` gap, as for any mount the walk was not told of. A pair under a mount of any other type is never looked up.
 - macOS: the firmlink list is read once per slice, and a read already in flight runs to its 2 second deadline after a stop request.
 - macOS: a share's other spelling that the disk holds in another case or Unicode form is recorded twice, by the plan's row and by a gap of the walk: the mount table does not show the on-disk spelling.
 - Linux: where a local mount covers a network share at one mount point, an overlay with a layer at or below that point is judged as resting on the share, although it may have been made over the local mount: the overlay at `/` then reads `network_mount`, and the mounts below such an overlay read `behind_network_mount`. The mount table does not show which of the two the overlay was made over.
