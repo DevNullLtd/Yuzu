@@ -745,6 +745,48 @@ TEST_CASE("run_bounded_read writes a line at the caller's timeout and one when t
     CHECK(sink->count("returned after") == 1); // written once
 }
 
+TEST_CASE("run_bounded_read's four-argument form waits behind a healthy read",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    Gate gate;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    std::future<ReadAnswer> first;
+    std::future<ReadAnswer> second;
+    // Declared AFTER the futures: destructs first, so a failing REQUIRE opens the gate before a
+    // future's destructor joins.
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+
+    first = std::async(std::launch::async, [opened = gate.opened, entered, calls] {
+        return run_bounded_read<ReadAnswer>(slot, 30000ms, "held read", [opened, entered, calls] {
+            ++*calls;
+            entered->set_value();
+            opened.wait();
+            return ReadAnswer{BoundedStatus::Completed, 1};
+        });
+    });
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    second = std::async(std::launch::async, [calls] {
+        return run_bounded_read<ReadAnswer>(slot, 30000ms, "waiting read", [calls] {
+            ++*calls;
+            return ReadAnswer{BoundedStatus::Completed, 2};
+        });
+    });
+    // Parked behind the healthy read before the gate opens; a Busy answer would never park.
+    REQUIRE(yuzu::test::spin_until([] { return slot.waiters() == 1; }));
+    CHECK(calls->load() == 1);
+
+    gate.open();
+    const ReadAnswer a = first.get();
+    const ReadAnswer b = second.get();
+    CHECK(a.status == BoundedStatus::Completed);
+    CHECK(a.value == 1);
+    CHECK(b.status == BoundedStatus::Completed);
+    CHECK(b.value == 2);
+    CHECK(calls->load() == 2);
+}
+
 TEST_CASE("run_bounded_read with SlotWait::none answers Busy and Abandoned at once, and logs an "
           "abandoned read's return",
           "[bounded_os_call][agent]") {
