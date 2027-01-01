@@ -136,7 +136,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
       constraint texts keep the cut add_constraint_text reports;
   (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
-      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
+      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot; and over
+      src/bounded_run.hpp, the shared shell builds its LateReturnLog inside contained_setup, because the log copies the
+      read's name on the calling thread, where a setup that fails is Rejected (ADR-3008 D2);
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp, and the mapped-file header and TUs
       (not plugins): the production signature of hash_open_descriptor, read_mapped_files and hash_mapped_file takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
@@ -450,6 +452,10 @@ FILE_CONTENT_SIGNATURE = re.compile(r"\b(prepare_refused_mounts|read_file_conten
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
                              r"std::is_nothrow_invocable_v<OnLate&>\s*,")
+# (t): the shared shell, relative to agents/core: every LateReturnLog it builds is what a contained_setup lambda returns.
+SHELL_UNIT = ("src/bounded_run.hpp",)
+LATE_LOG_BUILD = re.compile(r"(?<!struct )\bLateReturnLog\s*\{")
+LATE_LOG_CONTAINED = re.compile(r"\bcontained_setup\s*\(\s*\[[^\]]*\]\s*\{\s*return\s+LateReturnLog\s*\{")
 MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
 MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
 UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
@@ -699,7 +705,7 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *SHELL_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                         *PATH_STAT_UNIT, *FILE_CONTENT_UNIT, *WALK_TAG_FILES)}
 
@@ -839,11 +845,12 @@ def file_ea_problems(core_srcs):
 
 def core_problems(core_srcs):
     """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
-    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
-    hash's signature. (w): the package-changes read's shell. (x): the update history and package-changes signatures."""
+    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook and the shared shell's
+    setup of it. (u): the descriptor hash's signature. (w): the package-changes read's shell. (x): the update history
+    and package-changes signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
-                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
+                                       *DRIVER_UNIT, *SHELL_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
                                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                                        *PATH_STAT_UNIT, *FILE_CONTENT_UNIT))
              if rel not in core_srcs]
@@ -949,6 +956,11 @@ def core_problems(core_srcs):
         if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
             found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
                          "worker releases the slot, so it cannot throw (ADR-3008)")
+        if rel in SHELL_UNIT:
+            built = len(LATE_LOG_BUILD.findall(code))
+            if not built or len(LATE_LOG_CONTAINED.findall(code)) != built:
+                found.append(f"{rel}: does not build its LateReturnLog inside contained_setup: the copy of the read's "
+                             "name can throw on the calling thread, and a setup that fails is Rejected (ADR-3008 D2)")
     return found
 
 
@@ -1637,6 +1649,21 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(header + ":") and "late-return hook" in got[0], got)
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != header})), 1)
+
+    def test_selftest_the_shell_builds_its_late_return_log_inside_contained_setup(self):
+        (source,) = SHELL_UNIT
+        real = self.core[source]
+        inline = "LateReturnLog{std::string(what), std::chrono::steady_clock::now()}"
+        for what, mutated in (
+            ("the copy moved back into the driver call", real.replace("std::move(*log)", inline)),
+            ("the setup not contained", real.replace("contained_setup([what]", "made_now([what]")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and "inside contained_setup" in got[0], got)
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
     def test_selftest_the_tag_attribute_unit_stays_rights_free_and_single_site(self):
         header, source = FILE_EA_UNIT
