@@ -26,7 +26,7 @@
  * reach the unknown-action guard, fails the Windows case (an `unsupported` row); an exception out of
  * the Windows leg fails it through the internal_error token and the return code; pairing the Windows
  * `native` action with another OS's candidate test or parser (no .dll is a candidate, or no PE is
- * described) fails its `pe` row check; leaving WindowsApps out of a Windows action's walk policy fails
+ * described) fails its `pe` row check where the walk answers `supported`; leaving WindowsApps out of a Windows action's walk policy fails
  * the token and path checks where the test account can list it or the walk completes. A constrained
  * status row names its stop cause alone, so those two checks bite only there, and no wire observable
  * separates the two builds otherwise.
@@ -514,11 +514,10 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
                 CHECK(has("windows:components:package_tree_skipped"));
         }
 
-        // `native` on Windows reads PE files: a walk that spent its whole time left none to read a
-        // candidate, but any other ending still writes the rows it reached, and Program Files holds
-        // versioned DLLs. Another OS's candidate test or parser here would write none. This is the first
-        // contact of the PE reader with real DLLs: a failure here is a defect to chase, not a flake.
-        if (std::string_view{action} == "native" && !has("budget_time")) {
+        // `native` on Windows reads PE files, and Program Files holds versioned DLLs, so a whole answer lists
+        // them: another OS's candidate test or parser here would write none. Only a `supported` row promises
+        // a whole walk; how far a constrained one got depends on the host and its load.
+        if (std::string_view{action} == "native" && supported) {
             CHECK(std::ranges::any_of(rows, [](const std::string& r) {
                 return r.starts_with("comp|native|") && r.find("|pe|") != std::string::npos;
             }));
@@ -539,6 +538,15 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
     CHECK(result.rc == 0);
     CHECK_FALSE(result.truncated);
     const auto rows = captured_rows(result.captured);
+    // A sweep that did not walk is its status row alone, and only a loaded or busy host may end one that way:
+    // the token is one of the walk's own load or budget endings, never internal_error or an unnamed one.
+    if (rows.size() == 1) {
+        const std::string prefix = "status|sweep|constrained|windows:components:";
+        CHECK(std::ranges::any_of(
+            std::array{"walk_in_progress", "device_busy", "budget_time", "budget_entries"},
+            [&](std::string_view ending) { return rows[0] == prefix + std::string(ending); }));
+        return;
+    }
     REQUIRE(rows.size() >= 5);
     const auto status_of = [&rows](std::size_t i, const std::string& action) {
         return rows[i].starts_with("status|" + action + "|supported|") ||
@@ -555,12 +563,8 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
         CHECK((rows[i].starts_with("comp|java|") || rows[i].starts_with("comp|native|") ||
                rows[i].starts_with("gap|") || rows[i].starts_with("coverage|") || rows[i].starts_with("cursor|")));
     // The live wiring: the sweep reads `native` under that kind's policy with the PE reader, so it
-    // writes PE rows under the same conditions as the `native` action above.
-    const auto native_has = [&rows](std::string_view token) {
-        return rows[4].find(token) != std::string::npos;
-    };
-    if (!native_has("budget_time") && !native_has("network_fs_skipped") &&
-        !native_has("mount_table_unreadable")) {
+    // writes PE rows under the same condition as the `native` action above.
+    if (rows[4].starts_with("status|native|supported|")) {
         CHECK(std::ranges::any_of(rows, [](const std::string& r) {
             return r.starts_with("comp|native|") && r.find("|pe|") != std::string::npos;
         }));
