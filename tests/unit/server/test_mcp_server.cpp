@@ -77549,6 +77549,14 @@ TEST_CASE("MCP create_result_set_from_inventory_query: the served schema takes a
     std::map<std::string, std::string> schemas;
     for (const auto& row : input_schemas_for_test())
         schemas.emplace(row.name, row.schema_json);
+    const auto props = nlohmann::json::parse(schemas.at("create_result_set_from_inventory_query"))
+                           .at("properties");
+    const auto& conditions = props.at("conditions");
+    CHECK(conditions.at("maxItems") == yuzu::server::kMaxInventoryConditions);
+    for (const auto* key : {"name", "combine", "conditions"})
+        CHECK_FALSE(props.at(key).at("description").empty());
+    for (const auto* key : {"plugin", "field"})
+        CHECK_FALSE(conditions.at("items").at("properties").at(key).at("description").empty());
     auto c = compile_input_schema(schemas.at("create_result_set_from_inventory_query"));
     REQUIRE(c);
     const auto with = [](const nlohmann::json& value) {
