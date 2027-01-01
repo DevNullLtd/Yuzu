@@ -2353,6 +2353,32 @@ TEST_CASE("fs_walk_win leg: a directory renamed away and replaced after the firs
         CHECK(met.file_id != id);
 }
 
+namespace {
+
+/// Leg options whose batch source is the OS call over a small buffer: about eight records a batch, so a directory of
+/// 60 entries is several batches and a pass cut between two of them has read part of it. `batches` counts the calls of
+/// the source, the end of the directory included.
+[[nodiscard]] WinDirLegOptions small_batches(std::size_t& batches) {
+    WinDirLegOptions options;
+    options.batch_source = [&batches](HANDLE h, win_detail::Scan& scan) -> DirBatchSource {
+        return [h, &scan, &batches]() -> std::optional<std::span<const std::byte>> {
+            constexpr DWORD kSmall = 1024;
+            const auto cls = scan.restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+            scan.restart = false;
+            ++batches;
+            if (GetFileInformationByHandleEx(h, cls, scan.buffer.data(), kSmall))
+                return std::span<const std::byte>{reinterpret_cast<const std::byte*>(scan.buffer.data()), kSmall};
+            scan.error = GetLastError();
+            if (scan.error == ERROR_NO_MORE_FILES)
+                return std::span<const std::byte>{};
+            return std::nullopt;
+        };
+    };
+    return options;
+}
+
+} // namespace
+
 TEST_CASE("fs_walk_win leg: a pass the stop hook cut goes on from the handle it owns after a listing above it closed "
           "the frame it was reading",
           "[fs_walk][fs_win][leg][kept]") {
@@ -2369,21 +2395,7 @@ TEST_CASE("fs_walk_win leg: a pass the stop hook cut goes on from the handle it 
     // between two of them has read part of it. `batches` counts the calls of the source, the end of the directory
     // included.
     std::size_t batches = 0;
-    WinDirLegOptions options;
-    options.batch_source = [&batches](HANDLE h, win_detail::Scan& scan) -> DirBatchSource {
-        return [h, &scan, &batches]() -> std::optional<std::span<const std::byte>> {
-            constexpr DWORD kSmall = 1024;
-            const auto cls = scan.restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
-            scan.restart = false;
-            ++batches;
-            if (GetFileInformationByHandleEx(h, cls, scan.buffer.data(), kSmall))
-                return std::span<const std::byte>{reinterpret_cast<const std::byte*>(scan.buffer.data()), kSmall};
-            scan.error = GetLastError();
-            if (scan.error == ERROR_NO_MORE_FILES)
-                return std::span<const std::byte>{};
-            return std::nullopt;
-        };
-    };
+    const WinDirLegOptions options = small_batches(batches);
 
     // Control: one pass over the whole directory.
     const auto control = leg_over(t.root, options);
@@ -2410,6 +2422,52 @@ TEST_CASE("fs_walk_win leg: a pass the stop hook cut goes on from the handle it 
     CHECK(batches == whole - 2);
     CHECK(names_of(done) == names_of(once));
     CHECK(done.file_id == once.file_id);
+}
+
+TEST_CASE("fs_walk_win leg: a directory replaced between the two calls of a cut pass is never listed under the "
+          "identity of the one it replaced",
+          "[fs_walk][fs_win][leg][kept]") {
+    // `above` lists the parent between the calls, as a resumed walk does: that closes the leg's frame on the
+    // directory, so the second call opens the name again. Without it the leg still holds the directory.
+    for (const bool above : {false, true}) {
+        INFO((above ? "the parent is listed between the calls" : "nothing else is listed"));
+        WinTree t;
+        if (!volume_says(t.root).stable)
+            SKIP("the temporary directory is not on a volume with stable listing ids (not NTFS)");
+        const auto fill = [&t](char prefix) {
+            REQUIRE(fs::create_directory(t.root / "d"));
+            for (int i = 0; i < 60; ++i) {
+                char name[16];
+                std::snprintf(name, sizeof name, "%c%06d", prefix, i);
+                write_file(t.root / "d" / name, "");
+            }
+        };
+        fill('o');
+        const std::string dir = walk_of(t.root / "d");
+        const std::uint64_t original = volume_says(t.root / "d").file_id;
+
+        std::size_t batches = 0;
+        const auto leg = leg_over(t.root, small_batches(batches));
+        int asked = 0;
+        const ListResult cut = leg->list_page(dir, {}, 100, [&asked] { return ++asked == 3; });
+        REQUIRE(cut.cause == ListError::interrupted);
+        REQUIRE(batches == 2); // part of the original has been read and is kept
+
+        std::error_code ec;
+        fs::rename(t.root / "d", t.root / "d_old", ec);
+        REQUIRE_FALSE(ec);
+        fill('z');
+        if (above)
+            REQUIRE_FALSE(leg->list_page(walk_of(t.root), {}, 10, {}).error);
+
+        const ListResult done = leg->list_page(dir, {}, 100, {});
+        REQUIRE_FALSE(done.error);
+        REQUIRE(done.entries.size() == 60);
+        // One directory's names under that directory's identity, never a mix and never the newcomer as the original.
+        const char served = above ? 'z' : 'o';
+        CHECK(std::ranges::all_of(done.entries, [served](const DirEntry& e) { return e.name.front() == served; }));
+        CHECK((done.file_id == original) == !above);
+    }
 }
 
 #endif // _WIN32
