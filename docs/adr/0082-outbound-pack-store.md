@@ -256,13 +256,14 @@ owner's, in one transaction (the runbook), and needs no superuser.
 **Decisions this update changes.** Decision 9 (storage only: an import route exists; there is no
 activation and no removal, and nothing sends from the store), decision 3 (the open question of an imported pack whose
 bytes a release ships), decision 4 (the cost of derived columns), decision 8 (the account name and its erasure, and removal of an imported version),
-the statement in the update of 2026-12-31 that this server records only shipped packs, so that `recorded_by` is empty
+the sentence in the update of 2026-12-31 on looking up definition names, which holds for a shipped pack only,
+the statement in that update that this server records only shipped packs, so that `recorded_by` is empty
 on every row it writes (an imported row holds the importing account's name), and the statement in that update that the
 change that adds import decides the read audit and reviews `OutboundPack:Write`. The text above is the record of its own
 dates; this update names each statement it changes.
 
 **Import.** `POST /api/v1/outbound/packs?sha256=<64 hex>&origin=<text>` takes the pack file as the raw body (no MCP tool:
-MCP never imports, and the ADR-1005 ledger records it). The server checks, in this order and before it stores a byte:
+no MCP tool imports, and the ADR-1005 ledger records it). The server checks, in this order and before it stores a byte:
 the size (256 KiB), the form of `sha256` and `origin`, the SHA-256 of the body against `sha256`, the engine's one pack
 parser, and the name. Imports take turns in two places. One server runs one import at a time: a second import waits up to 4
 seconds for its turn, holds no database connection while it waits, and is then answered `store_unavailable`. One
@@ -287,7 +288,7 @@ stored digest, and it does not notice a change that the owner of the tables make
 
 **Decision 8, the account name.** For an imported row `recorded_by` holds the account name of the administrator who
 imported it, so that the record outlives the audit row, which expires. The name is personal data. It is erased by a
-database administrator, on the table owner's role, by one statement in one transaction that switches the row guard
+database administrator, on the table owner's role, by one `UPDATE` in a transaction that switches the row guard
 off and on again; the runbook gives it, following the access-review redaction procedure, and says what it does not
 change and that database backups keep a copy. The statement was tried on PostgreSQL 18 on a throwaway database: the
 update ran, both triggers were back on, and a later update was refused; the server's start check after it was not
@@ -311,14 +312,15 @@ Holding it is not enough: the import also needs the shared administrator decisio
 sources use, which admits an active local account that holds `Administrator` directly and, while RBAC is on,
 an active OIDC account with the same direct grant. It is asked after the permission
 and again after the file's checks, before the `attempted` row and the store step. An administrator who is demoted
-after the second read, while the import waits for its turn, a connection or the lock (at most 4, 4 and 3 seconds), is not
+after the second read, while the import waits for its turn, a connection or the lock, which can take several seconds, is not
 seen, and the pack is stored under that account. A custom role that holds `Write` is refused. So is an administrator
 who holds the role only through a group or a temporary elevation, and so is a SAML session.
 A service-scoped token and an MCP-tier token are refused before the permission is asked, and an engine principal is
 refused by the step-up stage before the handler runs (its row is `mfa.step_up.required`). The route is a `kRequired`
 MFA step-up row, and an administrator's own API token passes that step as on every such route, so a program that holds
 such a token can import. One person is enough only because nothing can use the pack: a change that lets a stored pack
-be used has to decide again whether one person, a second person or the approval flow is needed. `Delete` is held by
+be used has to decide again whether one person, a second person or the approval flow is needed, and has to change
+together the repository check that keeps stored packs out of the definition catalogue and the routed-concern row that says so. `Delete` is held by
 `Administrator` and is used by nothing.
 
 **What "imported" means.** The parser checks the shape of the file, and the digest shows that it arrived as sent.

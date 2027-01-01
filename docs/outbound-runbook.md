@@ -1978,7 +1978,7 @@ stopped (`\d outbound_pack_store.pack` in `psql` shows what the column is):
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables` | The migration record does not fit the tables | As the row above |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Change nothing in the database until you have read, and then follow, [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
 | Any other `PgMigrationRunner:` line that names `outbound_pack_store` (most end in the PostgreSQL message), or `OutboundPackStore: schema migration failed` with no such line before it | The schema could not be created, or its record could not be read: a lock wait, a timeout, a lost connection, or a role that lacks a privilege (it needs `CREATE` on the database at every start) | Clear the cause the message gives. With no message, treat it as a lost connection. Then start the server |
-| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule. `definition insert failed` with a duplicate-key message on a `definition` constraint means a definition row that has no pack and sits at the id the next pack takes | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For a duplicate-key message, run the orphan query of step 1 of the foreign-key repair above, with every replica stopped. For any other error, clear the cause the message gives; remove a rule that someone added |
+| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule. `definition insert failed` with a duplicate-key message on a `definition` constraint means a definition row that has no pack and sits at the id the next pack takes | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For a duplicate-key message, run the orphan query of step 1 of the foreign-key repair above, with every replica stopped. For any other error, clear the cause the message gives; remove a rule that someone added. An import writes some of these lines too, on a server that runs: its lock wait is 3 seconds and no start is needed ([imports](#when-every-import-answers-store_unavailable)) |
 | `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval(pg_get_serial_sequence('outbound_pack_store.pack', 'id'), GREATEST((SELECT COALESCE(MAX(id), 0) FROM outbound_pack_store.pack), (SELECT COALESCE(MAX(pack_id), 0) FROM outbound_pack_store.definition)) + 1, false);` as the role that owns the sequence (it counts the definition rows too and works on empty tables), then start the server. Each refused start uses one id, so a small gap also closes by itself after some starts |
 | `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the row, find what changes the row (a trigger added while the server was starting) and remove it |
 | `OutboundPackStore: <pack> <version>: <any other text>` | An unexpected error inside the server | Start the server again. If the line returns, report it to the project |
@@ -2031,31 +2031,33 @@ stored file that no route removes.
 
 ### An import was refused, or its answer was lost
 
-Read `error.reason` of the answer, and the `outbound.pack.import` rows of the [audit log](user-manual/audit-log.md), which
-hold the same reason and never free text from the file. A refusal has no `error.reason` in some cases: read the status
+Read `error.reason` of the answer, and the `outbound.pack.import` rows of the [audit log](user-manual/audit-log.md), which name the reason (the rows of a refused credential or administrator hold a fixed text instead) and never hold free text from the file. A refusal has no `error.reason` in some cases: read the status
 and the header as the table says.
 
 Every `503` of an import except `outcome_unknown` means: this request stored nothing. If an earlier request with the same
-file had no clear answer, that one may have stored it: send the same file again.
+file had no clear answer, that one may have stored it: send the same file again. A `401` or `403` on that second try does not
+settle it either: sign in again, or read the list.
 
 | Answer | What it means and what to do |
 |---|---|
 | `400` `invalid_sha256`, `invalid_origin` | The query is wrong. Give `sha256` once as 64 hex digits and `origin` once as 1 to 200 printable ASCII characters, percent-encoded (`+`, `&`, `#`, `%` and the space need it) |
 | `400` `digest_mismatch` | The SHA-256 of the body is not the one you gave. The answer and the audit row show both. The usual cause is a client that changed the bytes: send the file with `curl --data-binary`, never `-d`, and work the digest out from the same file |
-| `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault and the place in the file, never a value. Correct the file at that place and import it again |
+| `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault, and the place in the file when there is one (JSON that cannot be read and an unknown key at the top level have none), never a value. Correct the file and import it again |
+| `401` | No valid credential, or the MFA proof of the session is too old (the answer then names the step-up). Sign in again, or give a fresh proof |
 | `400` `name_reserved` | The name does not start with `custom_`. Rename the pack so that it does |
-| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself |
+| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself. At a site that signs in with OIDC only and has RBAC off, a grant alone does not help: turn RBAC on first, or use a local administrator |
 | `403`, no `error.reason` | A service-scoped token, an MCP-tier token, an engine principal or a SAML session (the MFA step-up check refuses it), or a caller without `OutboundPack:Write`, or a cross-site cookie write. Each refusal has its own message. An engine principal is refused by the central step-up check and leaves an `mfa.step_up.required` row, not an `outbound.pack.import` row |
 | `409` `version_exists` | Another file with this name and version is stored. The answer gives its digest. Nothing was overwritten. Give your file a higher `version` |
 | `409` `pack_limit` | 200 imported versions are stored. See [The 200 limit](#the-200-limit-and-no-removal) |
+| `411` | The request gave no `Content-Length` (a chunked body). Send the file with `curl --data-binary @<file>` |
 | `413`, `415` | The body is over 256 KiB or holds more than 20,000 JSON values, or its `Content-Type` is not `application/octet-stream` or `application/json` |
-| `500` `damaged` | A stored row does not agree with itself: the row just written, read back, or the row already stored for this file or for this name and version. This request stored nothing. Do not send it again until you have read the server log (the line names the digest) and `GET /api/v1/outbound/packs` |
+| `500` `damaged` | A stored row does not agree with itself: the row just written, read back, or the row already stored for this file or for this name and version. This request stored nothing. Do not send it again until you have read the server log (the line names the digest of the file, or the id of the row when a column holds a value this store never writes) and `GET /api/v1/outbound/packs` |
 | `503` `check_failed` | This request stored nothing. A fault of the server's own digest or parser: if it repeats, read the server log. Send the request again |
 | `503` `store_unavailable` | This request stored nothing. The import had no turn within 4 seconds on this server, no database connection within 4 seconds, no database lock within 3 seconds, or a statement failed. Send the same file again; if it repeats, see [When every import answers `store_unavailable`](#when-every-import-answers-store_unavailable) |
 | `503` `administrator_unavailable` | This request stored nothing. The authorization store could not say whether the caller is an administrator. Send the same file again |
 | `503` `outcome_unknown` | The answer to the database's commit was lost, or the server failed while it built the answer after the commit, so the pack may or may not be stored. **Send the same file again.** If it was stored the answer is `200` with `already_stored` `true` and the row of the first import; if it was not, this call stores it. Nothing is stored twice |
 | `503`, no `error.reason`, the header `Sec-Audit-Failed` | The `attempted` audit row could not be written, so this request stored nothing. Send the same file again when the audit log is available. A `503` with this header and the reason `outcome_unknown` means that the result row was lost as well |
-| `503`, no `error.reason`, no `retry_after_ms` | The import is not wired in this server: a fault that lasts until the server restarts. This request stored nothing |
+| `503`, no `error.reason`, no `retry_after_ms` | Read the message. `service unavailable` means that the import is not wired in this server, a fault that lasts until the server restarts. Any other message is the permission gate's or the MFA step-up check's, and names its cause. This request stored nothing |
 | `200` or `201` with the header `Sec-Audit-Failed` and `audit_persisted` `false` | The pack is stored; its result row was not written. Record the import yourself |
 
 An import whose answer never reached you (a dropped connection, a timeout) is the same case: send the same file
@@ -2073,9 +2075,13 @@ correlation id (`cid=`), and settle each with the list and the digest.
 
 Imports on one server take turns, so a stuck import holds at most one database connection of its server. Every other
 import waits at most 4 seconds for its turn, 4 seconds for a connection and 3 seconds for the database lock that the
-imports of all servers share, then answers `store_unavailable`. The server log has a line `OutboundPackStore: import <digest>:`
-that names the cause: no turn, no free connection, the lock (`import lock failed`) or a failed statement. One stuck holder
-fails every import on every server.
+imports of all servers share, then answers `store_unavailable`. (While a synchronous standby is missing an import can wait longer, because its `attempted` audit row
+waits for the standby too.) The server log has a line `OutboundPackStore: import <digest>:`
+that names the cause: no turn, no free connection, the lock (`import lock failed`) or a failed statement. Four failures
+are logged without `import` and the digest: `begin failed`, `lock timeout failed`, `import look-up failed` and
+`definition insert failed`. One stuck holder of the database lock
+fails every import on every server. An import that waits for its turn holds one request thread for up to 4 seconds: stop a
+script that keeps sending imports before you look further.
 
 Find the holder and the waiters of the import lock (this query was run on PostgreSQL 18 on a throwaway database):
 
@@ -2086,10 +2092,15 @@ SELECT l.pid, l.granted, a.state, a.xact_start, now()-a.xact_start AS open_for,
   FROM pg_locks l JOIN pg_stat_activity a USING (pid), k
  WHERE l.locktype='advisory'
    AND l.classid=((k.key>>32)&4294967295)::oid AND l.objid=(k.key&4294967295)::oid AND l.objsubid=1
+   AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
  ORDER BY l.granted DESC, a.xact_start;
 ```
 
-The row with `granted` `t` is the holder. Read its state before you end it:
+Run it in Yuzu's own database: it shows that database only. The row with `granted` `t` is the holder. Read its state before you end it:
+
+- **No row, and one server alone answers `store_unavailable` with `another import on this server holds the turn`**: an import on
+  that server waits for a database host that is gone. Import through another server. In a test the wait ended after about 2
+  minutes when the network to the database was cut, and had not ended after 150 seconds when the database was frozen: if it does not end, restart that server.
 
 - **`idle in transaction`**: its server stopped or vanished between two statements (a paused or lost host, a partition).
   With PostgreSQL's defaults nothing ends such a session soon: `idle_in_transaction_session_timeout` is 0 (off), and the
@@ -2102,7 +2113,7 @@ The row with `granted` `t` is the holder. Read its state before you end it:
 - **An erasure block left open** ([below](#erasing-the-name-of-the-account-that-imported-a-pack)): the table is locked for writes until
   the session commits or rolls back, and imports fail at the table's lock. That session does not hold the import lock, so the
   query above does not show it: look in `pg_stat_activity` for a session that is `idle in transaction` with a `query` from the block. The same lock stops a server start that has a new shipped
-  pack to record. End the block with `ROLLBACK;` or `COMMIT;` in that session.
+  pack to record. End the block with `ROLLBACK;` in that session, or end the session, which rolls it back. Type `COMMIT;` only if you ran the block and made both checks that follow it: a commit can leave the guard trigger off.
 
 After you end a holder, the answers of earlier imports remain unclear: send each of those files again, or read the list.
 
@@ -2151,7 +2162,7 @@ audit trail kept elsewhere can name one id and two digests: the digest in the ro
 A restore of a backup that holds an account name brings `recorded_by` back; run the erasure again. If a restore of the table's rows
 left the sequence of `pack.id` behind the stored ids, imports answer `store_unavailable` and the log shows a duplicate key on
 `pack_pkey`. Each try uses one id, so it ends by itself; the `setval` statement in the table of start-up lines above (the row about
-the sequence of `pack.id`) ends it at once.
+the sequence of `pack.id`) ends it at once. Run it while no import is being made.
 
 ### Erasing the name of the account that imported a pack
 

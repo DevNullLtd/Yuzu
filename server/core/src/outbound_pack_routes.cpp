@@ -90,8 +90,8 @@ void import_error(httplib::Response& res, int status, std::string_view message, 
     res.set_content(detail::a4_error(res, message, opts), "application/json");
 }
 
-/// A 503 that stored nothing. Every such answer of the import, from the gates to the store, says
-/// the same: this request stored nothing, and an earlier one with the same file may have.
+/// A 503 that stored nothing. Every such answer that this handler writes says the same: this
+/// request stored nothing, and an earlier one with the same file may have.
 void nothing_stored(httplib::Response& res, std::string_view what, bool retryable,
                     std::string_view reason) {
     import_error(res, 503, std::string{what} + "; " + std::string{ob::kStoredNothingNote},
@@ -239,7 +239,8 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             else
                 import_error(res, 403, decision.message, false,
                              "the account needs the Administrator role granted to it directly, "
-                             "not through a group",
+                             "not through a group or an elevation; a SAML account cannot "
+                             "import, and an OIDC account can only while RBAC is on",
                              "not_administrator");
             return true;
         };

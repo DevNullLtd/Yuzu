@@ -48,18 +48,21 @@
 /// `rest_admin_session_denials.hpp`. A refusal of the content type, of the file or of the store
 /// writes one row (`denied` for a caller's fault, `failure` otherwise) whose detail starts with
 /// `cid=` and names the reason, and for a digest mismatch both digests, for a clash the stored
-/// digest, and for a pack the parser refused its code and place; no text of the file's content. The
-/// `attempted` row is written before the store is asked, and a failure to write it answers 503 with
-/// nothing stored. The result row is `success` (201 with `Location` for a new version, 200 with
-/// `already_stored` true for the same bytes) or the refusal row. A lost result row keeps the 2xx,
-/// sets `Sec-Audit-Failed` and `audit_persisted: false`; an `attempted` row with no result row
-/// means the outcome was not recorded. Caller text in a detail passes `audit_token`.
+/// digest, and for a pack the parser refused its code, and its place when it has one; no text of
+/// the file's content. The `attempted` row is written before the store is asked, and a failure to
+/// write it answers 503 with nothing stored. The result row is `success` (201 with `Location` for a
+/// new version, 200 with `already_stored` true for the same bytes) or the refusal row. A lost
+/// result row keeps the 2xx, sets `Sec-Audit-Failed` and `audit_persisted: false`; an `attempted`
+/// row with no result row means the outcome was not recorded. Caller text in a detail passes
+/// `audit_token`.
 ///
-/// EVERY 503 that stored nothing (an unwired seam, an administrator decision that cannot be made,
-/// a lost `attempted` row, `check_failed`, `store_unavailable`) says the same: this request stored
-/// nothing, and if an earlier request with the same file had no clear answer, that one may have
-/// stored it, so send the same file again. A fault while the answer of a stored pack is built
-/// answers `outcome_unknown`.
+/// EVERY 503 of this handler that stored nothing (an unwired seam, an administrator decision that
+/// cannot be made, a lost `attempted` row, `check_failed`, `store_unavailable`) says the same: this
+/// request stored nothing, and if an earlier request with the same file had no clear answer, that
+/// one may have stored it, so send the same file again. A fault while the answer of a stored pack
+/// is built answers `outcome_unknown`; when that fault comes after the `success` row was written, a
+/// second row, `failure` with `outcome=unknown`, follows it with the same `cid`. The permission
+/// gate and the MFA step-up check write their own 503.
 ///
 /// Imported packs are not used by any request or connection.
 

@@ -56,7 +56,7 @@ Live from the pack store PR:
      snapshot, so another server's commit is seen by both or by neither.
 21c. the pack store's `import_pack` sets `commit_sent = true;` right before its one commit, and its
      catch answers OutcomeUnknown when that is set: a fault after the commit was sent is an unknown
-     outcome. No C++ case can throw there, so this source scan is the pin.
+     outcome. One C++ case of the pack store raises there; this source scan keeps the order.
  23. the import handler in `outbound_pack_routes.cpp` builds the answer of a stored pack (the view,
      the success row, the body, `Location`) inside its one try block, whose catch answers
      OutcomeUnknown through `refuse`. A source scan.
@@ -789,9 +789,8 @@ def check21b(store_text):
 def check21c(store_text):
     """Problems with how `import_pack` treats a commit whose answer may be lost: the commit is
     called once; `commit_sent = true;` comes right before it; and the catch arm answers
-    OutcomeUnknown when it is set. No C++ case can throw after the commit is sent
-    (`PgTxn::commit` does not throw), so this is the pin. A source scan: it does not prove what
-    runs."""
+    returns OutcomeUnknown when it is set. One C++ case raises after the commit. A source
+    scan: it does not prove what runs."""
     code = _strip_comments(store_text)
     at = code.find("OutboundPackStore::import_pack(")
     end = code.find("bool record_shipped_packs(", at + 1)
@@ -806,7 +805,7 @@ def check21c(store_text):
         problems.append("commit_sent is not set to true right before the commit")
     arm = re.search(r"\bif\s*\(\s*commit_sent\s*\)(.*?)return\s+unavailable\s*\(\s*e\s*\.\s*what",
                     body, re.DOTALL)
-    if arm is None or "OutcomeUnknown" not in arm.group(1):
+    if arm is None or not re.search(r"\breturn\b[^;]*\bOutcomeUnknown\b", arm.group(1)):
         problems.append("the catch arm does not answer OutcomeUnknown when commit_sent is set")
     return problems
 
@@ -926,7 +925,8 @@ def check24(files):
     `auto packs = outbound::load_packs(kBundledOutboundPacks);`; the pack store, its reads or the
     import named between that call and the build; `packs` or `outbound_catalogue_` written again or
     changed; the empty one not empty; `load_packs(` called from another file; or a member that can
-    change the class. A source scan: it does not prove what runs."""
+    change the class. A source scan: it does not prove what runs, and it does not see `packs`
+    changed through `packs.value()` or by a function that takes it."""
     problems = []
     for rel, text in sorted(files.items()):
         code = _CATALOGUE_DECL_RE.sub("@", _strip_comments(text))
@@ -2170,6 +2170,11 @@ class Check21c(unittest.TestCase):
                  text.replace("            return import_fault(Error::OutcomeUnknown);\n        }\n"
                               "        return unavailable(e.what());",
                               "            return import_fault(Error::StoreUnavailable);\n        }\n"
+                              "        return unavailable(e.what());")),
+                ("the arm builds the answer and does not return it",
+                 text.replace("            return import_fault(Error::OutcomeUnknown);\n        }\n"
+                              "        return unavailable(e.what());",
+                              "            (void)import_fault(Error::OutcomeUnknown);\n        }\n"
                               "        return unavailable(e.what());")),
                 ("a second commit", text.replace("        commit_sent = true;\n",
                                                   "        (void)txn.commit();\n"

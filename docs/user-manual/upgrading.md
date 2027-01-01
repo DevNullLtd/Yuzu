@@ -68,15 +68,15 @@ This describes the build on a fresh database.
 - **Importing a pack.** An administrator stores a pack file with `POST /api/v1/outbound/packs?sha256=<64 hex>&origin=<text>`
   (the file as the raw body, at most 256 KiB, at most 200 imported versions). It needs `OutboundPack:Write` and an
   active account that holds the `Administrator` role directly: a local account or, while RBAC is on, an OIDC account. A
-  custom role that holds `Write`, a role held only through a group, a SAML session and an elevated session are refused, so a
-  site whose administrators hold the role only through single sign-on groups needs one direct grant before anyone can import. An MFA-enrolled local cookie
+  custom role that holds `Write`, a role held only through a group, a SAML session and an elevated session are refused, so a site whose administrators hold the role only through single sign-on groups needs one direct grant with RBAC on (or a local administrator) before anyone can import. An MFA-enrolled local cookie
   session needs a fresh MFA proof; an OIDC session is judged by the MFA its identity provider reported and by `--mfa-enforcement`; a local account with no MFA enrolled and an API token pass that step, so a program
   that holds an administrator's API token can import: protect it like an administrator credential. The file's name must
   start with `custom_`. A file is checked for its shape by the same parser as the
   shipped packs and is shown as `imported, not checked by Yuzu`. It is stored for good: no route and no other part of the
   product removes it or raises the limit of 200, and nothing sends from it, so no connection can allow it. The account name of the importer is
   stored in its row, as personal data; [the runbook](../outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
-  says how a database administrator erases it, and that a backup keeps a copy. No MCP tool imports a pack and there is no second approver. Import a release, not every build of a pipeline: each new version uses one of the 200 for good. The schema is
+  says how a database administrator erases it, and that a backup keeps a copy. The `origin` text is kept for good too and copied into the audit rows: put no
+  secret and no person's name in it. No MCP tool imports a pack and there is no second approver. Import a release, not every build of a pipeline: each new version uses one of the 200 for good. The schema is
   version 1, and the import has no metric and no screen. Never put a secret in a pack (a file's text is not scanned; see [the
   pack format](../outbound-pack-format.md#importing-a-pack)). Every list and get answer, on REST and MCP, carries `source_note` on each
   version; the content download does not.

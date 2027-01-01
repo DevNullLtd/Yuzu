@@ -37,7 +37,8 @@ constexpr const char* kStoreName = "outbound_pack_store";
 // pool is already in use, the pool cuts the wait to its own fast-fail limit (500 ms by default).
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
 constexpr std::chrono::milliseconds kReadTimeout{4000};
-// The longest wait for the import lock, which another server may hold.
+// The longest wait for the import lock, which another server may hold. It applies to the import's
+// own transaction and takes the place of a `lock_timeout` the operator set, a shorter one too.
 constexpr const char* kImportLockTimeoutSql = "SET LOCAL lock_timeout = '3s'";
 // At this many imported versions a call that adds one logs a warning (four fifths of the limit).
 constexpr std::int64_t kImportWarnAt = kMaxImportedPacks / 5 * 4;

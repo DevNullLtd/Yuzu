@@ -63,11 +63,10 @@ Left out, and why:
     other columns than the statements name: no database state does it (the suite header says so).
   * The isolation level of `get`: the pack row and its definition rows are read in one snapshot, and
     no test can make a writer commit between the two statements, so no mutant of it is killed.
-  * The exception arms after the answer of a stored pack is known: `import_pack`'s `commit_sent`
-    arm (anything thrown after the commit was sent is OutcomeUnknown) and the import handler's
-    catch, which also covers the building of the answer. `PgTxn::commit` does not throw and no
-    seam makes the answer's own code throw, so no case reaches either; both are pinned by the
-    source scans 21c and 23 of tests/test_outbound_seam_lexical.py, which carry their own mutants.
+  * A fault while the import handler builds the answer of a stored pack: a case reaches the
+    handler's catch through a store that raises (206), and no seam makes the answer's own code
+    raise, so that the building is inside the try block is pinned by the source scan 23 of
+    tests/test_outbound_seam_lexical.py, which carries its own mutants.
   * The `Location` header removed in that catch: no case sets it before a throw.
   * The not-open test at the start of `list` and `get`: a store that is not open has no usable
     connection either, so the steps after it give the same answer.
@@ -283,6 +282,10 @@ I_TURN_LIMIT = ("pack import[pg]: an import that gets no turn within 4 seconds s
                 "is logged by digest")
 I_WARN = ("pack import[pg]: a call that adds the 160th imported version logs the count, and one "
           "that adds the 159th or adds nothing does not")
+I_AFTER_COMMIT = ("pack import[pg]: a fault after the commit is an unknown outcome, and the same file "
+                  "again is already stored")
+I_TIMEOUT_LOCAL = ("pack import[pg]: the import's lock timeout does not stay on the pooled "
+                   "connection")
 I_NAME_FIRST = ("pack import[pg]: a name without custom_ is refused before a connection is taken")
 I_STATEMENT = "pack import[pg]: a failure at a statement stores neither table's rows"
 I_DAMAGED = ("pack import[pg]: rows that do not agree with each other or with the pack are "
@@ -330,15 +333,6 @@ R_RAISES = ("outbound pack import: a store that raises is an unknown outcome, an
             "it")
 R_PLACE = ("outbound pack import: the parser's refusal names its code and its place, or its code "
            "alone")
-R_DECISION = ("outbound pack import[pg]: a group-held grant, a SAML session, an OIDC account that "
-              "is not an administrator and an elevated session are refused by the real decision")
-R_REAL = ("outbound pack import[pg]: over the real store a new file is 201, the same file again is "
-          "200 with the same id, and the same version with other bytes is 409")
-R_HELD = ("outbound pack import[pg]: a held import lock answers 503 store_unavailable in about 3 "
-          "seconds, says nothing was stored, and the same file is stored once the lock is free")
-R_ENGINE = ("outbound pack import: an engine session is refused by the real post-read stage, "
-            "before the handler, with no outbound.pack.import row")
-
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
 def replace_once(old, new):
@@ -1369,7 +1363,10 @@ MUTANTS = [
     ("204-import-route-not-administrator-has-no-remediation", ("routes",), R_ADMIN, [
         (ROUTES_CPP, replace_once('"the account needs the Administrator role granted to it '
                                   'directly, "\n'
-                                  '                             "not through a group",',
+                                  '                             "not through a group or an '
+                                  'elevation; a SAML account cannot "\n'
+                                  '                             "import, and an OIDC account can '
+                                  'only while RBAC is on",',
                                   '"",'))]),
     # 205 a lost attempted row is answered in the helper's own words
     ("205-import-route-lost-attempted-row-keeps-its-words", ("routes",), R_LOST_ATTEMPT, [
@@ -1388,6 +1385,18 @@ MUTANTS = [
      "outbound pack import: an unwired import seam answers 503 on the POST alone", [
         (ROUTES_CPP, replace_once('nothing_stored(res, "service unavailable", false, {});',
                                   'res.status = 503;'))]),
+    # 209 a fault after the commit falls through to the answer that says nothing was stored
+    ("209-import-fault-after-the-commit-says-nothing-stored", ("store",), I_AFTER_COMMIT, [
+        (STORE_CPP, replace_once("            return import_fault(Error::OutcomeUnknown);\n"
+                                 "        }\n        return unavailable(e.what());",
+                                 "            (void)import_fault(Error::OutcomeUnknown);\n"
+                                 "        }\n        return unavailable(e.what());"))]),
+    # 210 the flag that says the commit was sent is never set
+    ("210-import-commit-sent-is-never-set", ("store",), I_AFTER_COMMIT, [
+        (STORE_CPP, replace_once("        commit_sent = true;\n", ""))]),
+    # 211 the lock timeout is the session's, so it stays on the pooled connection
+    ("211-import-lock-timeout-is-the-session-s", ("store",), I_TIMEOUT_LOCAL, [
+        (STORE_CPP, replace_once("SET LOCAL lock_timeout = '3s'", "SET lock_timeout = '3s'"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

@@ -57,6 +57,7 @@
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
@@ -68,6 +69,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -317,6 +319,35 @@ struct LogCapture {
     LogCapture(const LogCapture&) = delete;
     LogCapture& operator=(const LogCapture&) = delete;
     [[nodiscard]] std::string text() const { return out.str(); }
+};
+
+/// Raises for a WARNING line and drops every other one.
+class RaisesOnWarning : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    std::atomic<int> raised{0};
+
+protected:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        if (msg.level == spdlog::level::warn) {
+            ++raised;
+            throw std::runtime_error("the sink raised");
+        }
+    }
+    void flush_() override {}
+};
+
+/// The default logger for its lifetime is one whose WARNING lines raise out of the log call.
+struct RaisingLog {
+    std::shared_ptr<RaisesOnWarning> sink = std::make_shared<RaisesOnWarning>();
+    std::shared_ptr<spdlog::logger> previous = spdlog::default_logger();
+    RaisingLog() {
+        auto logger = std::make_shared<spdlog::logger>("outbound_pack_store_raises", sink);
+        logger->set_error_handler([](const std::string& what) { throw std::runtime_error(what); });
+        spdlog::set_default_logger(logger);
+    }
+    ~RaisingLog() { spdlog::set_default_logger(previous); }
+    RaisingLog(const RaisingLog&) = delete;
+    RaisingLog& operator=(const RaisingLog&) = delete;
 };
 
 bool has(const std::string& haystack, std::string_view needle) {
@@ -2731,6 +2762,46 @@ TEST_CASE("pack import[pg]: a call that adds the 160th imported version logs the
     CHECK_FALSE(has(log.text(), "custom_b"));
 }
 
+TEST_CASE(
+    "pack import[pg]: a fault after the commit is an unknown outcome, and the same file again "
+    "is already stored",
+    "[pg][outbound_pack_store]") {
+    // Catches: an answer that says nothing was stored when the pack is. The 160th import logs a
+    // warning after its commit, and here that line raises.
+    Fixture f;
+    seed_imported(f, 159);
+    const auto bytes = pack_text("custom_b", 1);
+    {
+        RaisingLog log;
+        const auto r = f.store->import_pack(checked_of(bytes), "alice", "b");
+        CHECK(log.sink->raised == 1);
+        CHECK(import_error_of(r) == Import::OutcomeUnknown);
+    }
+    CHECK(f.packs("source = 'imported'") == "160");
+    const auto again = f.store->import_pack(checked_of(bytes), "bob", "b");
+    REQUIRE(again.has_value());
+    CHECK(again->already_stored);
+    CHECK(again->summary.recorded_by == "alice");
+}
+
+TEST_CASE("pack import[pg]: the import's lock timeout does not stay on the pooled connection",
+          "[pg][outbound_pack_store]") {
+    // Catches: a session setting in place of the transaction's own, which every later user of the
+    // connection would get. The pool has one connection.
+    Fixture f(1);
+    const auto lock_timeout = [&] {
+        auto lease = f.pool->acquire();
+        REQUIRE(static_cast<bool>(lease));
+        PgResult r{PQexec(lease.get(), "SHOW lock_timeout")};
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return std::string{PQgetvalue(r.get(), 0, 0)};
+    };
+    const auto before = lock_timeout();
+    REQUIRE(before != "3s");
+    REQUIRE(f.store->import_pack(checked_of(pack_text("custom_a", 1)), "alice", "b").has_value());
+    CHECK(lock_timeout() == before);
+}
+
 TEST_CASE("pack import[pg]: two imports of the same bytes at once store one row and both answer",
           "[pg][outbound_pack_store]") {
     // Catches: a second import that fails on the key the first one took, or stores twice. A
@@ -2996,7 +3067,7 @@ TEST_CASE("pack import[pg]: an import that gets no turn within 4 seconds stores 
     // StoreUnavailable at 4 seconds, and the slow one stores its pack.
     Fixture f;
     f.sql(std::string{"CREATE FUNCTION "} + kS +
-          ".slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(5); "
+          ".slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(8); "
           "RETURN NULL; END $$");
     f.sql(std::string{"CREATE TRIGGER slow_insert AFTER INSERT ON "} + kS +
           ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".slow_insert()");
@@ -3217,8 +3288,8 @@ TEST_CASE("pack import[pg]: rows that do not agree with each other or with the p
         CHECK(f.everything() == before);
         CHECK(last_id(f) == id_before);
     };
-    // The line that says the rows do not agree names the digest of the file, as every line of an
-    // import does, so that the import can be found.
+    // The line that says the rows do not agree names the digest of the file, so that the import
+    // can be found.
     const std::string disagree =
         "import " + hex_of(bytes) + ": the rows of this version and digest do not agree";
     SECTION("a shipped row holds the digest") {

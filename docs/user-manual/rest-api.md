@@ -15297,9 +15297,9 @@ administrator must be an **active account that holds the `Administrator` role di
 whose stored role is `Administrator`; with RBAC on, a local or OIDC account with a direct grant.
 `403` `not_administrator` refuses a role held only through a group, a SAML session that the step-up check let pass, an OIDC
 session while RBAC is off, an elevated session (rights that come from an elevation, not from a grant) and a custom role that holds `OutboundPack:Write`; its remediation says
-that the account needs the `Administrator` role granted to it directly, not through a group. The administrator decision is
-made again after the file has passed its checks and before the store step starts. The store step can then wait for its
-turn, a connection and the database lock, about 11 seconds in all, and an account demoted in that time can store the
+that the account needs the `Administrator` role granted to it directly, and that an OIDC account can import only while RBAC is on. The administrator decision is
+made again after the file has passed its checks and before the store step starts. The store step can then take several seconds (it waits for its
+turn, a connection and the database lock, and a statement can be slow), and an account demoted in that time can store the
 pack. An administrator's own API token (not an MCP token) is not asked for MFA, as on every step-up route, so a program
 that holds one can import: protect it like an administrator credential. The route does not ask for a second person.
 
@@ -15321,7 +15321,7 @@ line endings changes the digest. `curl -G` cannot carry the query here, because 
 **Checks, in order, all before anything is stored:** the size (`413` `too_large`), the form of `sha256` and of `origin`,
 the SHA-256 of the body against `sha256` (`400` `digest_mismatch`; the message gives the digest you stated and the digest of the body), the pack
 parser ([the pack format](../outbound-pack-format.md)), which refuses with `400` `invalid_pack` and names the
-parser's fault code and the place in the pack (in the message), never a value from the file, and then the name: an imported pack's
+parser's fault code, and the place in the pack when there is one (in the message), never a value from the file, and then the name: an imported pack's
 name must start with `custom_` (`400` `name_reserved`). Then the store. Imports on one server take turns, and an
 import that cannot have its turn within 4 seconds answers `store_unavailable`. The store then works in one database
 transaction in which the imports of every server take turns: it waits at most 3 seconds for the database lock and
@@ -15329,7 +15329,7 @@ answers `store_unavailable` when it does not get it. Getting a database connecti
 
 | Case | Answer |
 |---|---|
-| The same bytes are already stored as an imported pack | `200`, `already_stored` `true`, the stored row. Its importer and its time are those of the first import |
+| The same bytes are already stored as an imported pack | `200`, `already_stored` `true`, the stored row. Its importer, its time and its `origin` are those of the first import |
 | The same name and version with other bytes | `409` `version_exists`. The message gives the stored digest, and the remediation says to raise the pack's version. Nothing is overwritten |
 | 200 imported versions are already stored | `409` `pack_limit` |
 | Otherwise | `201`, `Location: /api/v1/outbound/packs/<id>`, `already_stored` `false` |
@@ -15390,6 +15390,8 @@ Invoke-RestMethod -Method Post -Uri "$env:YUZU_URL/api/v1/outbound/packs?sha256=
   -Headers @{ Authorization = "Bearer $env:YUZU_TOKEN" } -ContentType "application/octet-stream" -InFile $pack
 ```
 
+When the import is refused, `Invoke-RestMethod` raises an error; the response body, with `error.reason`, is in `$_.ErrorDetails.Message`.
+
 ```json
 {
   "data": {
@@ -15432,7 +15434,7 @@ registry version, counts and digests, and the `origin` you gave.
 | `400` | `invalid_sha256`, `invalid_origin`, `digest_mismatch`, `invalid_pack`, `name_reserved` | As above. A caller fault: nothing is stored |
 | `401` | | No valid credential, or a stale MFA proof (the step-up envelope) |
 | `403` | `not_administrator` | The caller holds `OutboundPack:Write` but does not hold the `Administrator` role itself: a custom role, a role held only through a group, a SAML session that the step-up check let pass, an OIDC session while RBAC is off, or an elevated session |
-| `403` | | A service-scoped token, an engine principal or an MCP-tier token; no `OutboundPack:Write`; a cross-site cookie write |
+| `403` | | A service-scoped token, an engine principal or an MCP-tier token; a SAML session, refused by the step-up check; no `OutboundPack:Write`; a cross-site cookie write |
 | `409` | `version_exists`, `pack_limit` | As above |
 | `411` | | No `Content-Length` (or a chunked body): refused by the body cap before the handler runs |
 | `413` | `too_large` | A body over 256 KiB, or over 20,000 JSON values. The body cap refuses it first, in its own envelope; the handler checks the size again and answers `too_large` |
@@ -15443,7 +15445,7 @@ registry version, counts and digests, and the `origin` you gave.
 | `503` | `outcome_unknown` | The database's answer to the commit was lost, or the server failed while it built the answer after the commit: the pack may or may not be stored. Send the same file again: if it was stored the answer is `200` with `already_stored` `true` |
 | `503` | `administrator_unavailable` | The authorization store cannot answer whether the caller is an administrator. This request stored nothing; retry |
 | `503` | | The `attempted` audit row cannot be written (`Sec-Audit-Failed`). This request stored nothing; retry |
-| `503` | | No `error.reason` and no `retry_after_ms`: the import seam is not wired, a fault that lasts until the server restarts. This request stored nothing |
+| `503` | | No `error.reason` and no `retry_after_ms`: the message `service unavailable` means that the import seam is not wired, a fault that lasts until the server restarts: send the file after the restart. Any other message is the permission gate's or the step-up check's. This request stored nothing |
 
 Every `503` except `outcome_unknown` carries the meaning given under **Unclear answers**, also the `503` of the permission
 gate and of the step-up check, which have their own text. A `503` with the header
@@ -15451,7 +15453,8 @@ gate and of the step-up check, which have their own text. A `503` with the heade
 
 **Unclear answers.** Every `503` of the import except `outcome_unknown` means: this request stored nothing. If an
 earlier request with the same file had no clear answer (a dropped connection, a timeout, `outcome_unknown`), that
-request may have stored it. Send the same file again until the answer is `200`, `201` or a reason other than a `503`.
+request may have stored it. Send the same file again until the answer is `200`, `201` or a
+refusal of the file or the store (`400`, `409`). A `401` or `403` on the second try says nothing about the first: sign in again, or read the list.
 
 #### Errors of the reads
 
