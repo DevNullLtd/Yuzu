@@ -1404,6 +1404,69 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         REQUIRE(intersection.has_value());
         CHECK(*intersection == expected);
     }
+    SECTION("a silently shortened continuation is detected even when the header count looks right") {
+        // The view simulates a stale index missing one candidate only in the keyset
+        // query. The independent bytewise read sees the actual membership.
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT * FROM result_set_store.source_members
+            WHERE device_id <> 'device-4200' OR position('device_id >' in current_query()) = 0
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+    }
+    SECTION("a different candidate at the same cardinality is not a valid intersection") {
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT result_set_id, CASE WHEN device_id = 'device-4200'
+                     AND position('ORDER BY device_id' in current_query()) > 0
+                THEN 'outside-parent' ELSE device_id END AS device_id
+            FROM result_set_store.source_members
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+    }
+    SECTION("a repeated ID cannot hide a missing device") {
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT result_set_id, CASE WHEN device_id = 'device-4200'
+                THEN 'device-4202' ELSE device_id END AS device_id
+            FROM result_set_store.source_members
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+    }
+    SECTION("a coverage statement failure discards every indexed match") {
+        // A single indexed page succeeds. The second statement is the independent check.
+        yuzu::test::fail_on_second_result_page(db.dsn());
+        const auto intersection = store.matching_parent_members(parent->id, {"device-0000"});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::DbError);
+    }
+    SECTION("bytewise coverage compares only candidates belonging to this parent") {
+        const std::vector<std::string> ids{"NULL", "a,b", "quoted\"id", "path\\id", "x", "X"};
+        auto other = store.create_materialized(req("alice"), ids);
+        REQUIRE(other);
+        std::unordered_set<std::string> selected(ids.begin(), ids.end());
+        selected.insert("device-0000");
+        const auto intersection = store.matching_parent_members(other->id, std::move(selected));
+        REQUIRE(intersection);
+        CHECK(intersection->size() == ids.size());
+        CHECK(std::unordered_set<std::string>(intersection->begin(), intersection->end()) ==
+              std::unordered_set<std::string>(ids.begin(), ids.end()));
+    }
+    SECTION("a NUL candidate cannot be silently rewritten by the text-array encoder") {
+        const auto intersection =
+            store.matching_parent_members(parent->id, {std::string("device-0000\0", 12)});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+    }
     SECTION("a recorded collation mismatch or unreadable version refuses the intersection") {
         const auto expected_reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
         yuzu::test::LogCapture logs{spdlog::level::warn};
