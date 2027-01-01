@@ -102,7 +102,8 @@
          get_info/1,
          disconnect/1,
          reannounce/2,
-         guardian_signal/5]).
+         guardian_signal/5,
+         guardian_ack/2]).
 
 %% gen_statem callbacks
 -export([callback_mode/0, init/1, terminate/3, code_change/4, format_status/1]).
@@ -371,6 +372,25 @@ guardian_signal(AgentId, Signal, Id, Resent, RowSession)
             {error, no_session}
     end.
 
+%% @doc Tell the agent AgentId, if this node holds a live session for it, that the reports
+%% with these refs are settled (yuzu_gw_guardian_signal). Fire and forget, like a signal:
+%% a session that is not streaming drops it, and the stream relay may drop a command under
+%% backpressure; the agent then keeps its copy (no report is lost: the server has settled it). A ref with no session is
+%% counted dropped here.
+-spec guardian_ack(binary(), [binary(), ...]) -> ok | {error, no_session}.
+guardian_ack(AgentId, Refs) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, {Pid, _SessionId}} ->
+            gen_statem:cast(Pid, {guardian_ack, Refs});
+        _NoSession ->
+            acks_dropped(Refs, no_session),
+            {error, no_session}
+    end.
+
+acks_dropped(Refs, Reason) ->
+    telemetry:execute([yuzu, gw, guardian, acks_dropped], #{count => length(Refs)},
+                      #{reason => Reason}).
+
 %%%===================================================================
 %%% gen_statem callbacks
 %%%===================================================================
@@ -499,6 +519,10 @@ registering(internal, {register, ConnKey, Ack}, #data{stream_pid = StreamPid} = 
             register_first(ConnKey, Ack, Data)
     end;
 
+registering(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
+
 registering(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     %% Not streaming yet: a signal is dropped, never postponed (the caller sends again).
     signal_not_sent(Data, Signal, Id),
@@ -521,12 +545,10 @@ register_first(ConnKey, Ack,
             %% The cross-node lookup group, joined here and not by the registry
             %% (yuzu_gw_registry's module doc).
             ok = yuzu_gw_registry:join_agent_group(AgentId),
-            %% A new session is a reconnect: an agent build that keeps its own copy resends it
-            %% when its stream starts (the agent half of this work), so a row left by an earlier session of it
-            %% (this node still owed it a replay) has no use (#10803). Only while the registry
-            %% still names this session: a newer session of the agent may have registered and
-            %% marked its own row since the answer above.
-            drop_owed_row(AgentId),
+            %% A row an earlier session of the agent left is this session's now: the agent may
+            %% resend nothing by itself (no acknowledgement since it started, #11101), so a replay
+            %% still owed is asked of this session. Only while the registry still names it.
+            take_over_owed_row(AgentId, SessionId, Data#data.peer_addr, true),
             %% Recorded before the notice is cast: a successor of an owner
             %% killed in between sends a DISCONNECTED, never leaves a session
             %% the server thinks is connected.
@@ -590,6 +612,10 @@ recovering(internal, recover, {recover, Key, Predecessor}) ->
         {ok, Row} -> recover(Key, Predecessor, Row);
         none      -> {stop, normal}
     end;
+
+recovering(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
 
 recovering(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
     %% (No agent id is known here, so a replay's ask is not released: its timeout does that.)
@@ -677,7 +703,7 @@ give_up(#data{agent_id = AgentId, session_id = SessionId, stream_pid = StreamPid
         Outcome, Why) ->
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
-    clear_owed_row(AgentId, SessionId),
+    release_owed_row(AgentId, SessionId),
     case StreamPid of
         undefined -> ok;
         _         -> StreamPid ! close_stream
@@ -845,6 +871,10 @@ connecting(info, {'DOWN', MonRef, process, _Pid, _Reason},
 connecting(cast, disconnect, Data) ->
     {next_state, disconnected, Data};
 
+connecting(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
+
 connecting(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     signal_not_sent(Data, Signal, Id),
     keep_state_and_data;
@@ -881,24 +911,21 @@ connecting(cast, {upstream_reannounced, _OtherSessionId}, _Data) ->
 %%--------------------------------------------------------------------
 
 streaming(enter, _OldState, #data{agent_id = AgentId, session_id = SessionId,
-                                  stream_pid = StreamPid} = Data) ->
-    %% A row of this agent that names an older session is not this session's to keep (plan
-    %% v3 row 15a): an upstream give-up of an old session's entry can land after this
-    %% session registered. Compare-delete it, but only while the registry names this session (a
-    %% session a newer one superseded may find the live session's row: drop_stale_row/2). Then, if the agent is owed and has not answered
-    %% `held', its hold goes now (#10803: this is also the owner restart, the same
-    %% session reading the same row, and a session whose first hold was cast before it could
-    %% write it).
-    drop_row_of_other_session(AgentId, SessionId),
-    case is_pid(StreamPid) andalso yuzu_gw_guardian_signal:hold_on_entry(AgentId, SessionId) of
-        {send, #{command_id := HoldId} = Command, Resent} ->
-            StreamPid ! {send_command, Command},
-            telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
-                              #{signal => hold, resent => Resent}),
-            {keep_state, Data#data{hold_id_sent = HoldId}};
-        _NothingToSend ->
-            keep_state_and_data
-    end;
+                                  peer_addr = PeerAddr} = Data) ->
+    %% A row of this agent that names an older session is this session's now (plan v3 row 15a,
+    %% #11101): an upstream give-up of an old session's entry can land after this session
+    %% registered. Only while the registry names this session (a session a newer one superseded may
+    %% find the live session's row: take_over_owed_row/4). Then, if the agent is owed and has not
+    %% answered `held', its hold goes now (#10803: this is also the owner restart, the same session
+    %% reading the same row, and a session whose first hold was cast before it could write it).
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        #{session := RowSession}
+          when RowSession =/= undefined, SessionId =/= undefined, RowSession =/= SessionId ->
+            take_over_owed_row(AgentId, SessionId, PeerAddr, true);
+        _ ->
+            ok
+    end,
+    {keep_state, hold_on_entry(Data)};
 
 streaming(cast, {dispatch, CommandReq, Waiter}, #data{pending = Pending} = Data) ->
     CmdId = command_id_of(CommandReq),
@@ -936,20 +963,21 @@ streaming(cast, {dispatch, CommandReq, Waiter}, #data{pending = Pending} = Data)
     end;
 
 streaming(cast, {guardian_signal, Signal, _Id, _Resent, RowSession},
-          #data{stream_pid = StreamPid, agent_id = AgentId, session_id = SessionId})
+          #data{stream_pid = StreamPid, agent_id = AgentId, session_id = SessionId,
+                peer_addr = PeerAddr} = Data)
   when Signal =:= hold orelse Signal =:= replay, is_pid(StreamPid),
        RowSession =/= undefined, RowSession =/= SessionId ->
-    %% The signal is for another session's row: write nothing, and delete that row if it is
-    %% still that session's (a newer session may have marked its own since) and this session is
-    %% the one the registry names (a session that a newer one superseded since the cast is not
-    %% the one to say the row is stale: the live session reads it).
+    %% The signal is for another session's row: that command is not written. If the row is still
+    %% that session's (a newer session may have marked its own since) and this session is the one
+    %% the registry names, the row is this session's now (#11101; a replay that was never written
+    %% is asked again by the next tick) and it is sent its hold.
     case yuzu_gw_guardian_store:owed(AgentId) of
-        #{session := RowSession} = Row ->
-            drop_stale_row(AgentId, Row);
+        #{session := RowSession} ->
+            take_over_owed_row(AgentId, SessionId, PeerAddr, false),
+            {keep_state, hold_on_entry(Data)};
         _Other ->
-            ok
-    end,
-    keep_state_and_data;
+            keep_state_and_data
+    end;
 
 streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession},
           #data{stream_pid = StreamPid, agent_id = AgentId} = Data)
@@ -986,6 +1014,17 @@ streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession},
 
 streaming(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     signal_not_sent(Data, Signal, Id),
+    keep_state_and_data;
+
+streaming(cast, {guardian_ack, Refs}, #data{stream_pid = StreamPid})
+  when is_pid(StreamPid) ->
+    %% No pending entry: the agent sends no reply.
+    StreamPid ! {send_command, yuzu_gw_guardian_signal:ack_command(Refs)},
+    telemetry:execute([yuzu, gw, guardian, acks_sent], #{count => length(Refs)}, #{}),
+    keep_state_and_data;
+
+streaming(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
     keep_state_and_data;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
@@ -1440,7 +1479,7 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     %% under a newer session, only this session's index entry goes.
     _ = yuzu_gw_registry:leave_agent_group(AgentId),
     yuzu_gw_registry:deregister_agent(AgentId, self(), SessionId),
-    clear_owed_row(AgentId, SessionId),
+    release_owed_row(AgentId, SessionId),
     fail_pending(Data),
     announce_disconnected(Data, normal).
 
@@ -1498,70 +1537,71 @@ refuse_queued_dispatches(AgentId) ->
         ok
     end.
 
-%% The session ended for good: the gateway no longer owes this agent a replay on this
-%% session, and a reconnect is when an agent build that keeps its own copy resends it, so the
-%% owed row goes, which is what lets the owed gauges fall. Fenced like the deregistration above:
-%% a session that a newer one of the same agent superseded ends later than the newer
-%% one starts, and its row (the agent's, marked for the live session) is not its to
-%% delete. Called after the deregistration, so a session of this agent that the registry
-%% still routes is another process's.
-clear_owed_row(AgentId, SessionId) ->
+%% Write the hold of this session's owed row if the agent has not answered one.
+hold_on_entry(#data{agent_id = AgentId, session_id = SessionId, stream_pid = StreamPid} = Data) ->
+    case is_pid(StreamPid) andalso yuzu_gw_guardian_signal:hold_on_entry(AgentId, SessionId) of
+        {send, #{command_id := HoldId} = Command, Resent} ->
+            StreamPid ! {send_command, Command},
+            telemetry:execute([yuzu, gw, guardian, signal_sent], #{count => 1},
+                              #{signal => hold, resent => Resent}),
+            Data#data{hold_id_sent = HoldId};
+        _NothingToSend ->
+            Data
+    end.
+
+%% The session ended. The owed row stays (#11101): an agent with no acknowledgement since it
+%% started resends nothing by itself when it reconnects, so the next session is asked instead, and
+%% a row of an agent that never comes back goes after 600 s without a session (the signal tick,
+%% counted `absent'). Only this session's row is touched, and not while the registry names a newer
+%% one: a round that was out goes back to `owed' (its counted tail is free, and it is not asked
+%% again before the replay floor since that ask), and a `no_custody' row, whose proof was this
+%% session's, is deleted.
+release_owed_row(AgentId, SessionId) ->
     Self = self(),
     case yuzu_gw_registry:lookup_local_session(AgentId) of
         {ok, {Other, _}} when Other =/= Self -> ok;
-        _                                    -> drop_row_of_session(AgentId, SessionId)
+        _                                    -> release_row_of_session(AgentId, SessionId)
     end.
 
-%% Delete the agent's row only if it is THIS session's: only the end of the session that owns a row
-%% may drop it (UP3-4). A row that names no session (an owner restart or a silent registry made it,
-%% yuzu_gw_guardian_store:adopt_row/3) is any session's, so an unrelated session's end, which can
-%% come late and with no other session registered, must not delete the debt a live session was
-%% just given: it waits for the session that comes back or for the absence reaper (120 s, counted
-%% `absent'). A session with no id owns nothing. A row it deletes that is owed a replay is counted
-%% (`session_ended'); a `settled' or `no_custody' row owes nothing and goes uncounted. The row is
-%% read once and deleted only if it is still that row (#10803).
-drop_row_of_session(AgentId, SessionId) when SessionId =/= undefined ->
+release_row_of_session(_AgentId, undefined) ->
+    ok;
+release_row_of_session(AgentId, SessionId) ->
     case yuzu_gw_guardian_store:owed(AgentId) of
-        #{session := SessionId, state := State} = Row ->
-            case yuzu_gw_guardian_store:delete_owed(Row) of
-                true when State =:= owed; State =:= asked -> owed_dropped(session_ended);
-                _                                         -> ok
-            end;
-        _OtherSessionsNoSessionOrNone ->
-            ok
-    end;
-drop_row_of_session(_AgentId, undefined) ->
-    ok.
-
-%% The agent's row names a session other than SessionId (both known): it is not this
-%% session's. Deleted as read (a newer mark makes a new row that this does not take).
-drop_row_of_other_session(AgentId, SessionId) ->
-    case yuzu_gw_guardian_store:owed(AgentId) of
-        #{session := RowSession} = Row
-          when RowSession =/= undefined, SessionId =/= undefined, RowSession =/= SessionId ->
-            drop_stale_row(AgentId, Row);
-        _ ->
+        #{session := SessionId, state := asked, ask_id := AskId, ask_ms := AskMs} ->
+            _ = yuzu_gw_guardian_store:release_ask(
+                  AgentId, AskId, AskMs + yuzu_gw_guardian_constants:replay_floor_ms()),
+            ok;
+        #{session := SessionId, state := no_custody} = Row ->
+            _ = yuzu_gw_guardian_store:delete_owed(Row),
+            ok;
+        _OtherStateSessionOrNone ->
             ok
     end.
 
-%% Delete Row, a row of another session than this one's, only while THIS session is the one the
-%% registry names: a session that a newer one superseded before it reached streaming (or before
-%% its signal was handled) still runs, and the row it finds may be the live session's debt;
-%% deleting it would owe the agent nothing and the live session never be told (design doc
-%% section 24: never delete on inference). The row was read BEFORE the registry is asked, so a
-%% row the live session wrote was written after that session registered, and the registry then
-%% names it, not this one: the answer below is `false' and the row stays. A registry that cannot
-%% say (no table, a session of another process) leaves the row too. The delete itself is of the
-%% exact row read, as everywhere (delete_owed/1).
-drop_stale_row(AgentId, Row) ->
-    case this_session_is_live(AgentId) of
-        true ->
-            case yuzu_gw_guardian_store:delete_owed(Row) of
-                true  -> owed_dropped(stale_session);
-                false -> ok
-            end;
-        false ->
-            ok
+%% Make the agent's row this session's (yuzu_gw_guardian_store:rebind/4), only while THIS session
+%% is the one the registry names: a session that a newer one superseded before it reached
+%% streaming (or before its signal was handled) still runs, and the row it finds may be the live
+%% session's debt. The row is read BEFORE the registry is asked, so a row the live session wrote
+%% was written after that session registered, and the registry then names it, not this one. A
+%% registry that cannot say (no table, a session of another process) leaves the row. A swap that
+%% lost its race reads again, three times in all; the next signal or state entry tries again.
+take_over_owed_row(AgentId, SessionId, Peer, AskFloor) ->
+    take_over_owed_row(AgentId, SessionId, Peer, AskFloor, 3).
+
+take_over_owed_row(_AgentId, _SessionId, _Peer, _AskFloor, 0) ->
+    ok;
+take_over_owed_row(AgentId, SessionId, Peer, AskFloor, Tries) ->
+    case yuzu_gw_guardian_store:owed(AgentId) of
+        none ->
+            ok;
+        #{session := SessionId} ->
+            ok;
+        Row ->
+            case this_session_is_live(AgentId)
+                 andalso yuzu_gw_guardian_store:rebind(Row, SessionId, Peer, AskFloor) of
+                stale -> take_over_owed_row(AgentId, SessionId, Peer, AskFloor, Tries - 1);
+                _     -> ok
+            end
     end.
 
 %% The registry names this process, as a positive answer: not "nobody else is named".
@@ -1570,22 +1610,6 @@ this_session_is_live(AgentId) ->
     case yuzu_gw_registry:lookup_local_session(AgentId) of
         {ok, {Self, _SessionId}} -> true;
         _                        -> false
-    end.
-
-owed_dropped(Reason) ->
-    telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1}, #{reason => Reason}).
-
-%% Delete the row as it stands now (read once, then deleted only if it is still that row: a
-%% mark in between made a new episode, which this session's end does not own), and only while
-%% the registry names this session (see drop_stale_row/2: a newer session that registered
-%% after this one's answer and marked its own row owns what it finds).
-drop_owed_row(AgentId) ->
-    case yuzu_gw_guardian_store:owed(AgentId) of
-        none ->
-            ok;
-        Row ->
-            _ = this_session_is_live(AgentId) andalso yuzu_gw_guardian_store:delete_owed(Row),
-            ok
     end.
 
 %% Notify pending command waiters that the agent disconnected, and notify the
