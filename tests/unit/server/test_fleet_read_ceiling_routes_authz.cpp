@@ -11,6 +11,7 @@
  */
 
 #include "compliance_routes.hpp"
+#include <yuzu/server/auth.hpp>
 #include "crypto_api.hpp"
 #include "crypto_routes.hpp"
 #include "enrollment_directory_routes.hpp"

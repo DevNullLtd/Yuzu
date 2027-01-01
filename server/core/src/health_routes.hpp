@@ -143,7 +143,7 @@
 #include "security_headers.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 
@@ -154,6 +154,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

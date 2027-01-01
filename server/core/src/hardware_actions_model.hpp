@@ -12,7 +12,7 @@
 #include "command_capability.hpp"   // CommandCapability, ClassificationError
 #include "hardware_action_form.hpp" // ActionFormSpec
 
-#include <yuzu/server/auth.hpp> // auth::Session
+#include <yuzu/server/auth_types.hpp> // auth::Session
 
 #include <nlohmann/json.hpp>
 

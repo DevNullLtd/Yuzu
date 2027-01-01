@@ -14,7 +14,7 @@
 /// the database clock). Neither performs I/O or reads a clock; the caller supplies the
 /// durable read and the current factor generation.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <algorithm>
 #include <cstdint>

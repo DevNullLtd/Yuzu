@@ -61,7 +61,7 @@ class Gauge;
 
 namespace yuzu::server::auth {
 struct Session;
-// Defined in <yuzu/server/auth.hpp>. Opaquely forward-declared (the underlying
+// Defined in <yuzu/server/auth_types.hpp>. Opaquely forward-declared (the underlying
 // type is pinned there, so this is well-formed) to keep the MCP stream header off
 // the auth header's include cost.
 enum class CredentialCheck : int;

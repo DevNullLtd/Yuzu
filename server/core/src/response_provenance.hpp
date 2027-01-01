@@ -39,7 +39,7 @@
 #include <vector>
 
 namespace yuzu::server::auth {
-struct Session; // yuzu/server/auth.hpp; only named by reference here, never defined
+struct Session; // yuzu/server/auth_types.hpp; only named by reference here, never defined
 }
 
 namespace yuzu::server {

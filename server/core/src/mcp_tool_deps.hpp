@@ -84,7 +84,7 @@
 #include "quarantine_visible.hpp" // QuarantineListFn
 
 #include <httplib.h>
-#include <yuzu/server/auth.hpp> // auth::Session (the session a session-bound audit writer stamps)
+#include <yuzu/server/auth_types.hpp> // auth::Session (the session a session-bound audit writer stamps)
 
 #include <cstdint>
 #include <expected>

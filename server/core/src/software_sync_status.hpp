@@ -12,7 +12,7 @@
 #include "software_sync_decision.hpp" // kSyncDefinitionId
 
 #include <algorithm>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <nlohmann/json.hpp>
 

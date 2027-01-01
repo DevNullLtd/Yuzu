@@ -21,7 +21,7 @@
 #include "mcp_test_binding.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <nlohmann/json.hpp> // parse the JSON-RPC-wrapped close frame (2f PR 3b)
 

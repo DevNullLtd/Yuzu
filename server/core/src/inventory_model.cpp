@@ -5,7 +5,7 @@
 #include "model_param_helpers.hpp" // length_prefixed / fnv1a_hex16 / valid_text (cursor codec)
 #include "query_int_parse.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe / is_audit_safe_bytes
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe / is_audit_safe_bytes
 
 #include <nlohmann/json.hpp>
 

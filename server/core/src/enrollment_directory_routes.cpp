@@ -8,6 +8,7 @@
 #include "rest_audit.hpp"
 
 #include <yuzu/server/server.hpp> // Config
+#include <yuzu/server/auth.hpp>
 
 #include <nlohmann/json.hpp>
 

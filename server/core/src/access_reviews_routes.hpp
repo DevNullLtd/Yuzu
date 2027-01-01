@@ -23,7 +23,7 @@
 /// holds AccessReview:Attest. That is a render-time hint probed through `probe_perm_fn`, never a
 /// gate: the REST routes re-check on every write.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "access_review_store.hpp"
 #include "access_reviews_render.hpp"

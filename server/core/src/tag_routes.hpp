@@ -83,7 +83,7 @@
 
 #include "authz_gates.hpp" // authz::FleetReadGate
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

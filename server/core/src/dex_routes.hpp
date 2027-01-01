@@ -26,7 +26,7 @@
 /// cross-store fleet-size denominator from the agent registry) are a follow-up
 /// increment; this overview ships the absolute, store-backed facts.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "authz_gates.hpp" // authz::FleetReadGate -- the version-devices fragment's gate
 #include "dex_api.hpp" // the store-free DexApi seam: the Apps tab reads DexApi::apps (the same model as REST)
