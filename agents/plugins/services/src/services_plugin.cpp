@@ -28,6 +28,8 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -57,7 +59,6 @@
 #include <unistd.h> // ::geteuid (the root-or-helper decision for set_start_mode)
 
 #include <chrono>
-#include <spdlog/spdlog.h>
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result-status seam, ADR-3002)
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess / probe_tool_path (K-7/CDX-07, ADR-3002 rung 2)
 #endif
@@ -276,6 +277,7 @@ bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
                 svc &&
                 QueryServiceStatusEx(svc.get(), SC_STATUS_PROCESS_INFO,
                                      reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed);
+            const DWORD read_error = svc && !status_read ? GetLastError() : open_error;
             switch (yuzu::services::windows_unlisted_verdict(open_error, status_read,
                                                              status.dwServiceType)) {
             case yuzu::services::WinUnlisted::listed:
@@ -284,6 +286,8 @@ bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
                 break;
             case yuzu::services::WinUnlisted::unread:
                 whole = false;
+                spdlog::warn("services: watched service '{}' cannot be read (error {})", name,
+                             read_error);
                 break;
             case yuzu::services::WinUnlisted::absent:
                 break;
@@ -806,6 +810,7 @@ private:
             ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                   "services:malformed_unit_list");
             degraded = true;
+            spdlog::warn("services: damaged row in the systemctl list-units output");
         }
         for (const auto& s : services) {
             ctx.write_output(
@@ -835,6 +840,7 @@ private:
             ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                   "services:malformed_launchctl_capture");
             degraded = true;
+            spdlog::warn("services: damaged launchctl list output");
         }
         if (!degraded)
             degraded = forward_list_degrade(ctx, disabled_res);
