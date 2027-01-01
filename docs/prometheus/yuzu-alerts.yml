@@ -10348,8 +10348,8 @@ groups:
             GET /api/v1/inventory/software/plugin-health for the per-status split.
       # The daily component collection (one pass for all kinds: at most 8 slices of 45 s and 6 minutes
       # per collection). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
-      # delta section carries lim=1 (a collection that ended unfinished, at its slice or time limit or
-      # at a slice the device refused); it has no status label, so it
+      # delta section carries lim=1 (a collection that ended unfinished, at a slice, time, entry,
+      # device-load or refusal bound); it has no status label, so it
       # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
       # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
       # report. Every replica exports its own snapshot, so the share and the 20-device floor are
@@ -10376,7 +10376,7 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
           description: >-
             More than 5% of the devices that sent component rows ended their last collection
-            unfinished, at its 8 slice or 6 minute limit or at a slice the device refused, with at least 20 such
+            unfinished, at a slice, time, entry, device-load or refusal bound, with at least 20 such
             devices, for 24h. This is the kill criterion for the daily component collection. The
             limits are fixed in the agent and change only with an agent release. If the share
             stays above 5%, switch kinds off fleet-wide, native first, with the action-level
