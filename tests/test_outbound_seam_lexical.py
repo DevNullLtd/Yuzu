@@ -40,13 +40,36 @@ Live from the pack store PR:
      `PackReadError::StoreUnavailable` for a null `outbound_pack_store_` before it calls the
      store; `OutboundPackRoutes` registered once with `.auth_fn = auth_fn`, `.perm_fn = perm_fn` and
      `.reads = outbound_pack_reads`; and
-     `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. A source scan; it does
-     not prove behaviour.
+     `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. The import's wiring in
+     the same registration: `.audit_fn = audit_fn`, `.step_up_fn = step_up_fn` and
+     `.write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins}` once each; an
+     `.admin_fn` whose whole body is `return revocation_source::decide_admin(session,
+     auth_db_.get(), rbac_store_.get(), RbacAdminSurface::kRest, is_write);`; a
+     `.service_scope_denied_fn` closure; and an `.import_fn` whose whole body refuses a null
+     `outbound_pack_store_` with `PackImportError::StoreUnavailable` and otherwise returns
+     `outbound_pack_store_->import_pack(checked, account, yuzu::kFullVersionString)`. A source scan;
+     it does not prove behaviour.
  21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
      store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
      from it.
 21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
      snapshot, so another server's commit is seen by both or by neither.
+21c. the pack store's `import_pack` sets `commit_sent = true;` right before its one commit, and its
+     catch answers OutcomeUnknown when that is set: a fault after the commit was sent is an unknown
+     outcome. One C++ case of the pack store raises there; this source scan keeps the order.
+ 23. the import handler in `outbound_pack_routes.cpp` builds the answer of a stored pack (the view,
+     the success row, the body, `Location`) inside its one try block, whose catch answers
+     OutcomeUnknown through `refuse`. A source scan.
+ 24. the definition catalogue holds only shipped packs: among production sources a
+     `DefinitionCatalogue` is constructed in `server.cpp` once, from `std::move(*packs)` where
+     `packs` is the one `auto packs = outbound::load_packs(kBundledOutboundPacks);` (no mention of
+     the pack store or its reads between that call and the construction, no other write to
+     `packs` or to `outbound_catalogue_`), and in `outbound_resolution_service.cpp` once, empty;
+     `load_packs(` is called nowhere else outside its own two files; and the class has no member
+     that changes it. A stored or imported pack therefore cannot reach the catalogue that
+     connections, sends and the replay preview look in. `*packs` appears once (the move that builds
+     the catalogue), and no production file names the class through an alias, a typedef or an
+     optional, variant or any. A source scan; it does not prove behaviour.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -753,13 +776,94 @@ def _pack_reads_problems(code):
     return problems
 
 
+_PACK_ROUTES_AUDIT_RE = re.compile(r"\.\s*audit_fn\s*=\s*audit_fn\s*[,}]")
+_PACK_ROUTES_STEP_UP_RE = re.compile(r"\.\s*step_up_fn\s*=\s*step_up_fn\s*[,}]")
+_PACK_ROUTES_WRITE_GATE_RE = re.compile(
+    r"\.\s*write_gate\s*=\s*WriteGate\s*\{\s*resolve_session_fn\s*,\s*cfg_\s*\.\s*"
+    r"csrf_trusted_origins\s*\}\s*[,}]")
+_PACK_ROUTES_SCOPE_RE = re.compile(r"\.\s*service_scope_denied_fn\s*=\s*(?=\[)")
+_PACK_ROUTES_ADMIN_RE = re.compile(r"\.\s*admin_fn\s*=\s*(?=\[)")
+_PACK_ROUTES_IMPORT_RE = re.compile(r"\.\s*import_fn\s*=\s*(?=\[)")
+_PACK_ADMIN_HEADER_RE = re.compile(
+    r"\[\s*this\s*\]\s*\(\s*const\s+auth\s*::\s*Session\s*&\s*session\s*,\s*bool\s+is_write"
+    r"\s*\)")
+_PACK_ADMIN_BODY_RE = re.compile(
+    r"return\s+revocation_source\s*::\s*decide_admin\s*\(\s*session\s*,\s*auth_db_\s*\.\s*get"
+    r"\s*\(\s*\)\s*,\s*rbac_store_\s*\.\s*get\s*\(\s*\)\s*,\s*RbacAdminSurface\s*::\s*kRest"
+    r"\s*,\s*is_write\s*\)\s*;")
+_PACK_IMPORT_HEADER_RE = re.compile(
+    r"\[\s*this\s*\]\s*\(\s*const\s+outbound\s*::\s*CheckedPackImport\s*&\s*checked\s*,\s*const"
+    r"\s+std\s*::\s*string\s*&\s*account\s*\)\s*->\s*std\s*::\s*expected\s*<\s*outbound\s*::"
+    r"\s*PackImportResult\s*,\s*outbound\s*::\s*PackImportFault\s*>")
+_PACK_IMPORT_REFUSES_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*outbound"
+    r"\s*::\s*PackImportFault\s*\{\s*\.\s*code\s*=\s*outbound\s*::\s*PackImportError\s*::"
+    r"\s*StoreUnavailable\s*\}\s*\)\s*;")
+_PACK_IMPORT_CALL_RE = re.compile(
+    r"return\s+outbound_pack_store_\s*->\s*import_pack\s*\(\s*checked\s*,\s*account\s*,\s*yuzu"
+    r"\s*::\s*kFullVersionString\s*\)\s*;")
+
+
+def _closure_parts(code, start):
+    """(header, body) of the lambda whose capture list opens at `code[start]`: the text from the
+    capture list to the body's brace, and the body. None when it is not a lambda."""
+    if start >= len(code) or code[start] != "[":
+        return None
+    cap_end = _closing(code, start)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace]:
+        return None
+    end = _closing(code, brace)
+    return (code[start:brace].strip(), code[brace + 1:end]) if end >= 0 else None
+
+
+def _pack_import_problems(code):
+    """Problems with the import's wiring in the one registration of OutboundPackRoutes: the audit
+    function, the step-up function or the same-site gate not the server's own, the service-scope
+    counter closure missing, an administrator closure that is not exactly the shared decision for
+    the REST surface, or an import closure that does not refuse a null `outbound_pack_store_` with
+    StoreUnavailable and otherwise return the store's import with the build version."""
+    routes = list(_PACK_ROUTES_CALL_RE.finditer(code))
+    end = _closing(code, routes[0].end() - 1) if len(routes) == 1 else -1
+    if end < 0:
+        return ["OutboundPackRoutes is not registered exactly once"]
+    call = code[routes[0].end():end]
+    problems = []
+    for pattern, what in ((_PACK_ROUTES_AUDIT_RE, ".audit_fn = audit_fn"),
+                          (_PACK_ROUTES_STEP_UP_RE, ".step_up_fn = step_up_fn"),
+                          (_PACK_ROUTES_WRITE_GATE_RE,
+                           ".write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins}")):
+        if len(pattern.findall(call)) != 1:
+            problems.append("OutboundPackRoutes is not registered exactly once with " + what)
+    if len(_PACK_ROUTES_SCOPE_RE.findall(call)) != 1:
+        problems.append("OutboundPackRoutes is not registered exactly once with a "
+                        ".service_scope_denied_fn closure")
+    for pattern, what, header_re, body_res, meaning in (
+            (_PACK_ROUTES_ADMIN_RE, ".admin_fn", _PACK_ADMIN_HEADER_RE, (_PACK_ADMIN_BODY_RE,),
+             "the shared administrator decision for the REST surface"),
+            (_PACK_ROUTES_IMPORT_RE, ".import_fn", _PACK_IMPORT_HEADER_RE,
+             (_PACK_IMPORT_REFUSES_RE, _PACK_IMPORT_CALL_RE),
+             "the null-store refusal and the store's import with the build version")):
+        starts = [m.end() for m in pattern.finditer(call)]
+        parts = _closure_parts(call, starts[0]) if len(starts) == 1 else None
+        if parts is None or not header_re.fullmatch(parts[0]):
+            problems.append("OutboundPackRoutes is not given exactly one " + what
+                            + " closure of the expected shape")
+        elif not re.fullmatch(r"\s*".join(b.pattern for b in body_res), parts[1].strip()):
+            problems.append("the " + what + " closure of OutboundPackRoutes is not exactly "
+                            + meaning)
+    return problems
+
+
 def check20(server_text):
     """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
     the packs are loaded and before the connection store, the start not refused when the store is
     not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
     yuzu::kFullVersionString, metrics_)` returns false, that call not made exactly once, the member
     not declared, or the store not reset exactly once, in the function that resets it, after the
-    web listener's join and before the pool. A source scan: it says nothing about what runs."""
+    web listener's join and before the pool, and the import's wiring in the one registration of
+    OutboundPackRoutes (see `_pack_import_problems`). A source scan: it says nothing about what
+    runs."""
     code = _strip_comments(server_text)
     problems = []
     makes = list(_PACK_STORE_MAKE_RE.finditer(code))
@@ -796,7 +900,7 @@ def check20(server_text):
     if fn is None or None in order or order != sorted(order):
         problems.append("the pack store is not reset exactly once, after the web listener's join "
                         "and before the pool")
-    return problems + _pack_reads_problems(code)
+    return problems + _pack_reads_problems(code) + _pack_import_problems(code)
 
 
 # --- who includes the pack store (check 21) ---------------------------------------------------
@@ -834,6 +938,202 @@ def check21b(store_text):
         return ["look_up is not defined exactly once"]
     calls = len(_DB_CALL_RE.findall(bodies[0]))
     return [] if calls == 1 else [f"look_up makes {calls} database calls, not one"]
+
+
+def check21c(store_text):
+    """Problems with how `import_pack` treats a commit whose answer may be lost: the commit is
+    called once; `commit_sent = true;` comes right before it; and the catch arm
+    returns OutcomeUnknown when it is set. One C++ case raises after the commit. A source
+    scan: it does not prove what runs."""
+    code = _strip_comments(store_text)
+    at = code.find("OutboundPackStore::import_pack(")
+    end = code.find("bool record_shipped_packs(", at + 1)
+    if at < 0 or end < 0:
+        return ["import_pack is not found in the pack store"]
+    body = code[at:end]
+    problems = []
+    if len(re.findall(r"\btxn\s*\.\s*commit\s*\(", body)) != 1:
+        problems.append("import_pack does not call txn.commit() exactly once")
+    if not re.search(r"\bcommit_sent\s*=\s*true\s*;\s*if\s*\(\s*txn\s*\.\s*commit\s*\(\s*\)\s*\)",
+                     body):
+        problems.append("commit_sent is not set to true right before the commit")
+    arm = re.search(r"\bif\s*\(\s*commit_sent\s*\)(.*?)return\s+unavailable\s*\(\s*e\s*\.\s*what",
+                    body, re.DOTALL)
+    if arm is None or not re.search(r"\breturn\b[^;]*\bOutcomeUnknown\b", arm.group(1)):
+        problems.append("the catch arm does not answer OutcomeUnknown when commit_sent is set")
+    return problems
+
+
+def check23(routes_text):
+    """Problems with the import handler's try block: the store call, the view of the answer, the
+    success row and the body of the answer are all inside it, and its catch answers OutcomeUnknown.
+    A fault while the answer of a stored pack is built is then an unknown outcome, never a 500
+    from the server's own handler. A source scan."""
+    code = _strip_comments(routes_text)
+    opens = list(re.finditer(r"\btry\s*\{", code))
+    if len(opens) != 1:
+        return ["outbound_pack_routes.cpp does not have exactly one try block"]
+    caught = re.search(r"\}\s*catch\s*\(\s*const\s+std::exception\s*&\s*\w*\s*\)\s*\{",
+                       code[opens[0].end():])
+    if caught is None:
+        return ["the try block has no catch of std::exception"]
+    inside = code[opens[0].end():opens[0].end() + caught.start()]
+    after = code[opens[0].end() + caught.end():]
+    problems = []
+    for what in ("deps_.import_fn(", "pack_import_view(", '"success"', "ok_json(", "res.set_content(",
+                 "res.set_header(\"Location\""):
+        if what not in inside:
+            problems.append(f"{what} is not inside the try block of the import handler")
+    if not re.search(r"\brefuse\s*\(\s*ob\s*::\s*PackImportFault\s*\{\s*ob\s*::\s*PackImportError\s*"
+                     r"::\s*OutcomeUnknown", after):
+        problems.append("the catch does not answer OutcomeUnknown through refuse")
+    return problems
+
+
+# --- the definition catalogue holds only shipped packs (check 24) --------------------------------
+# Production files that may build a DefinitionCatalogue, and how many times: the server's one, from
+# the shipped packs, and the empty one the resolution service answers with before it has a
+# catalogue. The class's own explicit constructor and a forward or class declaration are not builds.
+CATALOGUE_BUILDERS = {
+    SERVER_CPP: 1,
+    "server/core/src/outbound_resolution_service.cpp": 1,
+}
+# The files that define load_packs; every other production file is a caller, and only the server may be.
+LOAD_PACKS_OWN_FILES = frozenset({
+    "server/core/src/outbound_pack.hpp",
+    "server/core/src/outbound_pack.cpp",
+})
+_CATALOGUE_DECL_RE = re.compile(r"\bexplicit\s+DefinitionCatalogue\s*\(|\bclass\s+DefinitionCatalogue\b")
+_CATALOGUE_BUILT_RE = re.compile(
+    r"\bmake_(?:unique|shared)\s*<[^;{}]*?\bDefinitionCatalogue\s*>"
+    r"|\bnew\s+(?:\w+\s*::\s*)*DefinitionCatalogue\b"
+    r"|\bDefinitionCatalogue\s*[{(]"
+    r"|\bDefinitionCatalogue\s+\w+\s*[{(]")
+_CATALOGUE_EMPTY_RE = re.compile(
+    r"\bstatic\s+const\s+DefinitionCatalogue\s+\w+\s*\{\s*std\s*::\s*vector\s*<\s*Pack\s*>\s*\{\s*\}"
+    r"\s*\}\s*;")
+_CATALOGUE_SERVER_MAKE_RE = re.compile(
+    r"\boutbound_catalogue_\s*=\s*std\s*::\s*make_unique\s*<\s*const\s+outbound\s*::\s*"
+    r"DefinitionCatalogue\s*>\s*\(\s*std\s*::\s*move\s*\(\s*\*\s*packs\s*\)\s*\)\s*;")
+_PACKS_DECL_RE = re.compile(
+    r"\bauto\s+packs\s*=\s*outbound\s*::\s*load_packs\s*\(\s*kBundledOutboundPacks\s*\)\s*;")
+_PACKS_WRITE_RE = re.compile(r"\bpacks\s*=(?!=)")
+_PACKS_MUTATOR_RE = re.compile(
+    r"\bpacks\s*(?:->|\.)\s*(?:push_back|emplace_back|emplace|insert|erase|assign|swap|clear|resize"
+    r"|at|front|back|data|operator)\b|\bpacks\s*\[")
+# The one dereference of `packs` is the move that builds the catalogue: any other (a reference, a
+# parenthesised call, an argument to another function) is a way to add to the packs.
+_PACKS_DEREF_RE = re.compile(r"\*\s*packs\b")
+# A name for the class or a wrapper that can be filled later, in any production file: the build
+# count above sees neither `using Cat = ...; Cat c{...}` nor `std::optional<...> c; c.emplace(...)`.
+_CATALOGUE_ALIAS_RE = re.compile(
+    r"\busing\s+\w+\s*=\s*(?:const\s+)?(?:\w+\s*::\s*)*DefinitionCatalogue\b"
+    r"|\btypedef\b[^;]*\bDefinitionCatalogue\b"
+    r"|\b(?:optional|variant|any)\s*<[\w:\s,]*\bDefinitionCatalogue\b")
+_CATALOGUE_WRITE_RE = re.compile(r"\boutbound_catalogue_\s*=(?!=)")
+_CATALOGUE_TOUCH_RE = re.compile(
+    r"\boutbound_catalogue_\s*\.\s*(?:swap|release)\s*\(|\boutbound_catalogue_\s*\.\s*reset\s*\(\s*"
+    r"[^\s)]|\bconst_cast\s*<[^>]*DefinitionCatalogue")
+_STORE_TO_CATALOGUE_RE = re.compile(
+    r"\boutbound_pack_store_\b|\boutbound_pack_reads\b|\bPackReads\b|\bStoredPack|\bimport_pack\b"
+    r"|\bimport_fn\b|\bparse_pack\b|\bPackImport")
+_LOAD_PACKS_CALL_RE = re.compile(r"\bload_packs\s*\(")
+_MEMBER_DECL_RE = re.compile(r"(\w+)\s*\(([^()]*)\)\s*([^;{]*)[;{]")
+_CATALOGUE_MEMBERS = frozenset({"DefinitionCatalogue", "find", "find_pack"})
+
+
+def _catalogue_class_problems(header_text):
+    """Problems with the class: not defined exactly once, a member other than its constructor,
+    `find` and `find_pack`, a lookup that is not const, or any `mutable` or `friend`."""
+    code = _strip_comments(header_text)
+    found = list(re.finditer(r"\bclass\s+DefinitionCatalogue\s*\{", code))
+    if len(found) != 1:
+        return ["DefinitionCatalogue is not defined exactly once in outbound_pack.hpp"]
+    end = _closing(code, found[0].end() - 1)
+    if end < 0:
+        return ["the DefinitionCatalogue class is not closed"]
+    body = code[found[0].end():end]
+    problems = []
+    if re.search(r"\b(?:mutable|friend)\b", body):
+        problems.append("DefinitionCatalogue has a mutable member or a friend")
+    names = []
+    for m in _MEMBER_DECL_RE.finditer(body):
+        name, trailer = m.group(1), m.group(3)
+        if name == "packs_":
+            continue  # the constructor's initialiser
+        names.append(name)
+        if name not in _CATALOGUE_MEMBERS:
+            problems.append(f"DefinitionCatalogue has a member function {name}")
+        elif name != "DefinitionCatalogue" and not re.search(r"\bconst\b", trailer):
+            problems.append(f"DefinitionCatalogue::{name} is not const")
+    if sorted(names) != sorted(_CATALOGUE_MEMBERS):
+        problems.append("DefinitionCatalogue does not have exactly its constructor, find and "
+                        "find_pack")
+    return problems
+
+
+def check24(files):
+    """Problems with what can reach the definition catalogue, over production sources (`files` maps
+    relative paths to text): a `DefinitionCatalogue` built in a file or a number of times that
+    CATALOGUE_BUILDERS does not list; the server's one not built from `std::move(*packs)` of the one
+    `auto packs = outbound::load_packs(kBundledOutboundPacks);`; the pack store, its reads or the
+    import named between that call and the build; `packs` or `outbound_catalogue_` written again or
+    changed; the empty one not empty; `load_packs(` called from another file; or a member that can
+    change the class. A source scan: it does not prove what runs, and it does not see `packs`
+    changed through `packs.value()` or by a function that takes it."""
+    problems = []
+    for rel, text in sorted(files.items()):
+        code = _CATALOGUE_DECL_RE.sub("@", _strip_comments(text))
+        built = len(_CATALOGUE_BUILT_RE.findall(code))
+        if built != CATALOGUE_BUILDERS.get(rel, 0):
+            problems.append(f"{rel} builds a DefinitionCatalogue {built} time(s); "
+                            f"{CATALOGUE_BUILDERS.get(rel, 0)} allowed")
+        if rel not in LOAD_PACKS_OWN_FILES and rel != SERVER_CPP and _LOAD_PACKS_CALL_RE.search(code):
+            problems.append(f"{rel} calls load_packs")
+        if re.search(r"\bconst_cast\s*<[^>]*DefinitionCatalogue", code):
+            problems.append(f"{rel} casts the catalogue's constness away")
+        if _CATALOGUE_ALIAS_RE.search(code):
+            problems.append(f"{rel} names the catalogue through an alias, a typedef or an "
+                            f"optional, variant or any")
+    server = files.get(SERVER_CPP)
+    if server is None:
+        return problems + ["server.cpp is not among the files"]
+    code = _strip_comments(server)
+    if len(_LOAD_PACKS_CALL_RE.findall(code)) != 1:
+        problems.append("server.cpp does not call load_packs exactly once")
+    decls = list(_PACKS_DECL_RE.finditer(code))
+    makes = list(_CATALOGUE_SERVER_MAKE_RE.finditer(code))
+    if len(decls) != 1:
+        problems.append("server.cpp does not hold exactly one "
+                        "`auto packs = outbound::load_packs(kBundledOutboundPacks);`")
+    if len(makes) != 1:
+        problems.append("the server's catalogue is not built exactly once, from "
+                        "std::move(*packs)")
+    if len(decls) == 1 and len(makes) == 1:
+        if not decls[0].end() <= makes[0].start():
+            problems.append("the server's catalogue is built before the packs are loaded")
+        else:
+            between = code[decls[0].end():makes[0].start()]
+            fed = _STORE_TO_CATALOGUE_RE.search(between)
+            if fed:
+                problems.append(f"{fed.group(0)} is named between the load of the shipped packs "
+                                f"and the build of the catalogue")
+    if len(_PACKS_WRITE_RE.findall(code)) != 1 or _PACKS_MUTATOR_RE.search(code):
+        problems.append("`packs` is written or changed other than by its one declaration")
+    if len(_PACKS_DEREF_RE.findall(code)) != 1:
+        problems.append("`*packs` does not appear exactly once, in the move that builds the "
+                        "catalogue")
+    if len(_CATALOGUE_WRITE_RE.findall(code)) != 1 or _CATALOGUE_TOUCH_RE.search(code):
+        problems.append("outbound_catalogue_ is written or changed other than by its one build")
+    resolution = files.get("server/core/src/outbound_resolution_service.cpp")
+    if resolution is not None and len(_CATALOGUE_EMPTY_RE.findall(_strip_comments(resolution))) != 1:
+        problems.append("the resolution service's catalogue is not exactly one empty one")
+    header = files.get("server/core/src/outbound_pack.hpp")
+    if header is None:
+        problems.append("outbound_pack.hpp is not among the files")
+    else:
+        problems += _catalogue_class_problems(header)
+    return problems
 
 
 # --- the credential test's wiring and teardown order (check 16b) -------------------------------
@@ -1693,9 +1993,33 @@ class Check20(unittest.TestCase):
             return outbound_pack_store_->get(id);
         }};
     outbound_pack_routes_->register_routes(
-        *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
-                                               .perm_fn = perm_fn,
-                                               .reads = outbound_pack_reads});
+        *web_server_,
+        OutboundPackRoutes::Deps{
+            .auth_fn = auth_fn,
+            .perm_fn = perm_fn,
+            .reads = outbound_pack_reads,
+            .audit_fn = audit_fn,
+            .admin_fn =
+                [this](const auth::Session& session, bool is_write) {
+                    return revocation_source::decide_admin(session, auth_db_.get(),
+                                                           rbac_store_.get(),
+                                                           RbacAdminSurface::kRest, is_write);
+                },
+            .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+            .step_up_fn = step_up_fn,
+            .service_scope_denied_fn =
+                [this](const std::string& permission) {
+                    metrics_.counter("x", {{"permission", permission}}).increment();
+                },
+            .import_fn = [this](const outbound::CheckedPackImport& checked,
+                                const std::string& account)
+                -> std::expected<outbound::PackImportResult, outbound::PackImportFault> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackImportFault{
+                        .code = outbound::PackImportError::StoreUnavailable});
+                return outbound_pack_store_->import_pack(checked, account,
+                                                         yuzu::kFullVersionString);
+            }});
     tool_deps.outbound_pack_reads = outbound_pack_reads;
     void ServerImpl::stop() {
         web_thread_.join();
@@ -1835,6 +2159,104 @@ class Check20(unittest.TestCase):
         self.assertTrue(check20(g.replace(tools, "    // " + tools)))
 
 
+    def test_check20_pack_import_mutants(self):
+        g = self.GOOD
+        self.assertEqual([], _pack_import_problems(_strip_comments(g)))
+        refuses = ("                if (!outbound_pack_store_)\n"
+                   "                    return std::unexpected(outbound::PackImportFault{\n"
+                   "                        .code = outbound::PackImportError::StoreUnavailable});\n")
+        call = ("                return outbound_pack_store_->import_pack(checked, account,\n"
+                "                                                         yuzu::kFullVersionString);\n")
+        self.assertIn(refuses, g)
+        self.assertIn(call, g)
+        admin_call = ("                    return revocation_source::decide_admin(session, "
+                      "auth_db_.get(),\n"
+                      "                                                           rbac_store_.get(),\n"
+                      "                                                           "
+                      "RbacAdminSurface::kRest, is_write);\n")
+        self.assertIn(admin_call, g)
+        import_start = g.index("            .import_fn = [this]")
+        import_end = g.index("            }});", import_start) + len("            }")
+        admin_start = g.index("            .admin_fn =")
+        admin_end = g.index("            .write_gate")
+        scope_start = g.index("            .service_scope_denied_fn =")
+        scope_end = g.index("            .import_fn = [this]")
+        for what, text in (
+                # the audit function, step-up function and same-site gate
+                ("no audit", g.replace("            .audit_fn = audit_fn,\n", "")),
+                ("another audit", g.replace(".audit_fn = audit_fn", ".audit_fn = other_audit")),
+                ("empty audit", g.replace(".audit_fn = audit_fn", ".audit_fn = {}")),
+                ("audit twice", g.replace("            .audit_fn = audit_fn,\n",
+                                          "            .audit_fn = audit_fn,\n"
+                                          "            .audit_fn = audit_fn,\n")),
+                ("no step-up", g.replace("            .step_up_fn = step_up_fn,\n", "")),
+                ("another step-up", g.replace(".step_up_fn = step_up_fn",
+                                              ".step_up_fn = other_step_up")),
+                ("no same-site gate", g.replace(
+                    "            .write_gate = WriteGate{resolve_session_fn, "
+                    "cfg_.csrf_trusted_origins},\n", "")),
+                ("another session resolver", g.replace("WriteGate{resolve_session_fn,",
+                                                       "WriteGate{other_resolver,")),
+                ("no trusted origins", g.replace("WriteGate{resolve_session_fn, "
+                                                 "cfg_.csrf_trusted_origins}",
+                                                 "WriteGate{resolve_session_fn, {}}")),
+                ("no scope counter", g[:scope_start] + g[scope_end:]),
+                # the administrator closure
+                ("no administrator gate", g[:admin_start] + g[admin_end:]),
+                ("administrator gate for MCP", g.replace("RbacAdminSurface::kRest, is_write",
+                                                         "RbacAdminSurface::kMcp, is_write")),
+                ("administrator gate always a read", g.replace(
+                    "RbacAdminSurface::kRest, is_write", "RbacAdminSurface::kRest, false")),
+                ("administrator gate without the store", g.replace("auth_db_.get(),",
+                                                                   "nullptr,")),
+                ("administrator gate without the roles", g.replace("rbac_store_.get(),",
+                                                                   "nullptr,")),
+                ("administrator gate answers no call", g.replace(
+                    admin_call, "                    return revocation_source::AdminDecision{};\n")),
+                ("administrator gate with a side step", g.replace(
+                    admin_call, "                    skip_check();\n" + admin_call)),
+                ("administrator gate with a branch before", g.replace(
+                    admin_call, "                    if (open_door_) return {};\n" + admin_call)),
+                ("administrator closure takes no write flag", g.replace(
+                    "[this](const auth::Session& session, bool is_write)",
+                    "[this](const auth::Session& session)")),
+                # the import closure
+                ("no import", g.replace(g[import_start:import_end], "            .import_fn = {}")),
+                ("import unguarded", g.replace(refuses, "")),
+                ("import guard answers another fault", g.replace(
+                    "outbound::PackImportError::StoreUnavailable",
+                    "outbound::PackImportError::CheckFailed")),
+                ("import guard never holds", g.replace("if (!outbound_pack_store_)\n"
+                                                        "                    return std::unexpected"
+                                                        "(outbound::PackImportFault{",
+                                                        "if (false)\n"
+                                                        "                    return std::unexpected"
+                                                        "(outbound::PackImportFault{")),
+                ("import guard after the call", g.replace(refuses + call, call + refuses)),
+                ("import without the build version", g.replace("account,\n"
+                                                                "                                   "
+                                                                "                      "
+                                                                "yuzu::kFullVersionString)",
+                                                                "account, \"\")")),
+                ("import another account", g.replace("import_pack(checked, account,",
+                                                     "import_pack(checked, \"x\",")),
+                ("import another file", g.replace("import_pack(checked, account,",
+                                                  "import_pack(other, account,")),
+                ("import with a side step", g.replace(call, "                audit_nothing();\n" + call)),
+                ("import closure of another shape", g.replace(
+                    "const outbound::CheckedPackImport& checked,",
+                    "const outbound::CheckedPackImport& other,")),
+                ("no routes", g.replace("outbound_pack_routes_->register_routes(",
+                                        "outbound_pack_routes_->other(")),
+        ):
+            self.assertNotEqual(g, text, what)
+            self.assertTrue(_pack_import_problems(_strip_comments(text)), what)
+            self.assertTrue(check20(text), what)
+        # a comment is not code
+        self.assertTrue(check20(g.replace(refuses, "".join(
+            "// " + line for line in refuses.splitlines(True)))))
+
+
 class Check21(unittest.TestCase):
     INC = '#include "outbound_pack_store.hpp"\n'
 
@@ -1873,6 +2295,305 @@ class Check21(unittest.TestCase):
         self.assertTrue(check21b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
         self.assertTrue(check21b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
         self.assertTrue(check21b(""))
+
+
+class Check21c(unittest.TestCase):
+    def store(self):
+        return (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
+
+    def test_the_real_store(self):
+        text = self.store()
+        self.assertEqual([], check21c(text))
+        self.assertIn("commit_sent = true;", text)  # not vacuous
+
+    def test_mutants(self):
+        text = self.store()
+        flag = "        commit_sent = true;\n"
+        arm = "        if (commit_sent) {"
+        self.assertIn(flag, text)
+        self.assertIn(arm, text)
+        for what, mutated in (
+                ("the flag is never set", text.replace(flag, "")),
+                ("the flag is set after the commit",
+                 text.replace(flag + "        if (txn.commit()) {",
+                              "        if (txn.commit()) {\n" + flag.strip())),
+                ("the flag is set far from the commit",
+                 text.replace(flag, "        commit_sent = true;\n        touch();\n")),
+                ("the arm is gone", text.replace(arm, "        if (false) {")),
+                ("the arm answers nothing stored",
+                 text.replace("            return import_fault(Error::OutcomeUnknown);\n        }\n"
+                              "        return unavailable(e.what());",
+                              "            return import_fault(Error::StoreUnavailable);\n        }\n"
+                              "        return unavailable(e.what());")),
+                ("the arm builds the answer and does not return it",
+                 text.replace("            return import_fault(Error::OutcomeUnknown);\n        }\n"
+                              "        return unavailable(e.what());",
+                              "            (void)import_fault(Error::OutcomeUnknown);\n        }\n"
+                              "        return unavailable(e.what());")),
+                ("a second commit", text.replace("        commit_sent = true;\n",
+                                                  "        (void)txn.commit();\n"
+                                                  "        commit_sent = true;\n"))):
+            with self.subTest(what):
+                self.assertNotEqual(text, mutated, what)
+                self.assertTrue(check21c(mutated), what)
+        self.assertTrue(check21c(""))
+
+
+class Check23(unittest.TestCase):
+    def routes(self):
+        return (ROOT / "server/core/src/outbound_pack_routes.cpp").read_text(encoding="utf-8")
+
+    def test_the_real_routes(self):
+        self.assertEqual([], check23(self.routes()))
+
+    def test_mutants(self):
+        text = self.routes()
+        for what, mutated in (
+                ("no try", text.replace("        try {\n            const auto stored",
+                                        "        {\n            const auto stored")),
+                ("the view is built outside",
+                 text.replace("auto data = ob::pack_import_view(*stored);",
+                              "auto data = other_view(*stored);")),
+                ("the success row is written outside",
+                 text.replace('"success",\n', '"done",\n')),
+                ("the body is set outside",
+                 text.replace('res.set_content(std::move(body), "application/json");',
+                              "(void)body;")),
+                ("the catch answers another error",
+                 text.replace("refuse(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});",
+                              "refuse(ob::PackImportFault{ob::PackImportError::StoreUnavailable});")),
+                ("the catch does not refuse",
+                 text.replace("refuse(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});",
+                              "(void)0;"))):
+            with self.subTest(what):
+                self.assertNotEqual(text, mutated, what)
+                self.assertTrue(check23(mutated), what)
+        self.assertTrue(check23(""))
+
+
+class Check24(unittest.TestCase):
+    SERVER = """
+    auto packs = outbound::load_packs(kBundledOutboundPacks);
+    if (!packs) {
+        startup_failed_ = true;
+    } else {
+        spdlog::info("{} packs", packs->size());
+        outbound_catalogue_ =
+            std::make_unique<const outbound::DefinitionCatalogue>(std::move(*packs));
+    }
+    std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+"""
+    RESOLUTION = """
+const DefinitionCatalogue& StoreResolutionBackend::catalogue() const {
+    static const DefinitionCatalogue kNone{std::vector<Pack>{}};
+    return catalogue_ != nullptr ? *catalogue_ : kNone;
+}
+"""
+    HEADER = """
+/// The loaded packs.
+class DefinitionCatalogue {
+public:
+    explicit DefinitionCatalogue(std::vector<Pack> packs) noexcept : packs_(std::move(packs)) {}
+    [[nodiscard]] const RequestDefinition* find(std::string_view pack,
+                                                std::string_view id) const noexcept;
+    [[nodiscard]] const Pack* find_pack(std::string_view name) const noexcept;
+
+private:
+    std::vector<Pack> packs_;
+};
+[[nodiscard]] std::expected<std::vector<Pack>, PackLoadFault>
+load_packs(std::span<const std::pair<std::string, std::string>> embedded);
+"""
+    SOURCE = """
+const Pack* DefinitionCatalogue::find_pack(std::string_view name) const noexcept { return nullptr; }
+std::expected<std::vector<Pack>, PackLoadFault>
+load_packs(std::span<const std::pair<std::string, std::string>> embedded) { return {}; }
+"""
+    OTHER = """
+class DefinitionCatalogue;
+void f(const outbound::DefinitionCatalogue& catalogue, const DefinitionCatalogue* other);
+std::unique_ptr<const outbound::DefinitionCatalogue> member_;
+"""
+
+    def files(self, over=None):
+        out = {SERVER_CPP: self.SERVER,
+               "server/core/src/outbound_resolution_service.cpp": self.RESOLUTION,
+               "server/core/src/outbound_pack.hpp": self.HEADER,
+               "server/core/src/outbound_pack.cpp": self.SOURCE,
+               "server/core/src/mcp_server.cpp": self.OTHER}
+        out.update(over or {})
+        return out
+
+    def test_the_real_tree(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        self.assertEqual([], check24(files))
+        # not vacuous: the builders and the class are in the tree
+        self.assertIn("outbound_catalogue_ =", files[SERVER_CPP])
+        self.assertIn("class DefinitionCatalogue", files["server/core/src/outbound_pack.hpp"])
+
+    def test_the_good_input_passes(self):
+        self.assertEqual([], check24(self.files()))
+
+    def test_a_build_outside_the_two_is_found(self):
+        other = "server/core/src/mcp_server.cpp"
+        for what, line in (
+                ("make_unique", "auto c = std::make_unique<outbound::DefinitionCatalogue>(std::move(v));"),
+                ("make_unique const", "auto c = std::make_unique<const DefinitionCatalogue>(v);"),
+                ("make_shared", "auto c = std::make_shared<outbound::DefinitionCatalogue>(v);"),
+                ("a variable", "outbound::DefinitionCatalogue c{std::move(v)};"),
+                ("a variable in parentheses", "DefinitionCatalogue c(std::move(v));"),
+                ("a temporary", "use(outbound::DefinitionCatalogue(std::move(v)));"),
+                ("a braced temporary", "use(DefinitionCatalogue{std::move(v)});"),
+                ("new", "auto* c = new outbound::DefinitionCatalogue(std::move(v));"),
+                ("a static", "static const DefinitionCatalogue kNone{std::vector<Pack>{}};")):
+            with self.subTest(what):
+                found = check24(self.files({other: self.OTHER + line + "\n"}))
+                self.assertTrue(any(other in p and "builds a DefinitionCatalogue" in p
+                                    for p in found), found)
+        # a comment, a declaration, a parameter and a member are not builds
+        self.assertEqual([], check24(self.files({
+            "server/core/src/mcp_server.cpp":
+                self.OTHER + "// auto c = DefinitionCatalogue{std::move(v)};\n"
+                "/* new DefinitionCatalogue(v) */\n"})))
+
+    def test_an_alias_or_a_wrapper_of_the_class_is_found(self):
+        other = "server/core/src/mcp_server.cpp"
+        for what, line in (
+                ("using", "using Cat = outbound::DefinitionCatalogue;"),
+                ("using const", "using Cat = const DefinitionCatalogue;"),
+                ("typedef", "typedef outbound::DefinitionCatalogue Cat;"),
+                ("optional", "std::optional<outbound::DefinitionCatalogue> c;"),
+                ("optional const", "std::optional<const DefinitionCatalogue> c;"),
+                ("variant", "std::variant<int, DefinitionCatalogue> c;"),
+                ("any", "std::any<DefinitionCatalogue> c;")):
+            with self.subTest(what):
+                found = check24(self.files({other: self.OTHER + line + "\n"}))
+                self.assertTrue(any(other in p and "through an alias" in p for p in found), found)
+        # a parameter, a pointer member and a comment are not aliases
+        self.assertEqual([], check24(self.files({
+            other: self.OTHER + "// using Cat = DefinitionCatalogue;\n"})))
+
+    def test_the_servers_own_build_must_be_the_one_from_the_shipped_packs(self):
+        g = self.SERVER
+        make = ("        outbound_catalogue_ =\n"
+                "            std::make_unique<const outbound::DefinitionCatalogue>(std::move(*packs));\n")
+        self.assertIn(make, g)
+        for what, text in (
+                ("no build", g.replace(make, "")),
+                ("built twice", g.replace(make, make + make)),
+                ("built from another vector", g.replace("std::move(*packs)", "std::move(*stored)")),
+                ("built from a copy", g.replace("std::move(*packs)", "*packs")),
+                ("built from the store", g.replace(
+                    "std::move(*packs)", "std::move(outbound_pack_store_->list()->packs)")),
+                ("built before the load", "    outbound_catalogue_ = std::make_unique<const "
+                 "outbound::DefinitionCatalogue>(std::move(*packs));\n" + g.replace(make, "")),
+                ("no load", g.replace("auto packs = outbound::load_packs(kBundledOutboundPacks);",
+                                      "auto packs = outbound::other_packs();")),
+                ("load of other bytes", g.replace("load_packs(kBundledOutboundPacks)",
+                                                  "load_packs(stored_packs)")),
+                ("load twice", g.replace("    if (!packs) {", "    auto more = "
+                                          "outbound::load_packs(kBundledOutboundPacks);\n"
+                                          "    if (!packs) {")),
+                ("packs declared twice", g.replace("    if (!packs) {", "    auto packs = "
+                                                    "outbound::load_packs(kBundledOutboundPacks);\n"
+                                                    "    if (!packs) {")),
+                ("packs replaced", g.replace("    if (!packs) {", "    packs = other;\n"
+                                              "    if (!packs) {")),
+                ("a pack pushed", g.replace(make, "        packs->push_back(x);\n" + make)),
+                ("a pack pushed through a dereference",
+                 g.replace(make, "        (*packs).push_back(extra());\n" + make)),
+                ("a reference to the packs",
+                 g.replace(make, "        auto& v = *packs;\n        v.push_back(extra());\n" + make)),
+                ("the packs passed on", g.replace(make, "        add_stored(*packs);\n" + make)),
+                ("a pack replaced through at",
+                 g.replace(make, "        packs->at(0) = other();\n" + make)),
+                ("a pack replaced through an index",
+                 g.replace(make, "        (*packs)[0] = other();\n" + make)),
+                ("a pack replaced through the operator",
+                 g.replace(make, "        packs->operator[](0) = other();\n" + make)),
+                ("the store read between", g.replace(make, "        const auto stored = "
+                                                      "outbound_pack_store_->list();\n" + make)),
+                ("the reads between", g.replace(make, "        const auto stored = "
+                                                 "outbound_pack_reads.list();\n" + make)),
+                ("an import between", g.replace(make, "        import_fn(x, y);\n" + make)),
+                ("a parse between", g.replace(make, "        auto extra = parse_pack(bytes);\n"
+                                              + make)),
+                ("the catalogue replaced", g + "    outbound_catalogue_ = other_catalogue;\n"),
+                ("the catalogue reset with a new one", g + "    outbound_catalogue_.reset(new "
+                 "outbound::DefinitionCatalogue(v));\n"),
+                ("the catalogue swapped", g + "    outbound_catalogue_.swap(other);\n"),
+                ("the constness cast away", g + "    const_cast<outbound::DefinitionCatalogue&>("
+                 "*outbound_catalogue_);\n"),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(g, text, what)
+                self.assertTrue(check24(self.files({SERVER_CPP: text})), what)
+        # no server.cpp among the files
+        files = self.files()
+        del files[SERVER_CPP]
+        self.assertTrue(check24(files))
+        # a reset with no argument is a teardown, not a change; a comment is not code
+        self.assertEqual([], check24(self.files({SERVER_CPP: g + "    outbound_catalogue_.reset();\n"})))
+        self.assertTrue(check24(self.files({SERVER_CPP: g.replace(
+            make, "        // " + make.strip() + "\n")})))
+
+    def test_load_packs_has_no_other_caller(self):
+        for rel in ("server/core/src/mcp_server.cpp", "server/core/src/outbound_pack_store.cpp",
+                    "server/core/src/outbound_pack_admin.cpp"):
+            with self.subTest(rel):
+                found = check24(self.files({rel: "auto x = load_packs(stored);\n"}))
+                self.assertTrue(any(rel in p and "calls load_packs" in p for p in found), found)
+        # its own two files are not callers
+        self.assertEqual([], check24(self.files()))
+
+    def test_the_resolution_service_catalogue_is_empty(self):
+        r = self.RESOLUTION
+        for what, text in (
+                ("filled", r.replace("std::vector<Pack>{}", "std::move(packs)")),
+                ("filled in place", r.replace("std::vector<Pack>{}", "std::vector<Pack>{one}")),
+                ("built twice", r + "static const DefinitionCatalogue kOther{std::vector<Pack>{}};\n"),
+                ("built from a variable", r.replace("kNone{std::vector<Pack>{}}",
+                                                    "kNone(std::move(loaded))")),
+                ("not built", r.replace("    static const DefinitionCatalogue kNone{"
+                                        "std::vector<Pack>{}};\n", "")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(r, text, what)
+                self.assertTrue(check24(self.files(
+                    {"server/core/src/outbound_resolution_service.cpp": text})), what)
+
+    def test_the_class_has_no_member_that_changes_it(self):
+        h = self.HEADER
+        find_line = "    [[nodiscard]] const Pack* find_pack(std::string_view name) const noexcept;\n"
+        self.assertIn(find_line, h)
+        for what, text in (
+                ("an add", h.replace(find_line, find_line + "    void add(Pack pack);\n")),
+                ("an add with a body", h.replace(find_line, find_line + "    void add(Pack p) "
+                                                 "{ packs_.push_back(std::move(p)); }\n")),
+                ("a replace", h.replace(find_line, find_line + "    void replace(std::vector<Pack> v) "
+                                        "noexcept;\n")),
+                ("find not const", h.replace("std::string_view id) const noexcept;",
+                                             "std::string_view id) noexcept;")),
+                ("find_pack not const", h.replace("std::string_view name) const noexcept;",
+                                                  "std::string_view name) noexcept;")),
+                ("a second constructor", h.replace(find_line, find_line +
+                                                   "    DefinitionCatalogue() = default;\n")),
+                ("mutable data", h.replace("    std::vector<Pack> packs_;",
+                                           "    mutable std::vector<Pack> packs_;")),
+                ("a friend", h.replace("private:", "    friend void load_into(DefinitionCatalogue&);"
+                                                    "\nprivate:")),
+                ("no class", ""),
+                ("two classes", h + h),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(h, text, what)
+                self.assertTrue(check24(self.files({"server/core/src/outbound_pack.hpp": text})),
+                                what)
 
 
 class Check16b(unittest.TestCase):

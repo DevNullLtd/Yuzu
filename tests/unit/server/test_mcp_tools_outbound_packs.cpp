@@ -258,13 +258,42 @@ TEST_CASE("outbound pack tools: two read-only tools on OutboundPack:Read, refuse
         CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
         CHECK(std::find(writes.begin(), writes.end(), tool) == writes.end());
     }
-    // The exact bytes have no MCP twin: nothing else is named for a pack.
+    // The exact bytes have no MCP twin, and neither has the import: nothing else is named for a
+    // pack.
     for (const auto& name : tool_names_for_test()) {
-        if (name.find("outbound_pack") != std::string::npos) {
+        if (name.find("outbound_pack") != std::string::npos ||
+            (name.find("import") != std::string::npos && name.find("pack") != std::string::npos)) {
             INFO(name);
             CHECK((name == kList || name == kGet));
         }
     }
+}
+
+TEST_CASE("outbound pack tools: an imported version is shown with its note and no free text",
+          "[mcp][outbound_pack]") {
+    // Catches: a served schema that does not admit source_note or an imported source, a note that
+    // differs between the two transports' words, and the importer or the origin in an answer.
+    Harness h;
+    h.packs = {stored_pack(1), stored_pack(2)};
+    h.packs[1].summary.source = "imported";
+    h.packs[1].summary.name = "sample_api";
+    const auto listed = structured_of(*h.call(kList, json::object()));
+    CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
+    CHECK(listed.at("packs")[0].at("source_note") == "shipped with this server's packs");
+    CHECK(listed.at("packs")[1].at("source") == "imported");
+    CHECK(listed.at("packs")[1].at("source_note") == "imported, not checked by Yuzu");
+    const auto got = structured_of(*h.call(kGet, {{"id", 2}}));
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+    CHECK(got.at("source_note") == "imported, not checked by Yuzu");
+    CHECK_FALSE(holds_any_sentinel(listed.dump()));
+    CHECK_FALSE(holds_any_sentinel(got.dump()));
+    // A note the views do not make does not pass the schema.
+    auto other = got;
+    other["source_note"] = "verified by Yuzu";
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], other) != "");
+    auto missing = got;
+    missing.erase("source_note");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], missing) != "");
 }
 
 TEST_CASE("outbound pack tools: every tier reads the same view, matching the served schema",
@@ -482,9 +511,12 @@ TEST_CASE("outbound pack tools: the served metadata is bounded, typed and honest
                                          "recorded_by",
                                          "source_ref",
                                          "own copy",
-                                         "this server records only the packs it ships",
+                                         "no request uses an imported pack",
+                                         "imported, not checked by Yuzu",
                                          "OutboundPack:Read",
                                          "allowed list",
+                                         "An imported pack cannot be used",
+                                         "accepts its definition ids",
                                          "snapshot read at call time",
                                          "first recorded the version",
                                          "not proof that"};
@@ -500,6 +532,12 @@ TEST_CASE("outbound pack tools: the served metadata is bounded, typed and honest
         for (const char* needle : needles)
             CHECK(description.find(needle) != std::string::npos);
         CHECK(description.find("a person outside this server") == std::string::npos);
+        // A description does not say that only shipped packs are stored.
+        CHECK(description.find("records only the packs it ships") == std::string::npos);
+        for (const char* word : {"verified", "trusted", "signed", "safe"}) {
+            INFO(word);
+            CHECK(description.find(word) == std::string::npos);
+        }
     }
     const auto list_input = h.served_tool(kList)["inputSchema"];
     CHECK(list_input["properties"].empty());

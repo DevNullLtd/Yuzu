@@ -6389,7 +6389,8 @@ public:
 
         // Outbound request packs (#9381): every shipped pack must parse and validate, or boot is
         // refused. Needs no database. The loaded packs are kept as the definition catalogue of the
-        // connection store (built further down); their count is logged here.
+        // connection store (built further down), and only they are: a stored or imported pack is
+        // never added to it. Their count is logged here.
         // The log line names the file, the fault code, the place and the definition id; no other
         // text from the pack.
         auto packs = outbound::load_packs(kBundledOutboundPacks);
@@ -9764,10 +9765,11 @@ public:
             }
         }
 
-        // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
-        // refused when the store cannot open or a pack cannot be recorded. A stored version with
-        // other contents is logged and counted, and the start goes on: nothing sends from this
-        // store, the sender uses the catalogue loaded above.
+        // OutboundPackStore (ADR-0082): the record of every shipped pack version and of every
+        // pack an administrator imports. The start is refused when the store cannot open or a
+        // shipped pack cannot be recorded. A stored version with other contents is logged and
+        // counted, and the start goes on: nothing sends from this store, the sender uses the
+        // catalogue loaded above, which holds the shipped packs only.
         if (pg_pool_ && !startup_failed_) {
             outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
             if (!outbound_pack_store_->is_open()) {
@@ -14799,8 +14801,8 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
-        // Borrows the pool only; its other readers are the health routes and the pack reads (REST
-        // and MCP), whose listener is joined.
+        // Borrows the pool only; its other users are the health routes, the pack reads (REST and
+        // MCP) and the pack import (REST), whose listener is joined.
         outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
@@ -24544,14 +24546,45 @@ private:
                 return outbound_pack_store_->get(id);
             }};
 
-        // OutboundPackRoutes - /api/v1/outbound/packs: the stored versions of request packs.
-        // perm_fn gates the OutboundPack securable (seeded to Administrator only, Read floored
-        // under RBAC off). The MCP twins read the same closures (ToolDeps::outbound_pack_reads).
+        // OutboundPackRoutes - /api/v1/outbound/packs: the stored versions of request packs and
+        // the import of one. perm_fn gates the OutboundPack securable (seeded to Administrator
+        // only, Read floored under RBAC off). The MCP twins read the same closures
+        // (ToolDeps::outbound_pack_reads); there is no MCP import. The import is gated again by
+        // the durable-administrator predicate (kRest, plus the regime re-check on a write), so a
+        // custom role holding OutboundPack:Write is still refused. import_fn stores the pack; with
+        // no store it answers StoreUnavailable and stores nothing.
         outbound_pack_routes_ = std::make_unique<OutboundPackRoutes>();
         outbound_pack_routes_->register_routes(
-            *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
-                                                   .perm_fn = perm_fn,
-                                                   .reads = outbound_pack_reads});
+            *web_server_,
+            OutboundPackRoutes::Deps{
+                .auth_fn = auth_fn,
+                .perm_fn = perm_fn,
+                .reads = outbound_pack_reads,
+                .audit_fn = audit_fn,
+                .admin_fn =
+                    [this](const auth::Session& session, bool is_write) {
+                        return revocation_source::decide_admin(session, auth_db_.get(),
+                                                               rbac_store_.get(),
+                                                               RbacAdminSurface::kRest, is_write);
+                    },
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .service_scope_denied_fn =
+                    [this](const std::string& permission) {
+                        metrics_
+                            .counter("yuzu_auth_service_scope_default_denied_total",
+                                     {{"permission", permission}, {"path_class", "rest"}})
+                            .increment();
+                    },
+                .import_fn = [this](const outbound::CheckedPackImport& checked,
+                                    const std::string& account)
+                    -> std::expected<outbound::PackImportResult, outbound::PackImportFault> {
+                    if (!outbound_pack_store_)
+                        return std::unexpected(outbound::PackImportFault{
+                            .code = outbound::PackImportError::StoreUnavailable});
+                    return outbound_pack_store_->import_pack(checked, account,
+                                                             yuzu::kFullVersionString);
+                }});
 
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC

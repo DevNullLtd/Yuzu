@@ -387,7 +387,7 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
-// Outbound request packs: read the stored versions this server recorded (the bytes are REST only).
+// Outbound request packs: read the stored versions, shipped or imported (the bytes are REST only).
 constexpr std::string_view kOutboundPacks[] = {"list_outbound_packs", "get_outbound_pack"};
 
 // Outbound connections: the reads only. MCP has no tool that changes one.
@@ -567,9 +567,10 @@ constexpr std::array<ToolFamily, 46> kFamilies{{
      "preview; success means queued, not delivered)",
      kOutboundRequests},
     {"Outbound request packs",
-     "read the stored versions of the request packs this server recorded, with each "
-     "version's definitions (recorded_by, source_ref and each definition's path are left "
-     "out; they and the exact bytes are REST only)",
+     "read the stored versions of request packs, shipped with this server or imported by an "
+     "administrator, with each version's definitions (recorded_by, source_ref and each "
+     "definition's path are left out; they and the exact bytes are REST only). No MCP tool "
+     "imports a pack, and no connection accepts an imported pack's definition ids",
      kOutboundPacks},
 }};
 

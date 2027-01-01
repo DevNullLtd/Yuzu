@@ -9,7 +9,14 @@ counts as a mismatch, the gauge, the log lines, what stops the start), the two r
 column of a row and what the log names of an odd one, the time in UTC) and the views of the stored
 packs (outbound_pack_admin.cpp: the fields of each audience, the comparison of the stored columns
 and definition rows with the pack, what the log names of a damaged version, the fault code, the
-names and refusals of the read errors).
+names and refusals of the read errors, `source_note`).
+
+The import of a pack file has three parts, and each is mutated: the store's `import_pack` with its
+look-up and `holds_pack` (the name rule, the lock, the look-up, the limit, the insert, the read
+back, the commit), the checks and texts of an import in outbound_pack_admin.cpp
+(`check_pack_import`, the refusal table, the audit details) and the POST handler in
+outbound_pack_routes.cpp (the gates in their order, the checks, the two administrator decisions, the
+audit rows, the answers).
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The source under test (the pack store) and the test file that judges it are
@@ -20,6 +27,18 @@ only ever read: their SHA-256 is checked before and after.
 The binary runs only the cases that carry the tag of the suite (the case filter below). The
 baseline is run with the same filter, so a mutant's case count is compared with the baseline's
 count for the SAME filter.
+
+One binary holds every suite: the three pack sources (store, admin, routes), the runner's main and
+the three test files (test_outbound_pack_store.cpp, test_outbound_pack_admin.cpp,
+test_outbound_pack_routes.cpp) are compiled with the compile commands of the build directory and
+linked with the LINK_ARGS of its `yuzu_server_tests` target, which name the archives
+`libyuzu_server_routes.a` and `libyuzu_server_core.a` in one link group. The objects of the copy
+come first on the link line, so each symbol a patched source defines is taken from it and the
+archive member of the same name is never pulled. The routes test builds real gates (AuthRoutes
+over Postgres, an RBAC store, an API token store) from its own headers, and every other symbol it
+needs is in those two archives, so no other test file is compiled or linked. A mutant of
+outbound_pack_routes.cpp recompiles that one file; every other object is the baseline's.
+
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
@@ -44,10 +63,25 @@ Left out, and why:
     other columns than the statements name: no database state does it (the suite header says so).
   * The isolation level of `get`: the pack row and its definition rows are read in one snapshot, and
     no test can make a writer commit between the two statements, so no mutant of it is killed.
+  * A fault while the import handler builds the answer of a stored pack: a case reaches the
+    handler's catch through a store that raises (206), and no seam makes the answer's own code
+    raise, so that the building is inside the try block is pinned by the source scan 23 of
+    tests/test_outbound_seam_lexical.py, which carries its own mutants.
+  * The `Location` header removed in that catch: no case sets it before a throw.
   * The not-open test at the start of `list` and `get`: a store that is not open has no usable
     connection either, so the steps after it give the same answer.
   * A check replaced by another expression under the same name: the keys-and-checks probe reads only
     that a validated check of the name exists, so no test closes the store on it.
+  * `holds_pack`: the terms for the source, the name and the version are implied by the look-up's
+    own flag (`flag(0, 13)` is "the imported row of this name and version", and a row for which it
+    is false is Damaged before `holds_pack` is asked); the digest term is implied by `same`, which
+    is the digest's own comparison; the size term is implied by the bytes (`size_bytes` is
+    octet_length of the content, and the row's digest is the digest of its content and equals the
+    import's, so the bytes are the import's). Removing any one of them changes nothing.
+  * The look-up's `(digest && !flag(0, 15))`: a row whose digest is the import's and whose bytes
+    are not, while the digest is the bytes' own (`flag(0, 16)`), needs a SHA-256 collision.
+  * The insert's `!id` and `*id < 1` after RETURNING: the statement answers one numeric row, and an
+    identity column starts at 1.
   * The foreign-key trigger probe being exact: the database makes exactly the four internal
     triggers of that constraint and no statement adds a fifth, so no test reaches it. The probe's
     test of the function's schema is covered (a superuser repoints one to a function of the same
@@ -123,18 +157,22 @@ def _load(name, path):
 SIBLING = _load("outbound_request_mutants_sibling", HERE / "outbound_request_mutants.py")
 Build = SIBLING.Build  # the compile and link commands of an existing build directory
 
-SOURCES = (f"{SRC}/outbound_pack_store.cpp", f"{SRC}/outbound_pack_admin.cpp")
+SOURCES = (f"{SRC}/outbound_pack_store.cpp", f"{SRC}/outbound_pack_admin.cpp",
+           f"{SRC}/outbound_pack_routes.cpp")
 
 # suite name -> (test file, case filter)
 SUITES = {
     "store": ("test_outbound_pack_store", "[outbound_pack_store]"),
     "admin": ("test_outbound_pack_admin", "[outbound_pack_admin]"),
+    "routes": ("test_outbound_pack_routes", "[outbound_pack_routes]"),
 }
 TESTS = ("tests/unit/test_runner_main.cpp", "tests/unit/server/test_outbound_pack_store.cpp",
-         "tests/unit/server/test_outbound_pack_admin.cpp")
+         "tests/unit/server/test_outbound_pack_admin.cpp",
+         "tests/unit/server/test_outbound_pack_routes.cpp")
 
 STORE_CPP = "outbound_pack_store.cpp"
 ADMIN_CPP = "outbound_pack_admin.cpp"
+ROUTES_CPP = "outbound_pack_routes.cpp"
 
 # The test cases the mutants are expected to be killed by (the names of the cases).
 T_MIGRATED = "pack store[pg]: a fresh database is migrated and a second open changes nothing"
@@ -228,6 +266,73 @@ A_UNREADABLE = "pack admin: a pack the parser refuses is shown as unreadable wit
 T_OTHERKEY = ("pack store[pg]: a key on other columns, or a foreign key that cascades, leaves the "
               "store closed")
 
+# the import: the store
+I_CLOSED = ("pack import: a closed store refuses, and a name without the prefix is refused first")
+I_NEW = ("pack import[pg]: a new pack is stored with every column, its definitions and its exact "
+         "bytes")
+I_TWICE = "pack import[pg]: the same bytes twice keep the first importer and add no row"
+I_CLASH = ("pack import[pg]: the same version with other bytes is refused with the stored digest")
+I_LIMIT = "pack import[pg]: the 200th imported version is stored and the 201st is refused"
+I_WAIT = ("pack import[pg]: an import that waits for the lock reads what the holder committed")
+I_TIMEOUT = ("pack import[pg]: a held import lock ends the wait in about 3 seconds as "
+             "StoreUnavailable")
+I_TURNS = ("pack import[pg]: imports on one store object take turns and the second holds no "
+           "connection while it waits")
+I_TURN_LIMIT = ("pack import[pg]: an import that gets no turn within 4 seconds stores nothing and "
+                "is logged by digest")
+I_WARN = ("pack import[pg]: a call that adds the 160th imported version logs the count, and one "
+          "that adds the 159th or adds nothing does not")
+I_AFTER_COMMIT = ("pack import[pg]: a fault after the commit is an unknown outcome, and the same file "
+                  "again is already stored")
+I_TIMEOUT_LOCAL = ("pack import[pg]: the import's lock timeout does not stay on the pooled "
+                   "connection")
+I_NAME_FIRST = ("pack import[pg]: a name without custom_ is refused before a connection is taken")
+I_STATEMENT = "pack import[pg]: a failure at a statement stores neither table's rows"
+I_DAMAGED = ("pack import[pg]: rows that do not agree with each other or with the pack are "
+             "Damaged")
+I_FORMAT = ("pack import[pg]: a stored version of another pack format is Damaged and nothing "
+            "changes")
+I_READ_BACK = ("pack import[pg]: a row read back with another recorder, origin or build is "
+               "Damaged and stores nothing")
+I_TWO_ROWS = ("pack import[pg]: a version's row with other bytes and a second row that holds "
+              "the digest are Damaged")
+# the import: the checks and texts
+AI_ACCEPTED = ("pack admin: a sound file is accepted, with its bytes borrowed and its origin "
+               "kept")
+AI_SIZE = "pack admin: the size limit is exact and is the first check"
+AI_SHA = ("pack admin: sha256 must be given once, as 64 hex digits, before the origin is read")
+AI_ORIGIN = "pack admin: origin must be given once, as 1 to 200 printable ASCII bytes"
+AI_DIGEST = ("pack admin: a digest that is not the body's is refused with both, before the "
+             "parser")
+AI_NAME = "pack admin: an imported pack's name must start with custom_"
+AI_TEXTS = ("pack admin: the attempt and success texts carry the fields, and a caller's text is "
+            "made log-safe")
+AI_REFUSAL = "pack admin: every refusal text names its reason, and only what it may"
+AI_ERRORS = "pack admin: every import error has a name, a status, a blame and texts"
+AI_NOTE = "pack admin: source_note says where a version came from, for both audiences"
+# the import: the POST handler
+R_NEW = ("outbound pack import: a new pack is 201, in the order of the handler, with its two "
+         "rows")
+R_REFUSALS = ("outbound pack import: each refusal before the store answers its status and reason, "
+              "writes one row and stores nothing")
+R_TYPES = ("outbound pack import: the two accepted content types, with parameters and any case")
+R_MAY_NOT = ("outbound pack import: a caller that may not import is refused in its own way, "
+             "before anything is read")
+R_ADMIN = ("outbound pack import: a caller who is not an administrator is refused, and when the "
+           "decision cannot be made that is a 503")
+R_CROSS = ("outbound pack import: a cross-site cookie write and a stale MFA proof store "
+           "nothing")
+R_DEMOTED = ("outbound pack import: an administrator demoted between the two checks stores "
+             "nothing")
+R_LOST_ATTEMPT = ("outbound pack import: a lost attempted row is a 503 and the store is not "
+                  "called")
+R_ANSWERS = ("outbound pack import: each answer of the store is its status, its reason and its "
+             "row")
+R_LOST_RESULT = "outbound pack import: a lost result row keeps the 2xx and says so"
+R_RAISES = ("outbound pack import: a store that raises is an unknown outcome, and says nothing of "
+            "it")
+R_PLACE = ("outbound pack import: the parser's refusal names its code and its place, or its code "
+           "alone")
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
 def replace_once(old, new):
@@ -861,14 +966,15 @@ MUTANTS = [
     # 113 the rows are compared by id and effect only
     ("113-comparison-ignores-the-class", ("admin",), A_DAMAGED, [
         (ADMIN_CPP, replace_once("class_of(def) == row.guarantee_class;", "true;"))]),
-    # 114 the fault code does not say which fault of the JSON it was
+    # 114 the fault code does not say which fault of the JSON it was. The `if` above the line keeps
+    # an empty statement, here and in 115: without one it would take in the statement after it
     ("114-fault-code-lacks-the-json-fault", ("admin",), A_UNREADABLE, [
         (ADMIN_CPP, replace_once('code += ":" + std::string{json_fault_name(*pack.error().json)};',
-                                 ""))]),
+                                 ";"))]),
     # 115 the fault code does not say which fault of the definition it was
     ("115-fault-code-lacks-the-definition-fault", ("admin",), A_UNREADABLE, [
         (ADMIN_CPP, replace_once('code += ":" + std::string{definition_fault_name('
-                                 "*pack.error().definition)};", ""))]),
+                                 "*pack.error().definition)};", ";"))]),
     # 116 a list that holds every version reads as cut
     ("116-truncated-at-the-edge", ("admin",), A_LIST, [
         (ADMIN_CPP, replace_once("list.total > static_cast<std::int64_t>(list.packs.size())",
@@ -989,6 +1095,310 @@ MUTANTS = [
     ("146-odd-row-log-names-the-first-column", ("store",), T_RD_ODDROW, [
         (STORE_CPP, replace_once("kSummaryColumns[static_cast<std::size_t>(column)].name",
                                  "kSummaryColumns[0].name"))]),
+
+    # --- the import: the checks before the database (outbound_pack_admin.cpp, check_pack_import) ---
+    # 147 a body whose digest is not the one the caller gave is taken
+    ("147-import-digest-comparison-removed", ("admin",), AI_DIGEST, [
+        (ADMIN_CPP, replace_once("if (*actual != *stated)", "if (false)"))]),
+    # 148 a name that does not start with custom_ is taken by the check
+    ("148-import-check-name-rule-removed", ("admin",), AI_NAME, [
+        (ADMIN_CPP, replace_once("if (!pack->name().starts_with(kImportedNamePrefix))",
+                                 "if (false)"))]),
+    # 149 a name that does not start with custom_ is taken by the store
+    ("149-import-store-name-rule-removed", ("store",), I_CLOSED + "; " + I_NAME_FIRST, [
+        (STORE_CPP, replace_once("if (!pack.name().starts_with(kImportedNamePrefix))",
+                                 "if (false)"))]),
+    # 150 a file of exactly the limit is refused
+    ("150-import-size-limit-refuses-the-exact-size", ("admin",), AI_SIZE, [
+        (ADMIN_CPP, replace_once("if (body.size() > kMaxImportBytes)",
+                                 "if (body.size() >= kMaxImportBytes)"))]),
+    # 151 an origin of exactly the longest length is refused
+    ("151-import-origin-limit-refuses-the-exact-length", ("admin",), AI_ACCEPTED, [
+        (ADMIN_CPP, replace_once("text.size() <= kMaxOriginBytes", "text.size() < kMaxOriginBytes"))]),
+    # 152 a DEL byte is a printable character of an origin
+    ("152-import-origin-range-takes-del", ("admin",), AI_ORIGIN, [
+        (ADMIN_CPP, replace_once("c >= 0x20 && c <= 0x7E", "c >= 0x20 && c <= 0x7F"))]),
+    # 153 a control byte below the space is a printable character of an origin
+    ("153-import-origin-range-takes-0x1f", ("admin",), AI_ORIGIN, [
+        (ADMIN_CPP, replace_once("c >= 0x20 && c <= 0x7E", "c >= 0x1F && c <= 0x7E"))]),
+    # 154 a sha256 given twice is taken (the first value)
+    ("154-import-check-sha256-given-twice-is-taken", ("admin",), AI_SHA, [
+        (ADMIN_CPP, replace_once("sha256.size() == 1 ? digest_text(sha256.front())",
+                                 "!sha256.empty() ? digest_text(sha256.front())"))]),
+    # 155 an origin given twice is taken (the first value)
+    ("155-import-check-origin-given-twice-is-taken", ("admin",), AI_ORIGIN, [
+        (ADMIN_CPP, replace_once("if (origin.size() != 1 || !is_origin_text(origin.front()))",
+                                 "if (origin.empty() || !is_origin_text(origin.front()))"))]),
+    # 156 the handler reads one value of a repeated query parameter, so the check is never shown
+    # the repeat
+    ("156-import-route-query-keeps-the-first-value-only", ("routes",), R_REFUSALS, [
+        (ROUTES_CPP, replace_once("out.push_back(it->second);",
+                                  "{ out.push_back(it->second); break; }"))]),
+
+    # --- the import: the refusal table, the texts and source_note (outbound_pack_admin.cpp) ---
+    # 157 an origin of the caller reaches the attempted row and the success row as it was sent
+    ("157-import-audit-detail-origin-is-not-filtered", ("admin", "routes"), AI_TEXTS + "; " + R_NEW, [
+        (ADMIN_CPP, replace_once('" origin=" + audit_token(origin)',
+                                 '" origin=" + std::string{origin}'))]),
+    # 158 an unknown outcome is not marked as one to retry
+    ("158-import-refusal-outcome-unknown-is-not-retryable", ("admin",), AI_ERRORS, [
+        (ADMIN_CPP, replace_once('"send the same file again; it answers whether it was stored", '
+                                 'false, true};',
+                                 '"send the same file again; it answers whether it was stored", '
+                                 'false, false};'))]),
+    # 159 an imported version says it was shipped, and the other way round
+    ("159-source-note-is-swapped", ("admin", "routes"), AI_NOTE + "; " + R_NEW, [
+        (ADMIN_CPP, replace_once('out["source_note"] = s.source == "imported" ?',
+                                 'out["source_note"] = s.source != "imported" ?'))]),
+
+    # --- the import: the store (outbound_pack_store.cpp, import_pack, import_look_up, holds_pack) ---
+    # 160 the same version with other bytes is answered as already stored
+    ("160-import-clash-is-answered-as-already-stored", ("store",), I_CLASH + "; " + I_LIMIT, [
+        (STORE_CPP, replace_once("            if (!look->same) {", "            if (false) {")),
+        (STORE_CPP, replace_once("if (!holds_pack(*look->row, checked, digest_hex))",
+                                 "if (false)"))]),
+    # 161 a clash carries no stored digest
+    ("161-import-clash-lacks-the-stored-digest", ("store",), I_CLASH, [
+        (STORE_CPP, replace_once("clash.stored_digest = look->row->digest;",
+                                 "clash.stored_digest.clear();"))]),
+    # 162 an answer of "already stored" names the new importer
+    ("162-import-already-stored-names-the-new-importer", ("store",), I_TWICE, [
+        (STORE_CPP, replace_once("            return PackImportResult{std::move(*look->row), true};",
+                                 "            look->row->recorded_by = account;\n"
+                                 "            return PackImportResult{std::move(*look->row), true};"))]),
+    # 163 the import takes no lock (the statement answers a row, as the lock's does)
+    ("163-import-takes-no-lock", ("store",), I_WAIT + "; " + I_TIMEOUT, [
+        (STORE_CPP, replace_once("conn, \"SELECT pg_advisory_xact_lock(hashtextextended("
+                                 "'outbound_pack_store:import', 0))\",",
+                                 "conn, \"SELECT 1\","))]),
+    # 164 a stored version whose definition rows are not the pack's is taken as the pack
+    ("164-import-holds-pack-ignores-the-definition-count", ("store",), I_DAMAGED, [
+        (STORE_CPP, replace_once("           static_cast<std::size_t>(s.definition_count) == "
+                                 "checked.pack.definitions().size();",
+                                 "           true;"))]),
+    # 165 a stored version of another registry version is taken as the pack
+    ("165-import-holds-pack-ignores-the-registry-version", ("store",), I_DAMAGED, [
+        (STORE_CPP, replace_once("s.registry_version == checked.pack.registry_version() &&",
+                                 "true &&"))]),
+    # 166 the 201st imported version is stored
+    ("166-import-limit-is-one-more", ("store",), I_LIMIT, [
+        (STORE_CPP, replace_once("if (*stored >= kMaxImportedPacks)", "if (*stored > kMaxImportedPacks)"))]),
+    # 167 the shipped rows count toward the limit of imported ones
+    ("167-import-limit-counts-the-shipped-rows", ("store",), I_LIMIT, [
+        (STORE_CPP, replace_once('"SELECT count(*) FROM outbound_pack_store.pack WHERE source = '
+                                 "'imported'\",",
+                                 '"SELECT count(*) FROM outbound_pack_store.pack",'))]),
+    # 168 a commit that is refused is answered as nothing stored
+    ("168-import-commit-failure-is-store-unavailable", ("store",), I_STATEMENT, [
+        (STORE_CPP, replace_once('"OutboundPackStore: import {}: {}", digest_hex,\n'
+                                 '                      pg::query_failure_detail("commit failed", '
+                                 'PQerrorMessage(conn)));\n'
+                                 "        return import_fault(Error::OutcomeUnknown);",
+                                 '"OutboundPackStore: import {}: {}", digest_hex,\n'
+                                 '                      pg::query_failure_detail("commit failed", '
+                                 'PQerrorMessage(conn)));\n'
+                                 "        return import_fault(Error::StoreUnavailable);"))]),
+    # 169 a commit that is refused is answered as stored
+    ("169-import-commit-failure-is-success", ("store",), I_STATEMENT, [
+        (STORE_CPP, replace_once("        if (txn.commit()) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)",
+                                 "        (void)txn.commit();\n        if (true) {\n"
+                                 "            if (*stored + 1 >= kImportWarnAt)"))]),
+    # 170 no commit is made, and the answer is that the pack is stored
+    ("170-import-rolled-back-insert-is-answered-as-stored", ("store",), I_NEW, [
+        (STORE_CPP, replace_once("        if (txn.commit()) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)",
+                                 "        if (true) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)"))]),
+
+    # --- the import: the POST handler (outbound_pack_routes.cpp) ---
+    # 171 the service-scoped token refusal is skipped
+    ("171-import-route-service-scoped-token-not-refused", ("routes",), R_MAY_NOT, [
+        (ROUTES_CPP, replace_once("if (detail::deny_service_scoped_token(",
+                                  "if (false && detail::deny_service_scoped_token("))]),
+    # 172 the engine-session refusal is skipped
+    ("172-import-route-engine-session-not-refused", ("routes",), R_MAY_NOT, [
+        (ROUTES_CPP, replace_once("if (detail::deny_engine_session(",
+                                  "if (false && detail::deny_engine_session("))]),
+    # 173 the MCP-token refusal is skipped
+    ("173-import-route-mcp-token-not-refused", ("routes",), R_MAY_NOT, [
+        (ROUTES_CPP, replace_once("if (detail::deny_mcp_token_session(",
+                                  "if (false && detail::deny_mcp_token_session("))]),
+    # 174 the Write permission is not asked
+    ("174-import-route-write-permission-not-asked", ("routes",), R_MAY_NOT, [
+        (ROUTES_CPP, replace_once('if (!deps_.perm_fn(req, res, kTargetType, "Write"))',
+                                  "if (false)"))]),
+    # 175 the first administrator decision is not asked
+    ("175-import-route-first-administrator-check-removed", ("routes",), R_ADMIN + "; " + R_DEMOTED, [
+        (ROUTES_CPP, replace_once("        if (admin_refused())\n            return;\n"
+                                  "        if (deps_.write_gate.refuse_cross_site(",
+                                  "        if (deps_.write_gate.refuse_cross_site("))]),
+    # 176 the second administrator decision is not asked
+    ("176-import-route-second-administrator-check-removed", ("routes",), R_DEMOTED, [
+        (ROUTES_CPP, replace_once("        if (admin_refused())\n            return;\n"
+                                  "        if (!detail::audit_attempted(",
+                                  "        if (!detail::audit_attempted("))]),
+    # 177 the same-site gate is skipped
+    ("177-import-route-cross-site-gate-removed", ("routes",), R_CROSS, [
+        (ROUTES_CPP, replace_once("if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, "
+                                  "action))", "if (false)"))]),
+    # 178 the step-up is not called
+    ("178-import-route-step-up-not-called", ("routes",), R_CROSS, [
+        (ROUTES_CPP, replace_once("if (deps_.step_up_fn &&", "if (false && deps_.step_up_fn &&"))]),
+    # 179 the media type is not checked
+    ("179-import-route-media-type-not-checked", ("routes",), R_REFUSALS, [
+        (ROUTES_CPP, replace_once('if (!is_pack_media_type(req.get_header_value("Content-Type"))) {',
+                                  "if (false) {"))]),
+    # 180 a type that only starts with an accepted one is taken
+    ("180-import-route-media-type-is-a-prefix-test", ("routes",), R_TYPES, [
+        (ROUTES_CPP, replace_once('return type == "application/octet-stream" || type == '
+                                  '"application/json";',
+                                  'return type.starts_with("application/octet-stream") || '
+                                  'type.starts_with("application/json");'))]),
+    # 181 a lost attempted row is ignored
+    ("181-import-route-lost-attempted-row-is-ignored", ("routes",), R_LOST_ATTEMPT, [
+        (ROUTES_CPP, replace_once('nothing_stored(res, "audit log unavailable", true, {});\n'
+                                  "            return;",
+                                  "(void)0;"))]),
+    # 182 a lost result row is not said in the data
+    ("182-import-route-lost-result-row-is-not-said", ("routes",), R_LOST_RESULT, [
+        (ROUTES_CPP, replace_once('data["audit_persisted"] = false;', "(void)0;"))]),
+    # 183 a new pack is answered 200 and a known one 201
+    ("183-import-route-201-and-200-are-swapped", ("routes",), R_NEW + "; " + R_LOST_RESULT, [
+        (ROUTES_CPP, replace_once("res.status = stored->already_stored ? 200 : 201;",
+                                  "res.status = stored->already_stored ? 201 : 200;"))]),
+    # 184 a refusal of a caller's fault is audited `failure`, and any other `denied`
+    ("184-import-route-refusal-result-word-is-swapped", ("routes",), R_REFUSALS + "; " + R_ANSWERS, [
+        (ROUTES_CPP, replace_once('r.caller_fault ? "denied" : "failure"',
+                                  'r.caller_fault ? "failure" : "denied"'))]),
+
+    # --- the import: the row read back and the look-up's rows ---
+    # 185 a version stored with another pack format is taken as the pack
+    ("185-import-holds-pack-ignores-the-pack-format", ("store",), I_FORMAT, [
+        (STORE_CPP, replace_once("s.pack_format == kPackFormatVersion &&", "true &&"))]),
+    # 186 the row read back after the insert may hold another recorder
+    ("186-import-read-back-ignores-the-recorder", ("store",), I_READ_BACK, [
+        (STORE_CPP, replace_once("row->recorded_by != account ||", "false ||"))]),
+    # 187 the row read back after the insert may hold another origin
+    ("187-import-read-back-ignores-the-origin", ("store",), I_READ_BACK, [
+        (STORE_CPP, replace_once("row->source_ref != checked.origin ||", "false ||"))]),
+    # 188 the row read back after the insert may hold another build
+    ("188-import-read-back-ignores-the-build", ("store",), I_READ_BACK, [
+        (STORE_CPP, replace_once("row->recorded_build != build)", "false)"))]),
+    # 189 two rows in the look-up (the version's row and another that holds the digest) are read as
+    # one: the first is looked at alone. The look-up ends in ORDER BY p.id, so the row stored
+    # first is the first one: the section that stores the version's row first is the one that
+    # fails.
+    ("189-import-look-up-accepts-two-rows", ("store",), I_TWO_ROWS, [
+        (STORE_CPP, replace_once("if (rows != 1 || !flag(0, 13)", "if (!flag(0, 13)"))]),
+
+    # --- the import: its turn, its lock timeout, its warning, its log line, its texts ---
+    # 190 an import does not wait for its turn: it asks the pool for a connection at once
+    ("190-import-takes-no-turn", ("store",), I_TURNS, [
+        (STORE_CPP, replace_once("if (!turn.try_lock_for(kWriteTimeout)) {", "if (false) {"))]),
+    # 191 the wait for the turn has no useful limit
+    ("191-import-turn-wait-is-not-bounded", ("store",), I_TURN_LIMIT, [
+        (STORE_CPP, replace_once("turn.try_lock_for(kWriteTimeout)",
+                                 "turn.try_lock_for(std::chrono::milliseconds(60000))"))]),
+    # 192 the import sets no lock timeout of its own, so the pool's 10 seconds rule
+    ("192-import-sets-no-lock-timeout", ("store",), I_TIMEOUT, [
+        (STORE_CPP, replace_once("if (!command_ok(conn, kImportLockTimeoutSql, "
+                                 '"lock timeout failed"))',
+                                 'if (!command_ok(conn, "SET LOCAL lock_timeout = DEFAULT", '
+                                 '"lock timeout failed"))'))]),
+    # 193 the lock timeout is another length
+    ("193-import-lock-timeout-is-8-seconds", ("store",), I_TIMEOUT, [
+        (STORE_CPP, replace_once("SET LOCAL lock_timeout = '3s'", "SET LOCAL lock_timeout = '8s'"))]),
+    # 194 the warning starts one version late
+    ("194-import-warning-is-one-version-late", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("if (*stored + 1 >= kImportWarnAt)",
+                                 "if (*stored + 1 > kImportWarnAt)"))]),
+    # 195 the warning starts at the limit
+    ("195-import-warning-starts-at-the-limit", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("kMaxImportedPacks / 5 * 4;", "kMaxImportedPacks;"))]),
+    # 196 the warning is not written
+    ("196-import-warning-is-not-written", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("if (*stored + 1 >= kImportWarnAt)",
+                                 "if (*stored + 1 >= kImportWarnAt && false)"))]),
+    # 197 a line of the look-up that says the rows disagree does not name the digest
+    ("197-import-look-up-line-lacks-the-digest", ("store",), I_DAMAGED, [
+        (STORE_CPP, replace_once('"OutboundPackStore: import {}: the rows of this version and digest '
+                                 'do not "\n'
+                                 '                      "agree",\n'
+                                 "                      digest_hex);",
+                                 '"OutboundPackStore: import {}: the rows of this version and digest '
+                                 'do not "\n'
+                                 '                      "agree",\n'
+                                 '                      std::string{"unknown"});'))]),
+    # 198 a refusal of the store that stored nothing does not say so
+    ("198-import-store-unavailable-message-lacks-the-words", ("admin", "routes"),
+     AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"the pack store is not available; this request stored nothing"',
+                                 '"the pack store is not available"'))]),
+    # 199 a refusal that stored nothing gives no advice about an earlier request
+    ("199-import-check-failed-has-no-advice", ("admin", "routes"), AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"the file could not be checked, a fault of this server; this '
+                                 'request stored nothing",\n            kSendSameFileAgain, false, '
+                                 'true};',
+                                 '"the file could not be checked, a fault of this server; this '
+                                 'request stored nothing",\n            "retry the same request", '
+                                 'false, true};'))]),
+    # 200 the audit text of a refusal that stored nothing does not say so
+    ("200-import-refusal-detail-lacks-nothing-stored", ("admin", "routes"),
+     AI_REFUSAL + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('out += " outcome=nothing_stored";', "(void)0;"))]),
+    # 201 the limit refusal does not say that nothing removes a version
+    ("201-import-pack-limit-has-no-exit-text", ("admin", "routes"), AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"nothing in this server removes an imported version or raises the '
+                                 'limit"',
+                                 '"raise the limit"'))]),
+    # 202 the name refusal tells the caller to allow definitions by name
+    ("202-import-name-reserved-remediation-says-allow", ("admin",), AI_ERRORS, [
+        (ADMIN_CPP, replace_once('"rename the pack so that its name starts with custom_"',
+                                 '"rename the pack, and allow its definitions by the new name"'))]),
+    # 203 every 503 before the store gives its answer in other words: the helper drops the advice
+    ("203-import-route-stored-nothing-helper-drops-the-advice", ("routes",),
+     R_LOST_ATTEMPT + "; " + R_ADMIN, [
+        (ROUTES_CPP, replace_once("retryable, ob::kSendSameFileAgain, reason);",
+                                  "retryable, {}, reason);"))]),
+    # 204 a caller who is not an administrator is told nothing of what the account needs
+    ("204-import-route-not-administrator-has-no-remediation", ("routes",), R_ADMIN, [
+        (ROUTES_CPP, replace_once('"the account needs the Administrator role granted to it '
+                                  'directly, "\n'
+                                  '                             "not through a group or an '
+                                  'elevation; a SAML account cannot "\n'
+                                  '                             "import, and an OIDC account can '
+                                  'only while RBAC is on",',
+                                  '"",'))]),
+    # 205 a lost attempted row is answered in the helper's own words
+    ("205-import-route-lost-attempted-row-keeps-its-words", ("routes",), R_LOST_ATTEMPT, [
+        (ROUTES_CPP, replace_once('nothing_stored(res, "audit log unavailable", true, {});',
+                                  "(void)0;"))]),
+    # 206 a fault while the store or the answer raised is not an unknown outcome
+    ("206-import-route-exception-is-not-refused", ("routes",), R_RAISES, [
+        (ROUTES_CPP, replace_once("refuse(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});",
+                                  "(void)0;"))]),
+    # 207 a parser refusal with no place says "at" with nothing after it
+    ("207-import-route-message-says-at-without-a-place", ("routes",), R_PLACE + "; " + R_REFUSALS, [
+        (ROUTES_CPP, replace_once("if (!fault.where.empty())\n            out += \" at \" + fault.where;",
+                                  "out += \" at \" + fault.where;"))]),
+    # 208 the unwired import answers in its old words
+    ("208-import-route-unwired-answer-lacks-the-words", ("routes",),
+     "outbound pack import: an unwired import seam answers 503 on the POST alone", [
+        (ROUTES_CPP, replace_once('nothing_stored(res, "service unavailable", false, {});',
+                                  'res.status = 503;'))]),
+    # 209 a fault after the commit falls through to the answer that says nothing was stored
+    ("209-import-fault-after-the-commit-says-nothing-stored", ("store",), I_AFTER_COMMIT, [
+        (STORE_CPP, replace_once("            return import_fault(Error::OutcomeUnknown);\n"
+                                 "        }\n        return unavailable(e.what());",
+                                 "            (void)import_fault(Error::OutcomeUnknown);\n"
+                                 "        }\n        return unavailable(e.what());"))]),
+    # 210 the flag that says the commit was sent is never set
+    ("210-import-commit-sent-is-never-set", ("store",), I_AFTER_COMMIT, [
+        (STORE_CPP, replace_once("        commit_sent = true;\n", ""))]),
+    # 211 the lock timeout is the session's, so it stays on the pooled connection
+    ("211-import-lock-timeout-is-the-session-s", ("store",), I_TIMEOUT_LOCAL, [
+        (STORE_CPP, replace_once("SET LOCAL lock_timeout = '3s'", "SET lock_timeout = '3s'"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 
@@ -1068,12 +1478,28 @@ def run_exe(exe, case_filter, name):
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
+def test_titles():
+    """The titles of the TEST_CASEs of the suites' test files (adjacent string literals joined)."""
+    titles = set()
+    for rel in TESTS:
+        if rel.startswith("tests/unit/server/"):
+            text = (REPO / rel).read_text(encoding="utf-8")
+            for m in re.finditer(r'TEST_CASE\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+),', text):
+                titles.add("".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))))
+    return titles
+
+
 def check_anchors(selected):
     """Resolve every patch against the real files, with no build. True when every mutant's anchors
-    are found exactly once and every mutant changes its files."""
+    are found exactly once, every mutant changes its files, and every test case a mutant is
+    expected to be killed by exists by its exact title in a test file of the suites."""
     ok = True
+    titles = test_titles()
     for name, suites, expected, patches in selected:
         try:
+            for title in expected.split("; "):
+                if title not in titles:
+                    raise ValueError(f"{name}: no test case is titled {title!r}")
             plan = resolve(name, patches)
             for rel, fns in plan.items():
                 before = (REPO / SRC / rel).read_text(encoding="utf-8")
@@ -1118,8 +1544,9 @@ def main():
         return 2
     wanted = (list(SUITES) if args.baseline_only
               else [s for s in SUITES if any(s in m[1] for m in selected)])
-    if "store" in wanted and not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
-        print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping")
+    if ("store" in wanted or "routes" in wanted) and not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
+        print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping, and "
+              "the baseline of the routes suite skips its cases that build real gates")
         return 2
     before = hashes()
     commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,

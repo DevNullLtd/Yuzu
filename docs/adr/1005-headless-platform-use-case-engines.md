@@ -3029,6 +3029,19 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      `OutboundPack:Read`, the securable of the three routes. The exception is recorded in this ledger
      (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
 
+   - **2027-01-01 (outbound pack import, REST only, #11339).** `POST /api/v1/outbound/packs` (store a pack file, up to
+     256 KiB, for good) has no MCP twin: no MCP tool imports a pack, and an MCP-tier token of any tier that calls the
+     route is refused `403`. The file is text that a person outside this server wrote, which an MCP tool would pass on to
+     a model. The import needs `OutboundPack:Write` and an active local account that holds `Administrator` directly, or
+     an active OIDC account that does so while RBAC is on. It
+     is not limited to a person at a keyboard: an administrator's own API token is admitted without a fresh MFA proof,
+     so a program that holds one can import. Administrator rights held only through a group or a temporary elevation, a
+     custom role, a SAML session and a service-scoped, engine or MCP-tier token are refused. The two MCP reads of the stored packs
+     (`list_outbound_packs`, `get_outbound_pack`) are read only, leave out that text and carry the field `source_note`,
+     as the REST reads do. This entry is dated after the stored-packs entry above and does not change it. Ledgered as
+     one v1-keyed `exception:#11339 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. ADR-owner
+     acceptance is pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.

@@ -715,10 +715,11 @@ void RbacStore::seed_defaults() {
         // operation and NO other role is seeded; a custom role may be granted it. `Read` is in the
         // topology floor, so an RBAC-off install stays admin-only.
         "OutboundRequestAll",
-        // The stored request packs: the versions this server recorded and the bytes of each. Only
-        // `Read` is consumed. The Administrator loop below grants every operation and NO other
-        // role is seeded; a custom role may be granted it. `Read` is in the topology floor, so an
-        // RBAC-off install stays admin-only.
+        // The stored request packs: the versions this server recorded and the bytes of each
+        // (`Read`), and the import of one (`Write`, which also needs a durable administrator).
+        // The Administrator loop below grants every operation and NO other role is seeded; a
+        // custom role may be granted it. `Read` is in the topology floor, so an RBAC-off install
+        // stays admin-only.
         "OutboundPack"};
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "
