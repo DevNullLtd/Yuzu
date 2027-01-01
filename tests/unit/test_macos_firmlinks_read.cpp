@@ -142,27 +142,31 @@ TEST_CASE("the worker owns its mount points", "[firmlinks][agent]") {
     auto gate_f = gate.get_future().share();
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
-    auto seen_after = std::make_shared<std::vector<std::string>>();
+    auto seen_after = std::make_shared<std::pair<std::vector<std::string>, std::vector<std::string>>>();
 
-    std::vector<std::string> caller_copy = kMounts;
+    const std::vector<std::string> pairs{"/", "/pairs-only"}; // unlike kMounts: one list copied for both shows
+    std::vector<std::string> caller_mounts = kMounts;
+    std::vector<std::string> caller_pairs = pairs;
     const auto r = read_macos_firmlinks_for_test(
-        caller_copy, caller_copy, 200ms,
-        [gate_f, entered, seen_after](const std::vector<std::string>&, const std::vector<std::string>& m) -> Pairs {
+        caller_mounts, caller_pairs, 200ms,
+        [gate_f, entered, seen_after](const std::vector<std::string>& m, const std::vector<std::string>& p) -> Pairs {
             entered->set_value();
             gate_f.wait();
-            *seen_after = m; // read after the caller has returned and mutated its own vector
+            *seen_after = {m, p}; // read after the caller has returned and mutated its own vectors
             return std::nullopt;
         });
     CHECK(r.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
-    caller_copy.assign(3, "/changed"); // the worker still holds the mount points it was given
+    caller_mounts.assign(3, "/changed"); // the worker still holds the mount points it was given
+    caller_pairs.assign(3, "/changed");
     release();
     CHECK(yuzu::test::spin_until([&] {
         const auto next = read_macos_firmlinks_for_test(
             kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { return std::nullopt; });
         return next.status == BoundedStatus::Completed;
     }));
-    CHECK(*seen_after == kMounts);
+    CHECK(seen_after->first == kMounts);
+    CHECK(seen_after->second == pairs);
 }
 
 TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then recovers", "[firmlinks][agent]") {
