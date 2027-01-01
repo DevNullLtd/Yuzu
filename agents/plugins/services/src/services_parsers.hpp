@@ -371,8 +371,9 @@ struct SystemdShow {
 
 /// Parse that `systemctl show` answer: one block of `Key=value` lines per unit, an empty
 /// line between blocks, Names separated by spaces. nullopt when the answer is not whole: a block
-/// without Id, Names, LoadState or SubState, or an asked unit that no block's Names holds. A
-/// missing answer is never read as "no alias" or "not installed".
+/// without Id, Names, LoadState or SubState, a key twice in one block (a lost block boundary), a
+/// line that is none of the five keys, or an asked unit that no block's Names holds. A missing
+/// answer is never read as "no alias" or "not installed".
 [[nodiscard]] inline std::optional<SystemdShow>
 parse_systemctl_show_names(std::string_view output, const std::vector<std::string>& asked) {
     SystemdShow show;
@@ -383,8 +384,14 @@ parse_systemctl_show_names(std::string_view output, const std::vector<std::strin
     std::string_view sub;
     std::string_view description;
     bool whole = true;
+    bool lines_in_block = false;
+    // An unset field is a null view; `Description=` with no text is an empty one.
+    const auto set = [&whole](std::string_view& field, std::string_view value) {
+        whole = whole && field.data() == nullptr;
+        field = value;
+    };
     const auto end_block = [&] {
-        if (id.empty() && names.empty())
+        if (!lines_in_block)
             return;
         whole = whole && !id.empty() && !names.empty() && !load.empty() && !sub.empty();
         if (load != "not-found")
@@ -403,6 +410,7 @@ parse_systemctl_show_names(std::string_view output, const std::vector<std::strin
         load = {};
         sub = {};
         description = {};
+        lines_in_block = false;
     };
     for (std::size_t pos = 0; pos < output.size();) {
         const std::size_t eol = std::min(output.find('\n', pos), output.size());
@@ -410,18 +418,23 @@ parse_systemctl_show_names(std::string_view output, const std::vector<std::strin
         pos = eol + 1;
         while (!line.empty() && line.back() == '\r')
             line.remove_suffix(1);
-        if (line.empty())
+        if (line.empty()) {
             end_block();
-        else if (line.starts_with("Id="))
-            id = line.substr(3);
+            continue;
+        }
+        lines_in_block = true;
+        if (line.starts_with("Id="))
+            set(id, line.substr(3));
         else if (line.starts_with("Names="))
-            names = line.substr(6);
+            set(names, line.substr(6));
         else if (line.starts_with("LoadState="))
-            load = line.substr(10);
+            set(load, line.substr(10));
         else if (line.starts_with("SubState="))
-            sub = line.substr(9);
+            set(sub, line.substr(9));
         else if (line.starts_with("Description="))
-            description = line.substr(12);
+            set(description, line.substr(12));
+        else
+            whole = false;
     }
     end_block();
     for (const auto& unit : asked)

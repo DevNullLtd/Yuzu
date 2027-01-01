@@ -1184,3 +1184,18 @@ TEST_CASE("services: a systemctl show answer that is not whole is not read as no
                                            {"cron.service", "sshd.service"}));
     CHECK_FALSE(parse_systemctl_show_names("", {"sshd.service"}));
 }
+
+TEST_CASE("services: each systemctl show block is judged on its own lines",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    const std::string a = "Id=a.service\nNames=a.service\nLoadState=loaded\nSubState=running\n";
+    const std::vector<std::string> asked{"a.service"};
+    REQUIRE(parse_systemctl_show_names(a + "Description=\n\n\n", asked));
+    // A block that lost its Id and Names lines, and its state cannot serve the next block.
+    CHECK_FALSE(parse_systemctl_show_names(
+        "LoadState=loaded\nSubState=running\n\nId=a.service\nNames=a.service\n", asked));
+    CHECK_FALSE(parse_systemctl_show_names(a + "\nLoadState=loaded\nSubState=dead\n", asked));
+    // Two blocks whose empty line is gone, and a line that lost its key.
+    CHECK_FALSE(parse_systemctl_show_names(a + "SubState=dead\n", asked));
+    CHECK_FALSE(parse_systemctl_show_names(a + "State=dead\n", asked));
+}
