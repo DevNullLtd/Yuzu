@@ -69,6 +69,8 @@ on:
       - 'agents/shared/device_load_reading*'
       - 'agents/shared/battery_parsers*'
       - 'agents/plugins/components/src/component_java_parsers*'
+      - 'agents/plugins/components/src/component_cursor*'
+      - 'agents/plugins/components/src/component_root*'
       - 'server/core/src/preflight_parse*'
       - 'server/core/src/deployment_parse*'
       - 'server/core/src/yaml_scan*'
