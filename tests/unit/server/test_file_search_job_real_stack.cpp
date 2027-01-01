@@ -1930,3 +1930,105 @@ TEST_CASE("scope job: an expression is evaluated over the registry, and one that
     CHECK(reason_of(*unreadable) == "unavailable");
     CHECK(active_jobs(fx) == 1); // only the first
 }
+
+// ── a device with more matches than the page holds, and an answer cut before its trailer ───────
+
+namespace {
+
+/// Distinct match rows [from, to), each ending in a newline.
+std::string match_lines(int from, int to) {
+    std::string out;
+    for (int i = from; i < to; ++i)
+        out += "match|/srv/f" + std::to_string(i) + ".log|file|-|1|2|user\n";
+    return out;
+}
+
+/// A complete answer that holds `rows` and says there is more to search from `cursor`.
+std::string more_answer(const std::string& rows, const std::string& cursor) {
+    return rows + "cursor|" + cursor +
+           "\ncoverage|complete|slices=1\nsearch|ok|none|-|seq=1|q=00000000|links_skipped=0";
+}
+
+/// The same answer with its last row, the trailer, lost.
+std::string cut_answer(const std::string& rows, const std::string& cursor) {
+    return rows + "cursor|" + cursor + "\ncoverage|complete|slices=1";
+}
+
+/// The one device of one job, turn by turn.
+struct Slices {
+    Stack& fx;
+    FileSearchJobRunner& runner;
+    std::string command_id; ///< of the slice in flight
+    std::string cursor;     ///< what that slice was sent
+
+    /// One scheduler turn; false when it sent nothing.
+    bool turn() {
+        fx.now += 1000;
+        runner.tick();
+        const auto queued = fx.sent();
+        if (queued.empty())
+            return false;
+        REQUIRE(queued.size() == 1);
+        command_id = queued.front().cmd.command_id();
+        const auto& parameters = queued.front().cmd.parameters();
+        cursor = parameters.contains("cursor") ? parameters.at("cursor") : std::string();
+        return true;
+    }
+    /// The device answers the slice in flight; then one turn.
+    bool answer(const std::string& output) {
+        fx.ingest(command_id, output);
+        return turn();
+    }
+};
+
+} // namespace
+
+TEST_CASE("cut answer: a device that holds rows and a cursor keeps them, takes nothing from the cut "
+          "answer, and ends unknown",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    const auto made = runner.create(spec(), {kAgent}, false, "alice");
+    REQUIRE(made.has_value());
+    Slices slices{fx, runner, {}, {}};
+    REQUIRE(slices.turn());
+
+    // The device's page: some rows, or more than it holds.
+    int held = 0;
+    bool capped = false;
+    SECTION("with room left in its page") {
+        REQUIRE(slices.answer(more_answer(match_lines(0, 5), "c1")));
+        held = 5;
+    }
+    SECTION("with rows already dropped from a full page") {
+        REQUIRE(slices.answer(more_answer(match_lines(0, 51), "c1")));
+        held = FileSearchJobStore::kMaxMatchRows;
+        capped = true;
+    }
+    CHECK(slices.cursor == "c1");
+
+    for (int attempt = 1; attempt < fsj::kMaxDeviceStalls; ++attempt) {
+        INFO("cut answer " << attempt);
+        REQUIRE(slices.answer(cut_answer(match_lines(100, 104), "c2")));
+        CHECK(slices.cursor == "c1"); // asked again from the stored position
+        const auto device = fx.device(*made);
+        CHECK(device.state == "in_flight");
+        CHECK(device.stalls == attempt);
+        CHECK(device.matches == held);
+        CHECK(device.row_capped == capped);
+        CHECK(fx.job(*made).status != "complete");
+    }
+    CHECK_FALSE(slices.answer(cut_answer(match_lines(100, 104), "c2")));
+
+    const auto device = fx.device(*made);
+    CHECK(device.state == "unknown");
+    CHECK(device.reason == fsj::kReasonNoSearchRow);
+    CHECK(device.matches == held);
+    CHECK(device.row_capped == capped);
+    const auto page = data_of(*api.results(*made));
+    const auto& entry = page.at("devices").at(0);
+    CHECK(entry.at("state") == "unknown");
+    REQUIRE(entry.at("rows").size() == static_cast<std::size_t>(held));
+    CHECK(entry.at("rows").dump().find("f100.log") == std::string::npos);
+}
