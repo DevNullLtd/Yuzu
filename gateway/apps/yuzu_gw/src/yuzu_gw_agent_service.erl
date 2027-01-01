@@ -48,7 +48,7 @@
 %% anything else: `info.agent_id().empty() || info.agent_id().size() >
 %% auth::kMaxAgentIdLength' (server/core/src/gateway_service_impl.cpp, the check
 %% under the "agent_id length bound" comment; kMaxAgentIdLength = 256 in
-%% server/core/include/yuzu/server/auth.hpp). Bytes, not characters. The gateway
+%% server/core/include/yuzu/server/auth_types.hpp). Bytes, not characters. The gateway
 %% forwards the agent's RegisterRequest as it is, so without the same bound here
 %% a request the server refuses as wrong would be forwarded, and a request fault
 %% must not count against the circuit breaker. A change to the server's constant

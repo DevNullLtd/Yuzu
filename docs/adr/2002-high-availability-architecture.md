@@ -303,7 +303,7 @@ rows **core validates**, executing the ADR-0031 direction. Presentation terminat
 live revalidation (ADR-0031: presentation is inside the bearer-credential trust boundary but is not a
 `yuzu` reader) — any core replica can validate any session. **This ADR explicitly reverses the
 as-built in-memory-monotonic decision** (chosen for NTP-step resistance of `expires_at` /
-`elevated_until` / MFA step-up, `auth.hpp`). The trade, stated honestly (correcting an earlier draft's
+`elevated_until` / MFA step-up, `auth_types.hpp`). The trade, stated honestly (correcting an earlier draft's
 false "better by construction" claim):
 - Postgres `now()` is **transaction-start wall-clock, not monotonic**. A backward clock step on the
   DB primary would *un-expire* sessions and *extend* live JIT-elevation and MFA step-up windows.

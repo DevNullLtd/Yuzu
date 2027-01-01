@@ -34,7 +34,7 @@
 ///    replace error handler, so a malformed username or display_name becomes
 ///    U+FFFD instead of a bodyless 500 (the old inline REST route never threw).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "admin_gate.hpp"
 #include "rbac_store.hpp"

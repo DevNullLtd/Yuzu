@@ -12,7 +12,7 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>

@@ -23,7 +23,7 @@
 /// panels auto-load). The all-owner token view is a cookie-session administrator view with no
 /// REST twin.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

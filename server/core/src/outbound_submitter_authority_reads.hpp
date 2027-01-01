@@ -21,9 +21,13 @@
 
 #include <functional>
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "outbound_submitter_authority.hpp"
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 class RbacStore;

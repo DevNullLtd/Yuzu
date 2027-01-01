@@ -14,7 +14,7 @@
 #include "workflow_four_eyes.hpp" // four_eyes_stop_error
 #include "workflow_wait.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::CredentialCheck (forward-declared in the header)
+#include <yuzu/server/auth_types.hpp> // auth::CredentialCheck (forward-declared in the header)
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>

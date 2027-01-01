@@ -23,7 +23,7 @@
 #include "auth_routes.hpp" // ListReadGate (S3, #4041)
 #include "mfa_step_up.hpp" // StepUpFn
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <httplib.h>

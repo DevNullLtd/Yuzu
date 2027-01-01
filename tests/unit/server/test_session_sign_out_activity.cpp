@@ -6,6 +6,7 @@
  */
 
 #include "../test_log_capture.hpp"
+#include <yuzu/server/auth.hpp>
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "credential_change_owner.hpp"
