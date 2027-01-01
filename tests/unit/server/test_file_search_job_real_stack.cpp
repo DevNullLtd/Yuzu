@@ -1688,3 +1688,115 @@ TEST_CASE("MCP results: no answer is larger than the documented maximum and the 
         CHECK(sizes.front() > fsj::kMcpResultsPageBytes); // the bound is not vacuous
     }
 }
+
+// ── a scope job under an approval: the approval covers the set it was asked for ─────────────────
+
+namespace {
+
+void add_agent(Stack& fx, const std::string& id) {
+    apb::AgentInfo info;
+    info.set_agent_id(id);
+    info.set_hostname(id + ".local");
+    (void)fx.registry.register_agent(info);
+}
+
+json all_devices_body(const std::string& approval_id = {}, const std::string& root = "/srv") {
+    json body{{"root", root}, {"pattern", "*.log"}, {"kinds", "files"}, {"scope", "__all__"}};
+    if (!approval_id.empty())
+        body["approval_id"] = approval_id;
+    return body;
+}
+
+/// Approves the ticket a `pending_approval` answer named.
+std::string approve_pending(Stack& fx, const json& data) {
+    REQUIRE(data.at("status") == "pending_approval");
+    const std::string id = data.at("approval_id");
+    REQUIRE(fx.approvals->approve(id, "second-reviewer", "").has_value());
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("scope job: an approval starts the job for the set it was asked for, and a repeat joins it "
+          "only while the set is unchanged",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+
+    const std::string ticket =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+    const auto started = api.create(all_devices_body(ticket));
+    REQUIRE(started->status == 202);
+    CHECK(data_of(*started).at("status") == "started");
+    const std::string job = data_of(*started).at("job_id");
+    CHECK(fx.job(job).total == 2);
+    CHECK(fx.job(job).approval_id == ticket);
+
+    const auto repeat = api.create(all_devices_body(ticket));
+    CHECK(data_of(*repeat).at("status") == "joined");
+    CHECK(data_of(*repeat).at("job_id") == job);
+
+    // A device connects: the same request now names another set, which this approval does not cover.
+    add_agent(fx, "agent-3");
+    const auto changed = api.create(all_devices_body(ticket));
+    CHECK(changed->status == 403);
+    CHECK(reason_of(*changed) == "approval_refused");
+    CHECK(active_jobs(fx) == 1);
+    CHECK(fx.job(job).total == 2); // the stored set is never resolved again
+}
+
+TEST_CASE("scope job: a set that changed between the request and its approval's use is refused",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+    const std::string ticket =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+
+    std::function<void()> undo;
+    SECTION("a device added") {
+        add_agent(fx, "agent-3");
+        undo = [&fx] { fx.registry.remove_agent("agent-3"); };
+    }
+    SECTION("a device removed") {
+        fx.registry.remove_agent("agent-2");
+        undo = [&fx] { add_agent(fx, "agent-2"); };
+    }
+    const auto refused = api.create(all_devices_body(ticket));
+    CHECK(refused->status == 403);
+    CHECK(reason_of(*refused) == "approval_refused");
+    CHECK(active_jobs(fx) == 0);
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+
+    // With the set it was asked for, the approval still works.
+    undo();
+    CHECK(data_of(*api.create(all_devices_body(ticket))).at("status") == "started");
+}
+
+TEST_CASE("scope job: an approval asked for on one surface is spent on the other",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+
+    Mcp spender(fx, runner, "operator");
+    const std::string from_rest =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+    const json spent = spender.ok("create_file_search_job", all_devices_body(from_rest));
+    CHECK(spent.at("status") == "started");
+    CHECK(fx.job(spent.at("job_id")).total == 2);
+
+    Mcp asker(fx, runner, "supervised");
+    const std::string from_mcp =
+        approve_pending(fx, asker.ok("create_file_search_job", all_devices_body({}, "/etc")));
+    const auto started = api.create(all_devices_body(from_mcp, "/etc"));
+    REQUIRE(started->status == 202);
+    CHECK(data_of(*started).at("status") == "started");
+}
