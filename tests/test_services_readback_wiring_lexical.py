@@ -312,10 +312,23 @@ def list_result_problems(plugin_src):
     return out
 
 
+def win_handle_problems(plugin_src):
+    """The scheduled Windows enumeration allocates while it holds SCM and service handles."""
+    code = lexh.code_only(plugin_src)
+    m = re.search(r"\benumerate_services_win\s*\([^)]*\)\s*\{", code)
+    if not m:
+        return ["enumerate_services_win not found"]
+    body = code[m.end():_match_brace(code, m.end() - 1)]
+    if "CloseServiceHandle" in body or len(re.findall(r"yuzu::win::ScHandle\b", body)) != 2:
+        return ["enumerate_services_win must own its SCM and service handles with yuzu::win::ScHandle"]
+    return []
+
+
 def main():
     src = SRC.read_text(encoding="utf-8")
     plug = PLUGIN.read_text(encoding="utf-8")
-    errs = problems(src) + plugin_problems(plug) + list_result_problems(plug) + selftest(src)
+    errs = (problems(src) + plugin_problems(plug) + list_result_problems(plug) +
+            win_handle_problems(plug) + selftest(src))
     for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
                    '"services:enumeration_failed");\n            return 1;',
                    '"services:row_cap");\n            return 0;',

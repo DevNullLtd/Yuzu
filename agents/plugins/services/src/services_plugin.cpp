@@ -46,7 +46,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
+#include <win_sc_handle.hpp> // yuzu::win::ScHandle
+#include <win_str.hpp>       // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #pragma comment(lib, "advapi32.lib")
 #else
 #include <sys/wait.h>
@@ -190,7 +191,9 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complet
     complete = false;
     std::vector<ServiceInfo> services;
 
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    // Owned, so an allocation failure below leaks no handle.
+    yuzu::win::ScHandle scm;
+    scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE));
     if (!scm)
         return services;
 
@@ -199,18 +202,17 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complet
     DWORD resume_handle = 0;
 
     // First call to get required buffer size
-    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
+    EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
                           running_only ? SERVICE_ACTIVE : SERVICE_STATE_ALL, nullptr, 0,
                           &bytes_needed, &service_count, &resume_handle, nullptr);
 
     std::vector<BYTE> buffer(bytes_needed);
     resume_handle = 0;
 
-    if (!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
+    if (!EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
                                running_only ? SERVICE_ACTIVE : SERVICE_STATE_ALL, buffer.data(),
                                static_cast<DWORD>(buffer.size()), &bytes_needed, &service_count,
                                &resume_handle, nullptr)) {
-        CloseServiceHandle(scm);
         return services;
     }
     complete = true;
@@ -223,18 +225,18 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complet
         si.status = service_state_str(entries[i].ServiceStatusProcess.dwCurrentState);
 
         // Query startup type
-        SC_HANDLE svc = OpenServiceW(scm, entries[i].lpServiceName, SERVICE_QUERY_CONFIG);
+        yuzu::win::ScHandle svc;
+        svc.reset(OpenServiceW(scm.get(), entries[i].lpServiceName, SERVICE_QUERY_CONFIG));
         if (svc) {
             DWORD config_bytes = 0;
-            QueryServiceConfigW(svc, nullptr, 0, &config_bytes);
+            QueryServiceConfigW(svc.get(), nullptr, 0, &config_bytes);
             std::vector<BYTE> config_buf(config_bytes);
             auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(config_buf.data());
-            if (QueryServiceConfigW(svc, config, config_bytes, &config_bytes)) {
+            if (QueryServiceConfigW(svc.get(), config, config_bytes, &config_bytes)) {
                 si.startup_type = startup_type_str(config->dwStartType);
             } else {
                 si.startup_type = "unknown";
             }
-            CloseServiceHandle(svc);
         } else {
             si.startup_type = "unknown";
         }
@@ -242,7 +244,6 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complet
         services.push_back(std::move(si));
     }
 
-    CloseServiceHandle(scm);
     return services;
 }
 
