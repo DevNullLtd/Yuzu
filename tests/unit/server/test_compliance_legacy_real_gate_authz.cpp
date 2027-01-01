@@ -25,6 +25,7 @@
  */
 
 #include "audit_store.hpp"
+#include <yuzu/server/auth.hpp>
 #include "compliance_api.hpp"
 #include "compliance_api_local.hpp"
 #include "compliance_model.hpp"

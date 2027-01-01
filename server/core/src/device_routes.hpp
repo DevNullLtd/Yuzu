@@ -42,7 +42,7 @@
 /// that file's own banner for why.
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "device_api.hpp"      // DeviceApi, DeviceListRow, DeviceDetail, DeviceReadError (ADR-0031 WS-A4)
 #include "dex_view_types.hpp"  // DexDispatchFn/DexResponsesFn/DexAuditFn/DexAgentResponse (store-free)

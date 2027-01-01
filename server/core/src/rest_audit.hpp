@@ -121,7 +121,7 @@
 #include "rest_a4_envelope_http.hpp" // a4_error — the JSON refusal of refuse_unsafe_device_id_a4
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for a hostile target_id (#4665)
 
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe
 
 #include <exception>
 #include <string>

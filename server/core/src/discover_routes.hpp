@@ -40,7 +40,7 @@
 #include "rbac_store.hpp"
 #include "scope_engine.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::Session for AuthFn (least-privilege enrichment gate)
+#include <yuzu/server/auth_types.hpp> // auth::Session for AuthFn (least-privilege enrichment gate)
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

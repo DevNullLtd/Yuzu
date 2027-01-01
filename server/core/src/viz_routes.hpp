@@ -31,7 +31,7 @@
  * which subset they're seeing).
  */
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "offline_endpoint_store.hpp" // OfflineRosterFn
 

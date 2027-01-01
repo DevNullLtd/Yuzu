@@ -33,6 +33,7 @@
 #include "test_route_sink.hpp"
 
 #include <yuzu/server/server.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 

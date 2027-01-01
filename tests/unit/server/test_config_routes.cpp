@@ -32,7 +32,7 @@
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
 #include "runtime_config_store.hpp"
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 #include <yuzu/server/server.hpp>
 

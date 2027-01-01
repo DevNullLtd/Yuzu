@@ -11,7 +11,7 @@
 /// verbatim to `policy_admin_routes.{hpp,cpp}`, which deliberately keeps
 /// direct `PolicyStore`/`PolicyEvaluator` access — see that header's banner.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "authz_gates.hpp" // authz::FleetReadGate — FleetReadFn (#4034)
 #include "compliance_api.hpp" // ADR-0031 WS-A4: the public in-process compliance/policy API seam

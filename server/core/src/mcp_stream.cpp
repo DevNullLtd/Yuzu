@@ -12,7 +12,7 @@
 #include "rest_audit.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <spdlog/spdlog.h>
 

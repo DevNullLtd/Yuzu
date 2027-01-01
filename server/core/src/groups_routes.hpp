@@ -28,7 +28,7 @@
 #include "authz_gates.hpp"
 #include "management_group_types.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

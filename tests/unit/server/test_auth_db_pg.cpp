@@ -28,7 +28,7 @@
 #include "session_store.hpp"
 #include "totp.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 #include "../test_helpers.hpp"

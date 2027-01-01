@@ -49,7 +49,7 @@
 /// and withheld from a confined caller, audited `crypto.ca.certificates.view`. All three answer
 /// 200 with a note or a banner on refusal or degrade, like the library fragments.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "audited_write.hpp" // WriteGate (same-site gate for the layout PUT)
 #include "authz_gates.hpp" // authz::FleetReadGate

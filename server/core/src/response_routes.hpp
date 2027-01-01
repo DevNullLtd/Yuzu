@@ -65,7 +65,7 @@
 #include "authz_gates.hpp"
 #include "forensics_visibility.hpp" // ForensicsVisibilityFn (#4990)
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 
