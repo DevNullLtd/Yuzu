@@ -150,5 +150,7 @@ TEST_CASE("Token authority options: 0 is warned about at boot", "[token][admin][
     cfg.sso_admin_token_max_lifetime_days = 1;
     CHECK(token_authority_options_warning(cfg).empty());
     cfg.sso_admin_token_max_lifetime_days = -1;
-    CHECK(token_authority_options_warning(cfg).find("switched off") != std::string::npos);
+    const auto off = token_authority_options_warning(cfg);
+    CHECK(off.find("switched off") != std::string::npos);
+    CHECK(off.find("No API token can create an oidc: token") != std::string::npos);
 }

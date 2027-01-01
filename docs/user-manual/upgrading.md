@@ -11,7 +11,23 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: on macOS `certificates.discover` and `walk` read no login keychain; `certificates.login_keychain` does
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** On macOS, `certificates.discover` and `certificates.walk` report `mac:login` as `not_attempted` with `needs_user_session` and give no row from a login keychain. The new action `certificates.login_keychain` reads it, in the signed-in user's own session, in the user-session helper, as that user; the agent daemon runs no `launchctl asuser` or `sudo` for it. It gives `discover`'s rows, filters and cursor for that one keychain.
+- **Who can run it.** Anyone with `Security:Read`, with no approval gate, as `discover`. Its stored rows are in the Forensics read tier, so reading a result needs a global `Forensics:Read`.
+- **Policy checks.** A policy check that runs it is dispatched and scored, not `blocked`. The evaluator reads only the first row of the answer. When a signed-in account was targeted that row is `user|<account>`, whether or not the keychain was read; otherwise it is a `status` row.
+- **It ships on.** The server seeds no kill switch. To turn it off, `PUT /api/v1/plugin-config/certificates/kill-switch?action=login_keychain {"enabled":false}` (`PluginConfig:Write`).
+- **Whose keychain.** With no `session_user`, the console user's. With `session_user`, that signed-in account's. The user-session bridge's rule also reaches a named account whose session is not on the console; that read is not measured on a real Mac.
+- **When it answers `status|not_reachable`.** Nobody signed in, the helper not installed, or an agent built without a signing identity; the reason is in the agent's log.
+- **Large keychains.** One answer is one slice: continue with the cursor, naming the same `session_user`, within 60 seconds, before the idle helper exits.
+- **Audit.** The dispatch audit rows do not name `session_user`. An instruction execution keeps its parameters, `session_user` included.
+- **What you need to do.** A saved instruction or chart that reads login keychain certificates from a `discover` or `walk` result must run `certificates.login_keychain` for them. A policy check reads only the first row of the answer, so it cannot evaluate login keychain certificates, from `discover`, `walk` or `login_keychain`.
+
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
+
+**In short.** Affected: an administrator who reads the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line) or another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)). A database whose tables only this store's migration made passes the start check.
 
 This describes the build on a fresh database.
 
@@ -23,7 +39,12 @@ This describes the build on a fresh database.
   tables and its triggers, as for the other stores.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
-  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  a statement fails, or a shipped pack cannot be recorded or read back. The check refuses a guard
+  trigger that is limited to some columns, a trigger of the foreign key from `definition` to `pack` that is missing or
+  switched off, a `pack.id` that is not an identity column, a `recorded_at` that has lost its default, and a
+  default or identity on any other column. A database whose tables were left in one of those states by hand
+  needs the repair that [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) gives for the
+  log line, before the server starts. The log line begins
   `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
   `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
   the log lines with their causes and repairs.
@@ -34,8 +55,18 @@ This describes the build on a fresh database.
   pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
   the requests of that pack finish before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
-- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
-  version cannot be changed or removed through the server.
+- **What reads the store.** Nothing sends from it. An account with `OutboundPack:Read` (a securable
+  type seeded to `Administrator` only, in the topology floor) reads it: `GET /api/v1/outbound/packs`,
+  `GET /api/v1/outbound/packs/{id}` and, for the exact bytes, `GET /api/v1/outbound/packs/{id}/content`, and the MCP
+  tools `list_outbound_packs` and `get_outbound_pack`. A role that is not `Administrator` needs the grant
+  that [RBAC](rbac.md) describes, a direct database write. `Administrator` holds all five operations of the
+  type, so its effective permission count in an access review export is 218. This is how to look up the pack
+  name and the definition ids that a connection's allowed list takes. A successful read writes no audit row on REST
+  and the usual `mcp.<tool>` row on MCP. A stored version cannot be changed or removed through the server, and
+  there is no screen. A read answers `damaged` (`500`) when the rows of a version do not agree; the runbook says
+  [what that means and what no read check shows](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
+- **OpenAPI.** The document has the operations `getOutboundPacks`, `getOutboundPacksById` and
+  `getOutboundPacksByIdContent`, typed.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
   does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
 - **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
@@ -55,6 +86,21 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - The fleet switches of `mgmt_posture`, `virtualization` and `bitlocker` also gate these reads.
 - The ten values are collected by default and are personal data on the same footing as the rest of the record: `timezone` and `directory_site` are location-indicative and `last_boot` is activity-indicative. The three fleet switches above stop their five posture values; `--inventory-disable` on the agent stops the whole device record and is the only opt-out for `os_display_version`, `timezone`, `last_boot`, `os_install_date` and `directory_site`. Only the plugin-wide, all-OS switch reaches the collection, and a new device's first collection reads every switch as on, so it can collect those values and the server stores them until the device's next report replaces the record.
 - A reconnect waits for a device collection in progress. The section reads take at most 1,020 seconds when every section action answers just inside its 60-second limit; the fifteen required actions have no limit and are not in that figure.
+
+## ⚠️ Breaking: installed-software `install_date` is `YYYY-MM-DD` or empty, and a macOS application has no install date
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**In short.** Affected: anything that reads `install_date` from the software inventory (REST, MCP, and the CSV, XLSX and JSON Lines exports). To do: parse the inventory's value as `YYYY-MM-DD`, and treat empty as unknown.
+
+**What this build does.**
+
+- **Inventory rows.** `install_date` is `YYYY-MM-DD` or empty. Windows converts the registry `InstallDate`; rpm, macOS installer receipts and Homebrew formulae give the UTC date of the recorded install time; a device driver row gives the driver date when it is a real date from 1970 on, otherwise empty; dpkg, apk, pacman and the other sources are empty. The agent sends any other value as empty, and the server refuses an installed-software section that carries one (`bad_install_date`).
+- **macOS applications.** A macOS application row has an empty `install_date`: `system_profiler`'s Last Modified is a modification time, not an install time.
+
+**Who is affected.** Scripts, reports and integrations that read or compare `install_date`.
+
+**What to do.** Parse the inventory date as `YYYY-MM-DD`. Do not read an empty value as "not installed".
 
 ## Behaviour change: fleet and host topology replies are returned only after their access row is saved
 
@@ -327,14 +373,15 @@ section of this page): every writer runs this build. What it does:
   floor, or settings that cannot be applied end the attempt before any request byte is written. The request
   waits in `retry_wait` with the reason `not_sent` and is tried again, until it is delivered or expires. See the
   [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
-- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings for a token endpoint
+- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings (the client certificate included) for a token endpoint
   at the connection's host and port, and the floor only for any other, so a bundle and pins do not protect
   the client secret at a token endpoint on another host or port. The cached token is dropped when any
   setting changes, and the test of a staged credential follows the same rule.
 - **Reads and audit.** The REST view returns `tls`: `null`, or `{ca_pem, ca_certificates, spki_pins,
-  min_version}`; `ca_certificates` is read-only, so a client that reads a connection and replaces it must
-  leave it out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
-  spki_pins, min_version}`: the certificates and the pins are read over REST. The create, update, delete,
+  min_version, client_cert_pem, client_certificate, client_key}`; `ca_certificates` and `client_certificate`
+  are read-only, so a client that reads a connection and replaces it must
+  leave them out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
+  spki_pins, min_version, client_certificate, client_certificate_not_after}`: the certificates, the pins and the key name are read over REST. The create, update, delete,
   pause and resume audit rows carry `tls=none` or `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`
   (`trust:unknown` when the digest cannot be computed) after the authentication fields, and an update
   that changes them adds `tls_before=...`; no certificate or pin is audited. A client that checks the fields
@@ -343,6 +390,80 @@ section of this page): every writer runs this build. What it does:
   connection routes stays 96 KiB.
 - **To do.** Keep a spare pin before a vendor renews with a new key (a pin is the key, not the certificate).
   Send `tls` on every replace of a connection that has it.
+
+## Behaviour change: an outbound connection can present a client certificate (REST and MCP read)
+
+An outbound connection can present a client certificate to its vendor: `tls.client_cert_pem` (our certificate,
+then its intermediates: certificate blocks only, with no text between them and no key) and `tls.client_key` (the
+**name** of a private key file on the server: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, the first a letter
+or a digit), set together or not at all. See [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file) and [the connection
+reference](../outbound-connections.md#client-certificate-and-key-file). This describes the build in a fresh
+deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs
+this build. What it does:
+
+- **A folder you fill.** The key files are one file per key, `<name>.key`, in the folder
+  `outbound-client-keys` inside the server's CA folder (`--ca-dir`; the default CA folder when the flag is not given). Yuzu never creates the folder and never
+  writes, copies or deletes a file in it. Put each file on **every server that can send**, owned by the
+  account the server runs as, with no permission for group or others (`0600` or `0400` is usual), one hard link and at
+  most 1 MiB; the folder must be owned by that account or by root, not writable by group or others, and open to
+  the server's account for listing and entering. A link as the folder or as the file, a hard link, a group-readable
+  file, a file of another owner and a key with a passphrase are refused, so a container secret mount
+  that presents one of those must be copied to a regular file. Only the server that leads sends: if the leader
+  lacks the file, everything of that connection holds, and another server that lacks it shows that when it takes
+  over. The commands, a recipe for the shipped Docker Compose files and the steps to get both files from a `.pfx`
+  are in the [user manual](outbound-connections.md#client-certificate-and-key-file). The key is a plain file
+  protected by its owner and mode; Yuzu supports no hardware key or secret store for it and never sends or reads
+  it over the API. Back the folder up with the rest of `--ca-dir`, and restore its owner and mode (a restore
+  that does not keep them holds every request of the connection).
+- **Schema version 6 of `outbound_connection_store`.** The table `connection_tls` holds the columns `client_cert_pem`
+  and `client_key` (both `TEXT NOT NULL DEFAULT ''`, both empty or both set), and a row that
+  holds only a client certificate counts as settings. A row that cannot be read back in its canonical form is a
+  failed read, never an empty answer. The key itself is never in the database.
+- **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
+  the server that takes it, before anything is stored and before the host is looked up: `400`
+  `bad_client_key` when the certificate is out of date, the key cannot be used on this server, the pair is not usable by the TLS library with this certificate (an
+  intermediate with an RSA key under 2048 bits, for one), or the key is not read in time, and `400`
+  `bad_body` naming `tls.client_cert_pem` when the certificate is not allowed for client use, has a weak or
+  unsupported key, or a certificate of the chain that is not self-signed carries a SHA-1 or MD5 signature. The check covers only the server that answered.
+  Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
+  edit; pause, resume and delete work. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are
+  accepted. A saved connection whose chain the write rules refuse is listed and described, and only its own
+  connection holds.
+- **Held when it fails at send time.** The key is read for each attempt and never cached, and a read that takes
+  longer than 5 seconds is given up, so keep the folder on local disk. A server reads one key at a time: while a
+  read is stalled, every connection with a client certificate is held, and connections without one are not affected. A key that cannot be used holds the
+  request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
+  `client_certificate_expired`; a first send that is held sent nothing, and it is tried again every 60 seconds
+  until it is delivered or expires. A request whose earlier send was already unclear is different: its
+  read-only check is held instead, it stays `needs_resolution`, its earlier send may have taken effect, and if
+  the hold lasts until the check's deadline it ends `probe_timed_out` and an operator decides. Both reasons
+  are values of `yuzu_server_outbound_authorization_refused_total{reason}` and are audited as the other holds are,
+  and the sample alert `YuzuOutboundClientKeyHeld` (in `docs/prometheus/yuzu-alerts.yml`) fires while either
+  rises. Nothing warns before the certificate expires: read `tls.client_certificate.not_after`.
+- **What the vendor receives.** The certificate and key are put on every connection to the vendor, and the
+  vendor receives the certificate only when it asks for one and accepts the key and signature type; otherwise
+  the request goes out without it and nothing in Yuzu reports that. A request is never sent when the identity could not be put on the connection. Under TLS 1.2 our certificate (not the key)
+  can be read on the network path; `min_version` `"1.3"` hides it from the network path, not from a server that is
+  connected to.
+- **A vendor's refusal.** Under TLS 1.2 a vendor that asks for the certificate during the first handshake refuses
+  before any request byte, and a mutation is "not sent"; a vendor that asks later (renegotiation) can refuse
+  after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
+  handshake has finished, so a mutation is
+  `needs_resolution` as `ambiguous_send`, with its check for a class C request, and is never sent again by the
+  sender. A request that only reads is `retry_wait` as `read_failed` under both versions and is tried again.
+- **The credential is not bound to it.** A change of the client certificate or its key name keeps the stored and
+  the staged credential and drops a cached OAuth token. A direct database edit of them is not detected.
+- **The token endpoint.** A token endpoint at the connection's own host and port is called with the client
+  certificate; any other host or port gets the version floor only.
+- **Reads and audit.** The REST view returns `client_cert_pem`, `client_certificate` (`null` or `{sha256,
+  not_before, not_after}`, read-only) and `client_key` inside `tls`. The MCP reads return
+  `client_certificate` (a boolean) and `client_certificate_not_after` (an integer or `null`), both required members of the output schemas of `list_outbound_connections` and `get_outbound_connection`. The `tls=` word of
+  the connection audit rows carries `client_cert:<16 hex digits>,client_key:<name>,client_cert_not_after:<epoch>`.
+  A client that checks the fields of `tls` must accept `client_cert_pem`, `client_certificate` and `client_key`,
+  and must leave `client_certificate` out of a replace.
+- **To do.** Put the key file on every server that can send before you write the connection. Rotate with a new
+  name, never by overwriting a file. Read the certificate's `not_after` on a schedule.
 
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 
@@ -869,7 +990,7 @@ item becomes an ordinary request with its own result. The batch has no flag or c
 
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
-`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+`OutboundRequestAll` is a securable type (43 in all). Only its `Read` operation is used, and the
 Administrator role holds it, so the default is administrator-only. See
 [outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
 
@@ -1267,10 +1388,10 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 - **Authority.** A personal API token of an OpenID Connect principal resolves to `admin` when the owner holds the `Administrator` grant, their last administrator sign-in matches the configured group and issuer within the age limit, the token's lifetime is within `--sso-admin-token-max-lifetime-days` (default 90) and its row is live. A grant alone is not enough, and an account with no administrator record gains nothing until it next signs in. SAML, MCP-tiered and service-scoped tokens are unchanged. The reach is that of an administrator: see [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator).
 - **Token creation by a token.** A calling token that is not eligible (tiered, scoped, or longer-lived than the limit, including never-expiring) cannot create a personal `oidc:` token that would be eligible, and an eligible calling token cannot create one that expires later than itself, so a script cannot renew its own administrator token. The answer is `403` with audit `detail=bearer_not_admin_eligible`. This applies to every `oidc:` principal, administrator or not, and to a supervised MCP token even with an approval ticket. The same expiry rule applies to rotation by a token: an `oidc:` token cannot rotate a later-expiring token into one that could carry that authority (`400` `no such token to rotate`, audit `refused=bearer_lifetime`).
-- **Option.** `--sso-admin-token-max-lifetime-days` (env `YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS`), range -1 to 36500. `-1` switches the authority off: no API token acts as administrator through it, and the create and rotate limits stay as at 90. An out-of-range or non-numeric value stops the server starting. `0` removes the lifetime limit and logs a warning; already-issued tokens then become eligible after the restart.
+- **Option.** `--sso-admin-token-max-lifetime-days` (env `YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS`), range -1 to 36500. `-1` switches the authority off: no API token acts as administrator through it, and no token can create an `oidc:` token with no scope or MCP tier, whatever either lifetime, so stop or re-point automation that does (create from a signed-in session). Rotating a token still works, but never gives such a token a later expiry than the calling token's. Tokens that already exist, or that a signed-in session creates while off, are judged at the limit in force once you switch back on: review them first. An out-of-range or non-numeric value stops the server starting. `0` removes the lifetime limit and logs a warning; already-issued tokens then become eligible after the restart.
 - **Records and signals.** A sign-in that changes the recorded administrator group writes `auth.oidc_admin_fact`; a sign-in refused for a failed record write carries `;fact=asserted` or `;fact=cleared`. Metrics `yuzu_auth_token_admin_authority_total{result}` and `yuzu_server_token_issuance_bearer_admin_ineligible_total`, and alert `YuzuTokenAdminAuthorityUnavailable`.
 
-**What to do.** Review the `Administrator` grants held by `oidc:` principals and their tokens: `GET /api/v1/rbac/roles/assignments` lists fleet-wide grants; the Settings token page lists tokens (`GET /api/v1/tokens` shows only the caller's own). Tokens within the lifetime limit carry administrator authority once their owner has signed in with the admin group. To switch this off for every token, set the option to `-1` on every replica and restart; to withdraw it from one owner, revoke their tokens or unassign the grant. Where automation creates tokens with a token, request an expiry no later than the calling token's, or create from a signed-in session. After changing the admin group or issuer in Settings, restart every replica.
+**What to do.** Review the `Administrator` grants held by `oidc:` principals and their tokens: `GET /api/v1/rbac/roles/assignments` lists fleet-wide grants; the Settings token page lists tokens (`GET /api/v1/tokens` shows only the caller's own). Tokens within the lifetime limit carry administrator authority once their owner has signed in with the admin group. To switch this off for every token, set the option to `-1` on every replica and restart; to withdraw it from one owner, revoke their tokens or unassign the grant. Where automation creates tokens with a token, request an expiry no later than the calling token's, or create from a signed-in session (with `-1`, only a signed-in session works). After changing the admin group or issuer in Settings, restart every replica.
 
 ## ⚠️ Breaking: every MCP tool refuses `arguments` that is not a JSON object (#8952)
 
@@ -1362,7 +1483,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What changed.**
 
-- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
+- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover`, `protocols` and `login_keychain`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
 - `policy_status.check_result` for such a check is the fixed token `{"reason":"restricted_answer"}`. No row, value or excerpt of the answer is stored, shown on the compliance pages (REST, MCP and the dashboard), audited or logged. The answer itself stays in the response store at the Forensics read tier.
 - A check on a gated action is refused and shows `blocked`.
 - Storing a policy fragment whose check, fix or post-fix check runs an action of a Forensics-tier plugin (`POST /api/policy-fragments` and its re-approve route), and creating a policy that uses such a fragment (`POST /api/policies` and a product pack install), need the global `Forensics:Read` permission. A caller without it receives `403`; if the grant cannot be read the answer is a retryable `503`.
@@ -4682,7 +4803,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 345 of its 347 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 111 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 111 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 348 of its 350 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 114 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 114 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

@@ -71,6 +71,28 @@ and starts. A start whose packs are all stored writes nothing. Sends, connection
 replay preview use the packs in the server, never the stored copy, so the stored row changes no
 send. A stored version cannot be changed or removed through the server.
 
+### Reading the stored copies
+
+An operator with `OutboundPack:Read` can list the stored versions and open one: `GET /api/v1/outbound/packs`,
+`GET /api/v1/outbound/packs/{id}` and, for the exact bytes as an attachment,
+`GET /api/v1/outbound/packs/{id}/content`; the MCP tools `list_outbound_packs` and `get_outbound_pack` give the
+list and one version without the request path of a definition, the source reference and the recording
+account. A version's answer shows each definition's id, effect, guarantee class, method and variables,
+so a pack's definition ids can be read without SQL. The `source` column has the values `shipped` and
+`imported`; this server records only shipped packs. An answer is built from the stored bytes, which the
+server parses with the same parser as at start. When the bytes parse, the answer checks the
+stored name, version, pack format and registry version and the stored definition rows against the pack's: a difference in
+name, version, pack format, registry version, count, order, id, effect or class, bytes that
+do not match the stored digest, or a stored value that this store never writes, is a `damaged` answer (`500`),
+never a partial one. When the bytes do not
+parse, the answer is `200` with `readable` `false` and the parser's fault. The parser accepts the registry
+versions listed under [Caps and versions](#caps-and-versions): when a stored version states a number below the lowest accepted one, that
+version reads `readable` `false` with the fault `registry_version_too_old`, which is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then. An answer that is not an error
+is not proof that a row is unaltered; the runbook lists [what no read check
+shows](outbound-runbook.md#a-stored-pack-reads-as-damaged). See the [REST
+reference](user-manual/rest-api.md#outbound-packs) and the [runbook](outbound-runbook.md#a-stored-pack-reads-as-damaged).
+
 The comparison covers the bytes and digest of the versions this server ships, and nothing else.
 
 A pack whose bytes change under the same `version` is a different pack to the sender: a request
