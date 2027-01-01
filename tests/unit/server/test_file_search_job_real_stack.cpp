@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -173,6 +174,13 @@ public:
     std::int64_t epoch{0};
     /// What the creator may see at dispatch: an unfiltered set, or a restricted one.
     authz::VisibleSet visible{std::nullopt};
+    // ---- what a selector is resolved with ----
+    /// False: the caller's visibility cannot be read.
+    bool visibility_readable{true};
+    /// The global ManagementGroup:Write answer for the caller.
+    bool fleet_admin{true};
+    /// Management groups and their members; an id absent from it is a group with no members.
+    std::map<std::string, std::vector<std::string>> groups;
     /// The runner's audit sink answers this, and keeps every row it was given.
     bool audit_ok{true};
     std::vector<AuditEvent> audit_rows;
@@ -700,18 +708,41 @@ using yuzu::server::test::TestRouteSink;
 constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 
 /// `make_ports(runner, jobs, approvals)` plus the three selector ports, which the server binds over
-/// its own reads: here over this stack's registry and visible set, with a fleet administrator.
+/// its own reads: here over this stack's registry, groups and visible set.
 routes::Ports ports_for(Stack& fx, FileSearchJobRunner& runner) {
     namespace software_sync = yuzu::server::software_sync;
     routes::Ports ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
-    ports.caller_unfiltered = [&fx](const yuzu::server::auth::Session&) {
-        return std::optional<bool>{!fx.visible.has_value()};
+    ports.caller_unfiltered = [&fx](const yuzu::server::auth::Session&) -> std::optional<bool> {
+        if (!fx.visibility_readable)
+            return std::nullopt;
+        return !fx.visible.has_value();
     };
-    ports.fleet_admin = [](const yuzu::server::auth::Session&) { return std::optional<bool>{true}; };
-    ports.resolve = [&fx](const yuzu::server::auth::Session&,
+    ports.fleet_admin = [&fx](const yuzu::server::auth::Session&) {
+        return std::optional<bool>{fx.fleet_admin};
+    };
+    ports.resolve = [&fx](const yuzu::server::auth::Session& session,
                           const software_sync::Selector& selector) {
         software_sync::Expansion ex;
         ex.all_ids = [&fx] { return fx.registry.all_ids(); };
+        ex.group_members =
+            [&fx](const std::string& id) -> std::optional<std::vector<std::string>> {
+            const auto group = fx.groups.find(id);
+            return group == fx.groups.end() ? std::vector<std::string>{} : group->second;
+        };
+        // The dispatch's own scope ladder over this registry.
+        ex.scope_matches = [&fx, &session](const std::string& expression) {
+            auto ladder = yuzu::server::resolve_scope_targets(
+                expression, session.username, nullptr,
+                [&](const yuzu::scope::Expression& parsed) {
+                    return fx.registry.evaluate_scope(parsed, nullptr, nullptr, nullptr,
+                                                      session.username);
+                },
+                {});
+            software_sync::ScopeExpansion out;
+            out.parse_error = std::move(ladder.parse_error);
+            out.matched = std::move(ladder.matched);
+            return out;
+        };
         return software_sync::resolve_targets(selector, fx.visible, ex);
     };
     return ports;
@@ -1799,4 +1830,103 @@ TEST_CASE("scope job: an approval asked for on one surface is spent on the other
     const auto started = api.create(all_devices_body(from_mcp, "/etc"));
     REQUIRE(started->status == 202);
     CHECK(data_of(*started).at("status") == "started");
+}
+
+// ── a selector through the real resolver: who may name what, and what an empty set answers ──────
+
+TEST_CASE("scope job: all devices is a fleet administrator's, confirmed above 100, and holds the "
+          "devices connected then",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    for (int i = 0; i < 100; ++i)
+        add_agent(fx, "fleet-" + std::to_string(i));
+
+    SECTION("101 devices need confirm, and the job holds every one") {
+        const auto unconfirmed = api.create(all_devices_body());
+        CHECK(unconfirmed->status == 400);
+        CHECK(reason_of(*unconfirmed) == "confirmation_required");
+        CHECK(active_jobs(fx) == 0);
+
+        auto body = all_devices_body();
+        body["confirm"] = true;
+        const auto started = api.create(body);
+        REQUIRE(started->status == 202);
+        const std::string job = data_of(*started).at("job_id");
+        CHECK(fx.job(job).total == 101);
+        // A device that connects later is not in the job.
+        add_agent(fx, "late");
+        CHECK(fx.job(job).total == 101);
+    }
+    SECTION("without the global grant it is refused, confirmed or not") {
+        fx.fleet_admin = false;
+        auto body = all_devices_body();
+        body["confirm"] = true;
+        const auto refused = api.create(body);
+        CHECK(refused->status == 403);
+        CHECK(reason_of(*refused) == "fleet_wide_required");
+        CHECK(active_jobs(fx) == 0);
+        CHECK(api.route_audit ==
+              std::vector<std::pair<std::string, std::string>>{{"file_search_job.create", "denied"}});
+    }
+}
+
+TEST_CASE("scope job: an unknown group, an empty group and a group the caller cannot see answer "
+          "alike",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    add_agent(fx, "agent-2");
+    fx.visible = std::unordered_set<std::string>{"agent-2"};
+    fx.fleet_admin = false;
+    fx.groups["empty"] = {};
+    fx.groups["hidden"] = {"agent-1"};
+    fx.groups["mine"] = {"agent-1", "agent-2"};
+
+    const auto body_for_scope = [](const std::string& scope) {
+        return json{{"root", "/srv"}, {"pattern", "*.log"}, {"scope", scope}};
+    };
+    std::vector<json> answers;
+    for (const char* group : {"group:unknown", "group:empty", "group:hidden"}) {
+        const auto res = api.create(body_for_scope(group));
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "empty_targets");
+        answers.push_back(without_correlation_id(*res));
+    }
+    CHECK(answers[1] == answers[0]);
+    CHECK(answers[2] == answers[0]);
+    CHECK(active_jobs(fx) == 0);
+
+    // A group the caller partly sees holds only what the caller sees.
+    const auto started = api.create(body_for_scope("group:mine"));
+    REQUIRE(started->status == 202);
+    CHECK(fx.job(data_of(*started).at("job_id")).total == 1);
+}
+
+TEST_CASE("scope job: an expression is evaluated over the registry, and one that does not parse or "
+          "cannot be confined is refused",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    add_agent(fx, "agent-2");
+    const auto body_for_expression = [](const std::string& expression) {
+        return json{{"root", "/srv"}, {"pattern", "*.log"}, {"scope_expression", expression}};
+    };
+
+    const auto started = api.create(body_for_expression(R"(hostname == "agent-2.local")"));
+    REQUIRE(started->status == 202);
+    CHECK(fx.job(data_of(*started).at("job_id")).total == 1);
+
+    const auto bad = api.create(body_for_expression("hostname =="));
+    CHECK(bad->status == 400);
+    CHECK(reason_of(*bad) == "invalid_scope");
+
+    fx.visibility_readable = false;
+    const auto unreadable = api.create(body_for_expression(R"(hostname == "agent-2.local")"));
+    CHECK(unreadable->status == 503);
+    CHECK(reason_of(*unreadable) == "unavailable");
+    CHECK(active_jobs(fx) == 1); // only the first
 }
