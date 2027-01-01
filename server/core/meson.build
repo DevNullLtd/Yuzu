@@ -1025,6 +1025,8 @@ yuzu_server_core_lib = static_library(
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
+    'src/outbound_tunnel.cpp', # outbound REST engine: the CONNECT exchange with a forward proxy (OpenSSL)
+    'src/outbound_proxy.cpp', # outbound REST engine: the forward proxy setting (address, credential header, sign-in address rule; no caller)
     'src/outbound_tls.cpp', # outbound REST engine: TLS trust settings of a connection (OpenSSL; callers: the connection rules, the connection administration, the store, the transport)
     'src/outbound_client_identity.cpp', # outbound REST engine: our client certificate and its key file, built for one send (OpenSSL; callers: the transport, the sender, the token source, the credential test, the administration)
     'src/offload_target_store.cpp',
