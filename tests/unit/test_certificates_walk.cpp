@@ -667,6 +667,28 @@ TEST_CASE("walk plan: a planning the stop ended is one walk_budget note and no u
           std::vector<std::string>{"/", "/data"});
 }
 
+TEST_CASE("walk plan: a stop between two file-mount probes ends the planning", "[certificates_walk][plan]") {
+    yuzu::shared::MountTable table;
+    table.entries = {mount("/", "ext4", 1), mount("/data", "ext4", 2), mount("/srv", "ext4", 3)};
+    bool up = false; // the slice's deadline
+    std::vector<std::string> asked;
+    const auto v = cw::volumes_of_table(
+        table, fsr::Os::linux_os,
+        [&](const std::string& point) {
+            asked.push_back(point);
+            up = true; // it passes during this probe
+            return false;
+        },
+        [&up] { return up; });
+    CHECK(asked == std::vector<std::string>{"/"});
+    CHECK(v.units.empty());
+    const auto* note = note_named(v, "walk:mounts");
+    REQUIRE(note != nullptr);
+    CHECK(note->status.state == cd::CoverageState::partial);
+    CHECK(note->status.reason.view() == "walk_budget");
+    CHECK(v.unanswered == "deadline_exceeded");
+}
+
 TEST_CASE("walk plan: one step budget covers every rebuild of a walk", "[certificates_walk][plan]") {
     yuzu::shared::MountTable table;
     table.entries = {mount("/", "overlay", 1), mount("/etc/hosts", "ext4", 2)};

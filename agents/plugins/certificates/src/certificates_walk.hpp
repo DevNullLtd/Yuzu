@@ -251,10 +251,11 @@ using scan::without_volume;
 /// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
 /// asked about and stays in the table: its note and its prune are what keep the walk off it.
 ///
-/// `stop` (when set) ends the planning, and `steps` bounds the overlay judging of one slice's plan, every rebuild
-/// together: a stopped or over-budget plan is no plan, so the one note and no unit. A plan the stop ended is also a
-/// read that did not answer (`deadline_exceeded`: the stop turns true while a plan is built only by the slice's
-/// deadline), so a resumed disk slice asks again.
+/// `stop` (when set) ends the planning and is asked before each `is_file_mount` call too, so a plan not wholly probed
+/// is a stopped one; `steps` bounds the overlay judging of one slice's plan, every rebuild together. A stopped or
+/// over-budget plan is no plan, so the one note and no unit. A plan the stop ended is also a read that did not answer
+/// (`deadline_exceeded`: the stop turns true while a plan is built only by the slice's deadline), so a resumed disk
+/// slice asks again.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
                                                   const std::function<bool(const std::string& mount_point)>& is_file_mount = {},
                                                   const std::function<bool()>& stop = {},
@@ -269,13 +270,21 @@ using scan::without_volume;
             for (bool dropped = true; dropped;) {
                 dropped = false;
                 for (const fsr::Unit* tree : fsr::trees(*plan))
-                    if (asked.insert(tree->mount_point).second && is_file_mount(tree->mount_point)) {
-                        std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
-                            return e.mount_point == tree->mount_point &&
-                                   yuzu::shared::is_searchable_local_fstype(e.fstype);
-                        });
-                        dropped = true;
+                    if (asked.insert(tree->mount_point).second) {
+                        if (!budget.take(0)) // one stop poll before each probe
+                            break;
+                        if (is_file_mount(tree->mount_point)) {
+                            std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
+                                return e.mount_point == tree->mount_point &&
+                                       yuzu::shared::is_searchable_local_fstype(e.fstype);
+                            });
+                            dropped = true;
+                        }
                     }
+                if (budget.cut) { // a unit left unprobed can be a file mount
+                    plan.reset();
+                    break;
+                }
                 if (dropped)
                     plan = fsr::build_plan(kept, "/", os, budget);
             }
