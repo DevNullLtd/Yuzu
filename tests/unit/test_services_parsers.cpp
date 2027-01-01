@@ -1137,6 +1137,8 @@ TEST_CASE("services: a resolve list asks only about names systemd can be asked a
     // Left out, never refused: the rest of the list is still asked about.
     CHECK(systemd_resolve_units("getty@,getty@.service,@x,.service,MSSQL$X,a b,a:b,,ssh") ==
           Argv{"ssh.service"});
+    CHECK(systemd_resolve_units("docker.socket,logrotate.timer,php8.2-fpm") ==
+          Argv{"php8.2-fpm.service"}); // another unit type is not asked about
     CHECK(systemd_resolve_units("").empty());
     CHECK(systemd_resolve_units(std::string(247, 'a')).size() == 1); // 255 bytes with the suffix
     CHECK(systemd_resolve_units(std::string(248, 'a')).empty());

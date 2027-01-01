@@ -805,6 +805,17 @@ TEST_CASE("protection services: a systemd alias reads the state of its unit",
               .rows == Rows{{"sshd", "not_found"}});
 }
 
+TEST_CASE("protection services: a name with a unit type suffix is never completed with .service",
+          "[sync][protection][services]") {
+    const std::string text = "svc|a.socket.service|running|unrelated\n"
+                             "svc|b.service.service|running|unrelated\n"
+                             "svc|php8.2-fpm.service|running|FPM\n"
+                             "alias|b.service.service|b.service.service\n";
+    const std::vector<std::string> watched = {"a.socket", "b.service", "php8.2-fpm"};
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, watched).rows ==
+          Rows{{"a.socket", "not_found"}, {"b.service", "not_found"}, {"php8.2-fpm", "running"}});
+}
+
 TEST_CASE("protection services: an answer that cannot be trusted carries no rows",
           "[sync][protection][services]") {
     const auto read = [](ServiceListOs os, const std::string& text) {

@@ -383,9 +383,10 @@ enum class WinUnlisted {
 }
 
 /// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
-/// reaches argv only if is_safe_service_name accepts it; `.service` is appended when absent. A
-/// name systemd cannot be asked about (a template, a leading '@', nothing before `.service`, over
-/// its 255-byte limit) is left out rather than refused, and so is every name past kMaxResolveUnits.
+/// reaches argv only if is_safe_service_name accepts it; it stands for the unit
+/// protection_systemd_unit gives. A name systemd cannot be asked about (a unit of another type, a
+/// template, a leading '@', nothing before `.service`, over its 255-byte limit) is left out rather
+/// than refused, and so is every name past kMaxResolveUnits.
 [[nodiscard]] inline std::vector<std::string> systemd_resolve_units(std::string_view resolve) {
     std::vector<std::string> units;
     for (const std::string_view name : split_resolve(resolve)) {
@@ -393,11 +394,9 @@ enum class WinUnlisted {
             break;
         if (!is_safe_service_name(name))
             continue;
-        std::string unit{name};
-        if (!unit.ends_with(".service"))
-            unit += ".service";
-        if (unit != ".service" && unit.front() != '@' && !unit.ends_with("@.service") &&
-            unit.size() <= 255)
+        std::string unit = yuzu::shared::protection_systemd_unit(name);
+        if (unit.ends_with(".service") && unit != ".service" && unit.front() != '@' &&
+            !unit.ends_with("@.service") && unit.size() <= 255)
             units.push_back(std::move(unit));
     }
     return units;

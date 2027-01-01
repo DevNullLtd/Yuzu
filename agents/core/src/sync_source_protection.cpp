@@ -273,12 +273,12 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     };
     for (const std::string& name : watched) {
-        const std::string unit = name + ".service";
-        // The systemd units that answer to a watched name: itself, the service of that name, and
-        // the unit either of the two is an alias of.
-        std::vector<std::string_view> units{name, unit};
+        const std::string unit = schema::protection_systemd_unit(name);
+        // The systemd units that answer to a watched name: the unit it stands for, and the unit
+        // that one is an alias of.
+        std::vector<std::string_view> units{unit};
         for (const auto& [alias_name, of] : aliases)
-            if (alias_name == name || alias_name == unit)
+            if (alias_name == unit)
                 units.push_back(of);
         std::string_view state = "not_found";
         for (const Listed& l : listed) {

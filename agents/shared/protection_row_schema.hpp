@@ -30,6 +30,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <string>
 #include <string_view>
 
 namespace yuzu::shared {
@@ -157,6 +159,19 @@ namespace protection_detail {
             std::string_view{" ._@:$-"}.find(c) == std::string_view::npos)
             return false;
     return true;
+}
+
+/// The one systemd unit a watched name stands for: the name itself when it ends in a unit type
+/// suffix (`ssh.service`, `docker.socket`), else the name plus `.service`. The services plugin asks
+/// `systemctl show` about it and the collector matches the listed rows against it, so `a.socket`
+/// never reads the state of a unit `a.socket.service`.
+[[nodiscard]] inline std::string protection_systemd_unit(std::string_view name) {
+    for (const std::string_view suffix :
+         {".service", ".socket", ".target", ".timer", ".path", ".mount", ".automount", ".swap",
+          ".slice", ".scope", ".device"})
+        if (name.ends_with(suffix))
+            return std::string{name};
+    return std::string{name} + ".service";
 }
 
 /// A section's reason: `-` (none) or 1 to 64 bytes of `[A-Za-z0-9_.:=,-]`, the grammar of
