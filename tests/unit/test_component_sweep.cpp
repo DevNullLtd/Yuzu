@@ -1105,12 +1105,12 @@ TEST_CASE("sweep pass: a Java folder's row quota continues across the cut a slic
     }
 }
 
-// On-demand actions: the slice's deadline passes while the second file is being opened, so its reads are refused. That
-// slice keeps nothing of it, and the next one reads it again. The two Java archives share a folder whose quota is two.
+// The slice's deadline passes while the second file is being opened, so its reads are refused. That slice keeps nothing
+// of it, and the next one reads it again. The two Java archives share a folder whose on-demand quota is two.
 TEST_CASE("pass: a file whose read ran past the slice's deadline is read again by the next slice",
           "[runtime][component_sweep][components][pass_rows]") {
     struct Late {
-        std::size_t kind;
+        std::size_t kind; // the on-demand action of that kind; kKinds = `sweep` over the Java archives
         std::string first, first_bytes, late, late_bytes; // paths in walk order
         std::string late_row;                             // how the late file's row begins, read in full
     };
@@ -1123,6 +1123,9 @@ TEST_CASE("pass: a file whose read ran past the slice's deadline is read again b
         {kNode, "/r/node_modules/express/package.json", kPkgJson, "/r/node_modules/zed/package.json",
          R"({"name":"zed","version":"2.5"})", "comp|node|zed|2.5|package_json|"},
         {kNative, "/r/liba.so.1", "x", "/r/libz.so.1", "x", "comp|native|"},
+        {kKinds, "/r/app/a-1.0.jar", jar(), "/r/app/b.jar",
+         build_zip({stored("META-INF/MANIFEST.MF", "Implementation-Version: 2.5\n")}).bytes,
+         "comp|java|b|2.5|manifest|"},
     };
     for (const auto& c : cases) {
         INFO(c.late);
@@ -1134,7 +1137,7 @@ TEST_CASE("pass: a file whose read ran past the slice's deadline is read again b
         CursorKey key{};
         key.fill(0x44);
         const PlanHash plan{};
-        std::vector<Answer> slices;
+        std::vector<std::vector<std::string>> slices; // each slice's lines
         std::string token;
         do {
             PassContext pass;
@@ -1160,20 +1163,30 @@ TEST_CASE("pass: a file whose read ran past the slice's deadline is read again b
             if (c.kind == kJava)
                 lim.max_rows_per_anchor = 2;
             lim.pass = &pass;
-            slices.push_back(
-                c.kind == kJava     ? answer_scan("linux", t, make_fs, lim)
-                : c.kind == kPython ? answer_python("linux", t, make_fs, pruned, lim)
-                : c.kind == kNode   ? answer_node("linux", t, make_fs, pruned, lim)
-                                    : answer_native("linux", t, make_fs, lim, readers().native, readers().parse));
+            if (c.kind == kKinds) {
+                SweepLimits sweep_lim;
+                sweep_lim.pass = &pass;
+                const std::vector<std::string> order;
+                slices.push_back(answer_sweep("linux", {true, false, false, false}, targets_of({{{"/r"}, {}, {}, {}}}),
+                                              order, make_fs, readers(), pruned, sweep_lim)
+                                     .lines);
+            } else {
+                slices.push_back(
+                    (c.kind == kJava     ? answer_scan("linux", t, make_fs, lim)
+                     : c.kind == kPython ? answer_python("linux", t, make_fs, pruned, lim)
+                     : c.kind == kNode   ? answer_node("linux", t, make_fs, pruned, lim)
+                                         : answer_native("linux", t, make_fs, lim, readers().native, readers().parse))
+                        .lines);
+            }
             token.clear();
-            for (const auto& l : slices.back().lines)
+            for (const auto& l : slices.back())
                 if (l.starts_with("cursor|"))
                     token = l.substr(7);
         } while (!token.empty() && slices.size() < 3);
 
         const auto lines_with = [&slices](std::size_t n, std::string_view prefix) {
             std::vector<std::string> v;
-            for (const auto& l : slices[n].lines)
+            for (const auto& l : slices[n])
                 if (l.starts_with(prefix))
                     v.push_back(l);
             return v;
