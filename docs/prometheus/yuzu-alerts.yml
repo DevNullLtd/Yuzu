@@ -9471,9 +9471,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 58 ordinary step-up routes, and also lets SAML sessions through
+      # on the 59 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 58, and the central
+      # 503 still apply; approve and reject are two of the 59, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9487,17 +9487,37 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 58 ordinary
+            so the stale-proof requirement is disabled on the 59 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 58:
+            and are recorded. Approval approve and reject are two of the 59:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
             their own windows. This is a recovery lever, not a
             steady state: restore the window (default 300) and restart once
             the reason it was set is resolved.
+      # #8307. The gauge is per replica and is not published under
+      # --auth-mode=sso-only, where the known-device lane is off by design.
+      - alert: YuzuAuthDeviceKeyNotReady
+        expr: |
+          yuzu_auth_device_key_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Known-device sign-in lane is off on {{ $labels.instance }}"
+          description: >-
+            This replica could not load the known-device cookie key at start, so
+            it sets and honours no known-device cookie, and a login flood can
+            refuse returning browsers as well as new ones. The server log line
+            "known-device cookie key could not be loaded" names the reason. The
+            key is loaded only at process start. A store outage at start clears
+            once the process is started again with the store healthy; an
+            unreadable key row does not, and has to be deleted first
+            (docs/ops-runbooks/auth-db-recovery.md).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#the-known-device-cookie-key"
 
   - name: yuzu-ota
     # Agent OTA pull bounds (#913 per-peer admission, #911 deadlines, #416
@@ -11203,6 +11223,35 @@ groups:
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
+
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old
         # requests and dedup tombstones are then not removed or deleted until a pass succeeds;
@@ -11288,3 +11337,28 @@ groups:
             nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundStoredPackMismatch
+        # On one server, the database has no stored version equal to the server's copy of at least
+        # one shipped pack: the row of that name and version holds other bytes, or the server's
+        # bytes are stored under another entry. The gauge is set once, when that server starts, so
+        # it clears only on a restart that finds none. Each replica is read on its own, so the
+        # alert names the replica that still holds the value. The stored row changes no send: the
+        # sender, the connection checks and the replay preview use the server's copy. A pack whose
+        # bytes changed does end the requests to be sent for it (`pack_changed`). The server log names
+        # each pack, its version and both digests.
+        expr: |
+          max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
+          description: >-
+            On {{ $labels.instance }}, shipped outbound packs with no stored version equal to the
+            server's copy, as found when it started: {{ $value | printf "%.0f" }}. The stored row
+            changes no send. A pack with changed bytes ends the requests still to be sent for it
+            (`pack_changed`), so let those requests finish before installing a build that changes a pack.
+            The server log names each pack, its version and both digests; the runbook says what to
+            do. The value clears when that server restarts and finds none.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

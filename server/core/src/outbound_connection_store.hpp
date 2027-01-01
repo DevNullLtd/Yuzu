@@ -2,8 +2,8 @@
 
 /// @file outbound_connection_store.hpp
 /// The Postgres store of outbound connections (PR 1.3): schema `outbound_connection_store`, tables
-/// `connection`, `connection_definition` and `connection_oauth`. It follows the server store
-/// contract (ADR-0012) and the secrets rules of ADR-0010; its own decisions are in
+/// `connection`, `connection_definition`, `connection_oauth` and `connection_tls`. It follows the
+/// server store contract (ADR-0012) and the secrets rules of ADR-0010; its own decisions are in
 /// docs/adr/0077-outbound-connection-store.md.
 ///
 /// Token endpoint: table `connection_oauth` has one row for a connection of scheme
@@ -12,13 +12,23 @@
 /// snapshot; a connection whose scheme and row disagree is a database error, never a connection
 /// without an endpoint.
 ///
+/// TLS trust settings: table `connection_tls` has one row for a connection that has settings
+/// (ConnectionSpec::tls) and none for any other. The store writes it in the transaction that writes
+/// the connection and reads it in the same statement as the connection. A row that is not in the
+/// canonical form the store writes (outbound_tls.hpp) is a database error, never a connection
+/// without settings. The settings are public data: nothing in the row is a secret. A client
+/// certificate and the NAME of its key file are in the row; the key itself never is.
+///
 /// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
 /// database error as an error, never as "not found" or an empty list (ADR-0036).
 ///
 /// Credential: column `connection.credential` holds a SecretCodec envelope, or NULL exactly when
 /// auth_scheme is `none` (a CHECK). The sealed plaintext carries the destination it was stored for
 /// (host, port, path prefix, scheme name, key header name; for oauth2_client_credentials also the
-/// token host, token port and token path), so a sender can refuse a row that no longer matches it.
+/// token host, token port and token path; and, when the connection's CA bundle or pins are set, the
+/// digest of them), so a sender can refuse a row that no longer matches it. A row whose CA bundle
+/// or pins were added, removed or altered since the credential was sealed does not match. The
+/// version floor is not sealed.
 /// open_credential (the sender's call, PR 1.6) opens it for one send and refuses on a mismatch; the
 /// pause flag and the allowed list are stored data that the sender checks itself, on the one
 /// snapshot it passes in.
@@ -145,10 +155,11 @@ public:
     /// Replace everything but the slug and the pause flag. `revision` is the one the caller read:
     /// `Changed` when another update has committed since. With a scheme other than none, an
     /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
-    /// scheme, key header and (for oauth2_client_credentials) token host, token port and token
-    /// path are unchanged (CredentialRequired otherwise), and, for that scheme, when the client
-    /// authentication does not move from `form` to `basic` (`form` takes any visible ASCII, and
-    /// `basic` takes unreserved characters only). Scheme none drops it.
+    /// scheme, key header, the CA bundle and the pins (compared with the stored ones under the row
+    /// lock; the version floor is not) and (for oauth2_client_credentials) token host, token port
+    /// and token path are unchanged (CredentialRequired otherwise), and, for that scheme, when the
+    /// client authentication does not move from `form` to `basic` (`form` takes any visible ASCII,
+    /// and `basic` takes unreserved characters only). Scheme none drops it.
     ///
     /// A staged next credential is kept exactly when the stored credential is kept. Otherwise it is
     /// dropped, `next_revision` moves, and the result says so (`staged_dropped`).

@@ -7,6 +7,7 @@
 
 #include <yuzu/agent/open_descriptor_hash.hpp>
 
+#include "open_descriptor_hash_internal.hpp"
 #include "open_descriptor_hash_seam.hpp"
 #include "bounded_run.hpp"
 
@@ -119,15 +120,8 @@ std::atomic<std::uint64_t> g_next_action_token{1};
 /// asked inside the flow, after the data open and its checks and before the first read.
 [[nodiscard]] DescriptorHashRead run_pinned(const sh::DescriptorHashSource& source, const DescriptorHashRequest& request,
                                             std::chrono::steady_clock::time_point stop_at) {
-    g_action_cache.adopt(request.action_token);
     const std::uint64_t token = request.action_token;
-    const sh::DescriptorHashCache cache{
-        .lookup = [token](const sh::PosixFileFacts& data) {
-            return g_action_cache.lookup(token, sh::descriptor_identity_key(data));
-        },
-        .remember = [token](const sh::PosixFileFacts& data, const std::string& hex) {
-            g_action_cache.remember(token, sh::descriptor_identity_key(data), hex);
-        }};
+    const sh::DescriptorHashCache cache = detail::action_cache_hooks(token);
     const sh::StableHash hashed =
         sh::hash_pinned_descriptor(source, request.start_token, request.descriptor, request.expected_object_id,
                                    request.max_bytes, stop_at, token != 0 ? &cache : nullptr,
@@ -515,6 +509,57 @@ constexpr std::size_t kMaxNameUnits = 32768;
         return refusal(sh::identity_change_first(reopened.outcome, request.expected_object_id),
                        static_cast<int>(reopened.win32));
     const HANDLE own = reopened.file.get();
+    return detail::hash_own_file_handle(own, request, stop_at);
+}
+
+#else
+
+/// The worker's body on a platform with no leg: a refusal with its own cause, never an empty success.
+[[nodiscard]] DescriptorHashRead hash_descriptor_os([[maybe_unused]] const DescriptorHashRequest& request,
+                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at,
+                                                    [[maybe_unused]] bool dataless_guard_failed) {
+    return refusal(sh::DescriptorHashOutcome::unsupported);
+}
+
+#endif
+
+// The driver is instantiated here so every byte the detached thread runs is agent-core text. The worker owns the
+// request and the body; nothing of the caller's frame is touched after the call returns.
+DescriptorHashRead run(SingleFlightSlot& slot, std::chrono::steady_clock::time_point started,
+                       std::chrono::milliseconds deadline, DescriptorHashRequest request, DescriptorHashBody body) {
+    // At most the longest deadline: the sum below cannot overflow the clock, whatever the caller passed.
+    deadline = std::clamp(deadline, std::chrono::milliseconds{0}, kDescriptorHashDeadlineCeiling);
+    request.max_bytes = (std::min)(request.max_bytes, kDescriptorHashByteCeiling);
+    const auto stop_at = started + deadline;
+    return bounded_run::run_bounded_read<DescriptorHashRead>(
+        slot, deadline, "descriptor_hash",
+        [request, stop_at, owned = std::move(body)] { return owned(request, stop_at); });
+}
+
+} // namespace
+
+namespace detail {
+
+DescriptorHashRead run_on_descriptor_hash_slot(std::chrono::steady_clock::time_point started,
+                                               std::chrono::milliseconds deadline,
+                                               const DescriptorHashRequest& request,
+                                               DescriptorHashBody body) {
+    return run(g_descriptor_hash_slot, started, deadline, request, std::move(body));
+}
+
+sh::DescriptorHashCache action_cache_hooks(std::uint64_t token) {
+    g_action_cache.adopt(token);
+    return {.lookup = [token](const sh::PosixFileFacts& data) {
+                return g_action_cache.lookup(token, sh::descriptor_identity_key(data));
+            },
+            .remember = [token](const sh::PosixFileFacts& data, const std::string& hex) {
+                g_action_cache.remember(token, sh::descriptor_identity_key(data), hex);
+            }};
+}
+
+#if defined(_WIN32)
+DescriptorHashRead hash_own_file_handle(HANDLE own, const DescriptorHashRequest& request,
+                                        std::chrono::steady_clock::time_point stop_at) {
     if (auto refused = refuse_own_handle(own, request.expected_object_id, request.expected_object_dev))
         return *refused;
 
@@ -543,32 +588,9 @@ constexpr std::size_t kMaxNameUnits = 32768;
     }
     return out;
 }
-
-#else
-
-/// The worker's body on a platform with no leg: a refusal with its own cause, never an empty success.
-[[nodiscard]] DescriptorHashRead hash_descriptor_os([[maybe_unused]] const DescriptorHashRequest& request,
-                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at,
-                                                    [[maybe_unused]] bool dataless_guard_failed) {
-    return refusal(sh::DescriptorHashOutcome::unsupported);
-}
-
 #endif
 
-// The driver is instantiated here so every byte the detached thread runs is agent-core text. The worker owns the
-// request and the body; nothing of the caller's frame is touched after the call returns.
-DescriptorHashRead run(SingleFlightSlot& slot, std::chrono::steady_clock::time_point started,
-                       std::chrono::milliseconds deadline, DescriptorHashRequest request, DescriptorHashBody body) {
-    // At most the longest deadline: the sum below cannot overflow the clock, whatever the caller passed.
-    deadline = std::clamp(deadline, std::chrono::milliseconds{0}, kDescriptorHashDeadlineCeiling);
-    request.max_bytes = (std::min)(request.max_bytes, kDescriptorHashByteCeiling);
-    const auto stop_at = started + deadline;
-    return bounded_run::run_bounded_read<DescriptorHashRead>(
-        slot, deadline, "descriptor_hash",
-        [request, stop_at, owned = std::move(body)] { return owned(request, stop_at); });
-}
-
-} // namespace
+} // namespace detail
 
 DescriptorHashRead hash_open_descriptor(const DescriptorHashRequest& request, std::chrono::milliseconds deadline) {
     // Read here, before the driver and its slot wait, so the deadline counts that wait.

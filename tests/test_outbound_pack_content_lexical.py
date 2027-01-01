@@ -3,7 +3,7 @@
 
 Scope: every `content/packs/servicenow-*.json`. The build parses a pack with the strict parser and
 the definition validator (`T-PACK every shipped pack parses`), so this gate does not repeat that.
-It pins six facts about the pack's bytes that the parser either does not check or that a later
+It pins seven facts about the pack's bytes that the parser either does not check or that a later
 edit could change without a test noticing. It is lexical: a floor under the unit tests, not a
 proof.
 
@@ -26,9 +26,13 @@ proof.
      holds a `$request_id` key is exactly `{"$request_id": true}`. The parser refuses a misplaced
      one too; this check names it first and keeps it from rotting.
   6. 403 and 404 stay ambiguous: in every definition, at least one rule covers each of the two
-     statuses and every rule that covers one names outcome `ambiguous`. A record may have been
+     statuses with no `pointer` and no `when` (a rule that has either can fail to match) and every
+     rule that covers one names outcome `ambiguous`. A record may have been
      created before the vendor answered either; changing this needs an owner decision, not a
      routine edit.
+  7. registry version: the file states 6, unless a definition uses `when` or a `first_element`
+     extraction, which need 7. The number is part of the pack's digest, so raising it for nothing
+     ends every queued request of the pack.
 
 The self-test mutates synthetic in-memory inputs only, so each check is shown to fire and cannot
 rot; the live tests run the checks over the tree this file sits in.
@@ -208,8 +212,8 @@ def check6(obj):
         rules = rules if isinstance(rules, list) else []
         for status in AMBIGUOUS_STATUSES:
             covering = [r for r in rules if isinstance(r, dict) and _covers(r, status)]
-            if not covering:
-                faults.append(f"{name}: no rule covers status {status}; it must be ambiguous "
+            if not any("pointer" not in r and "when" not in r for r in covering):
+                faults.append(f"{name}: no unconditional rule covers status {status}; it must be ambiguous "
                               "(a change needs an owner decision)")
             for r in covering:
                 if r.get("outcome") != "ambiguous":
@@ -225,11 +229,30 @@ def _covers(rule, status):
     return ok and lo <= status <= hi
 
 
-CHECKS = (1, 2, 3, 4, 5, 6)
+LOWEST_REGISTRY_VERSION = 6
+CONDITIONS_REGISTRY_VERSION = 7
+
+
+def check7(obj):
+    """A stated registry version that is not the lowest one that has what the pack uses."""
+    if not isinstance(obj, dict):
+        return ["the pack is not an object"]
+    defs = obj.get("definitions")
+    parts = [p for d in (defs if isinstance(defs, list) else []) if isinstance(d, dict)
+             for key in ("rules", "extraction") if isinstance(d.get(key), list)
+             for p in d[key] if isinstance(p, dict)]
+    uses = any("when" in p or p.get("source") == "first_element" for p in parts)
+    want = CONDITIONS_REGISTRY_VERSION if uses else LOWEST_REGISTRY_VERSION
+    got = obj.get("registry_version")
+    return [] if got == want else [f"registry_version is {got!r}, not {want}: another number "
+                                   "changes the pack's digest and ends its queued requests"]
+
+
+CHECKS = (1, 2, 3, 4, 5, 6, 7)
 
 
 def check_all(text):
-    """{check number: faults} for one pack file's text; checks 2 to 6 need a parse."""
+    """{check number: faults} for one pack file's text; checks 2 to 7 need a parse."""
     out = {1: check1(text)}
     obj, err = parse_pack(text)
     if err is None:
@@ -238,6 +261,7 @@ def check_all(text):
         out[4] = check4(obj)
         out[5] = check5(obj)
         out[6] = check6(obj)
+        out[7] = check7(obj)
     return out
 
 
@@ -386,8 +410,23 @@ class SelfTest(unittest.TestCase):
         split = ('{"status_lo": 403, "status_hi": 403, "outcome": "ambiguous"}, '
                  '{"status_lo": 404, "status_hi": 404, "outcome": "ambiguous"}')
         self.assertNotIn(6, self.faults(GOOD.replace(both, split)))
+        # A rule with a pointer or conditions may not match, so it is no cover by itself.
+        for extra in ('"pointer": "/x"', '"when": [{"pointer": "/x", "op": "eq", "value": 1}]'):
+            conditional = both.replace('"outcome"', extra + ', "outcome"')
+            self.assertIn(6, self.faults(GOOD.replace(both, conditional)), extra)
+            self.assertNotIn(6, self.faults(GOOD.replace(both, conditional + ", " + both)), extra)
         # A boolean is not a status.
         self.assertIn(6, self.faults(GOOD.replace('"status_lo": 403', '"status_lo": true')))
+
+    def test_check7_registry_version(self):
+        seven = GOOD.replace('"registry_version": 6', '"registry_version": 7')
+        self.assertIn(7, self.faults(seven))
+        self.assertIn(7, self.faults(GOOD.replace('  "registry_version": 6,\n', "")))
+        for old, new in (
+                ('"status_hi": 201,', '"status_hi": 201, "when": [],'),
+                ('"rules": [', '"extraction": [{"name": "r", "source": "first_element"}], "rules": [')):
+            self.assertIn(7, self.faults(GOOD.replace(old, new)), new)
+            self.assertNotIn(7, self.faults(seven.replace(old, new)), new)
 
     def test_a_check_that_cannot_run_is_missing_not_clean(self):
         self.assertEqual({1}, set(check_all("{")))

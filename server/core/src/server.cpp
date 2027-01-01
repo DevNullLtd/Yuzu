@@ -370,16 +370,20 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_client_identity.hpp" // the client key source of the outbound connections
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
+#include "outbound_pack_routes.hpp" // /api/v1/outbound/packs
+#include "outbound_pack_store.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
+#include "outbound_submit_batch.hpp" // many submits in one call (REST and MCP)
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -758,9 +762,10 @@ public:
           api_rate_limiter_(cfg_.rate_limit), login_rate_limiter_(cfg_.login_rate_limit),
           reserved_api_rate_limiter_(cfg_.rate_limit, client_key::kReservedMaxBuckets),
           reserved_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets),
+          device_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets),
           principal_quota_(PrincipalQuotaConfig{.max_concurrency = cfg_.principal_max_concurrency,
-                                                 .rate_per_second = cfg_.principal_rate_limit,
-                                                 .burst = 2.0 * cfg_.principal_rate_limit}) {
+                                                .rate_per_second = cfg_.principal_rate_limit,
+                                                .burst = 2.0 * cfg_.principal_rate_limit}) {
         // Register metric descriptions
         metrics_.describe("yuzu_agents_connected", "Number of currently connected agents", "gauge");
         metrics_.describe("yuzu_server_software_lifecycle_store_read_degrade_total",
@@ -1234,6 +1239,22 @@ public:
                                            "global_full"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
+        metrics_.describe("yuzu_auth_device_lane_total",
+                          "Known-device outcomes (label result): counted when the ordinary lane "
+                          "refused a login carrying a valid known-device cookie; store_error also "
+                          "counts an account read failure for a cookie-bucket admission",
+                          "counter");
+        for (const char* result :
+             {"admitted", "lane_full", "account_busy", "rate_limited", "mismatch", "store_error"})
+            metrics_.counter("yuzu_auth_device_lane_total", {{"result", result}});
+        metrics_.describe("yuzu_auth_device_lane_size",
+                          "Slots of the known-device password-hash lane, outside the cap: "
+                          "min(4, max(1, cap/8))",
+                          "gauge");
+        metrics_.describe("yuzu_auth_device_key_ready",
+                          "1 when the known-device cookie key is loaded on this replica; 0 when "
+                          "it could not be loaded; absent under --auth-mode=sso-only",
+                          "gauge");
         metrics_.describe("yuzu_auth_client_key_degraded_total",
                           "Login-bucket requests whose client key is not a plain resolved client "
                           "address (label reason: untrusted_source = a proxy is configured and "
@@ -1247,14 +1268,17 @@ public:
         for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer",
                                    "no_claim_reserved_peer"})
             metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
-        metrics_.describe("yuzu_rate_limiter_overflow_total",
-                          "Requests from a NEW key that arrived while a per-address rate limiter "
-                          "held its maximum number of keys, so they shared ONE overflow bucket "
-                          "(label limiter: login or api, and login_reserved or api_reserved "
-                          "for the reserved-source instances). A sustained rate means a many-address "
-                          "flood on this replica. Never labelled by the key",
-                          "counter");
-        for (const char* limiter : {"login", "api", "login_reserved", "api_reserved"})
+        metrics_.describe(
+            "yuzu_rate_limiter_overflow_total",
+            "Requests from a NEW key that arrived while a per-address rate limiter "
+            "held its maximum number of keys, so they shared ONE overflow bucket "
+            "(label limiter: login or api, and login_reserved or api_reserved "
+            "for the reserved-source instances, login_device for known-device logins). "
+            "A sustained rate means a many-address "
+            "flood on this replica. Never labelled by the key",
+            "counter");
+        for (const char* limiter :
+             {"login", "api", "login_reserved", "api_reserved", "login_device"})
             metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep; "
@@ -3837,7 +3861,8 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
                           "Bearer-token creates refused because the calling token may not carry "
-                          "SSO administrator authority and the requested token could.",
+                          "SSO administrator authority and the requested token could (with the "
+                          "authority switched off, any oidc: token with no scope or MCP tier).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -9716,11 +9741,34 @@ public:
             }
         }
 
+        // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
+        // refused when the store cannot open or a pack cannot be recorded. A stored version with
+        // other contents is logged and counted, and the start goes on: nothing sends from this
+        // store, the sender uses the catalogue loaded above.
+        if (pg_pool_ && !startup_failed_) {
+            outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+            if (!outbound_pack_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: outbound pack store migration/open failed");
+                startup_failed_ = true;
+            } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                       yuzu::kFullVersionString, metrics_)) {
+                spdlog::error(
+                    "[PG] Refusing to start: a shipped outbound pack could not be recorded");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
         // (migrates `outbound_connection_store` and registers connection.credential and
         // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
+            // The client keys live in a folder of their own inside the CA folder, so a connection
+            // can name none of the CA or encryption keys beside it. One source serves the routes,
+            // the sender and the credential test.
+            outbound_client_identities_ = std::make_unique<outbound::FileClientIdentitySource>(
+                (cfg_.ca_dir.empty() ? auth::default_cert_dir() : cfg_.ca_dir) /
+                std::string{outbound::kClientKeyFolder});
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
                 *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
@@ -9812,7 +9860,8 @@ public:
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
-                                    }});
+                                    },
+                                .client_identities = outbound_client_identities_.get()});
                     }
                 }
             }
@@ -9962,6 +10011,7 @@ public:
                     {},
                     {},
                     &metrics_};
+                sender_deps.client_identities = outbound_client_identities_.get();
                 // Keep a handle on the sender's own breaker for the health read; no second
                 // breaker is made.
                 outbound_circuit_ = sender_deps.circuit;
@@ -12110,7 +12160,9 @@ public:
                       std::pair<const char*, RateLimiter*>{"login_reserved",
                                                            &reserved_login_rate_limiter_},
                       std::pair<const char*, RateLimiter*>{"api_reserved",
-                                                           &reserved_api_rate_limiter_}}) {
+                                                           &reserved_api_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"login_device",
+                                                           &device_login_rate_limiter_}}) {
                     try {
                         lim->purge_stale();
                         const auto over = lim->take_overflow_count();
@@ -14732,6 +14784,9 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
+        // Borrows the pool only; its other readers are the health routes and the pack reads (REST
+        // and MCP), whose listener is joined.
+        outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
         // those three, per the exact ordering discipline the RuntimeConfigStore comment
@@ -18546,10 +18601,15 @@ private:
             metrics_.gauge("yuzu_auth_pbkdf2_budget_break_glass_lane")
                 .set(static_cast<double>(sz.break_glass_lane));
             metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak").set(0.0);
-            spdlog::info("login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
-                         "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}",
-                         pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
-                         sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
+            metrics_.gauge("yuzu_auth_device_lane_size").set(static_cast<double>(sz.device_lane));
+            spdlog::info(
+                "login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
+                "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}, "
+                "known-device lane {}",
+                pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
+                sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap, sz.device_lane);
+            // #8307: before any listener binds, so the key never changes under a request.
+            auth_routes_->load_device_cookie_key();
             if (sz.small_pool || sz.pool_crowded) {
                 spdlog::warn("login concurrency limits are reduced by the small HTTP worker pool "
                              "({} workers): hashing cap {}, break-glass lane {} "
@@ -18593,10 +18653,11 @@ private:
         web_server_->set_pre_routing_handler([this](const httplib::Request& req,
                                                     httplib::Response& res)
                                                  -> httplib::Server::HandlerResponse {
-            // #10879: the two ordinary limiters and the two only reserved sources use.
-            const client_key::LimiterSet rate_limiters{login_rate_limiter_, api_rate_limiter_,
-                                                       reserved_login_rate_limiter_,
-                                                       reserved_api_rate_limiter_};
+            // The two ordinary limiters, the two only reserved sources use (#10879), and the
+            // known-device cookie's (#8307).
+            const client_key::LimiterSet rate_limiters{
+                login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,
+                reserved_api_rate_limiter_, device_login_rate_limiter_};
             // Per-principal quota (PR 4.4) — defensive reset at the TOP of
             // pre-routing. httplib's worker-thread affinity means a QuotaSlot
             // stashed in tls_quota_slot() on this thread by a PRIOR request is
@@ -19154,13 +19215,19 @@ private:
             // on who a client is); the API bucket is the TCP peer.
             // ONE function (client_key_http.hpp) decides the key and, for a reserved source
             // (#10879), the reserved limiter instance, so the unit tests exercise exactly this.
-            const auto admission =
-                client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);
+            // #8307: a verified known-device cookie (HMAC only, no database) gives a password
+            // login the account's own bucket when the source's bucket refuses.
+            const auto device_key =
+                auth_routes_ ? auth_routes_->device_cookie_limiter_key(req) : std::string{};
+            const auto admission = client_key::admit_rate_limit(rate_limiters, req, is_login,
+                                                                client_key_cfg_, device_key);
             client_key::count_degraded(metrics_, admission.key.note);
             if (!admission.admitted) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
+            // Set for every request that reaches a route, so no earlier one's answer survives.
+            AuthRoutes::note_device_only_admission(admission.device_only);
 
             // Pre-auth request-body cap (R3, call site 2 of
             // `enforce_pre_auth_body_cap` — see that lambda's header
@@ -20324,6 +20391,7 @@ private:
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
                              .outbound_connection_store = outbound_connection_store_.get(),
+                             .outbound_pack_store = outbound_pack_store_.get(),
                              .outbound_request_store = outbound_request_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
@@ -24445,6 +24513,31 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // The pack store's two reads: one pair of closures for the REST routes and the MCP tools,
+        // so the two cannot disagree. The store is read at call time and a store that did not
+        // open answers StoreUnavailable; stop() resets it after the web listener is joined.
+        const outbound::PackReads outbound_pack_reads{
+            .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->list();
+            },
+            .get = [this](std::int64_t id)
+                -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->get(id);
+            }};
+
+        // OutboundPackRoutes - /api/v1/outbound/packs: the stored versions of request packs.
+        // perm_fn gates the OutboundPack securable (seeded to Administrator only, Read floored
+        // under RBAC off). The MCP twins read the same closures (ToolDeps::outbound_pack_reads).
+        outbound_pack_routes_ = std::make_unique<OutboundPackRoutes>();
+        outbound_pack_routes_->register_routes(
+            *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                                   .perm_fn = perm_fn,
+                                                   .reads = outbound_pack_reads});
+
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
         // off); there is no second administrator gate. The MCP reads are wired to the SAME store
@@ -24461,7 +24554,31 @@ private:
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
                 .health_fn = outbound_health_fn,
-                .trial = outbound_credential_trial_.get()});
+                .trial = outbound_credential_trial_.get(),
+                .client_identities = outbound_client_identities_.get()});
+
+        // The batch runner over the enqueue service, for the REST route and the MCP tool. The service
+        // is read once per call; stop() resets it only after the web server has stopped.
+        const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+            [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+                   const outbound::BatchCaller& caller) {
+                outbound::BatchPorts ports;
+                if (auto* service = outbound_enqueue_service_.get()) {
+                    ports.submit = [service](const outbound::SubmitRequest& request) {
+                        return service->submit(request);
+                    };
+                    ports.audit = [service](const outbound::SubmitAuditRow& row) {
+                        return service->write_batch_row(row);
+                    };
+                    ports.now = [] { return std::chrono::steady_clock::now(); };
+                    // stop() waits a bounded time for the web workers, so a batch ends after the
+                    // item in hand.
+                    ports.stopping = [this] {
+                        return stop_requested_.load(std::memory_order_acquire);
+                    };
+                }
+                return outbound::run_batch(batch, ttl, caller, ports);
+            };
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
         // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
@@ -24487,6 +24604,7 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
+                .batch_fn = outbound_batch_fn,
                 .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
@@ -28006,6 +28124,7 @@ private:
                 };
                 tool_deps.outbound_health_fn = outbound_health_fn;
             }
+            tool_deps.outbound_pack_reads = outbound_pack_reads;
             // The three outbound request tools (mcp_tools_outbound.cpp) and the approval gate for
             // submit_outbound_request (mcp_server.cpp): the SAME service and request store the REST
             // routes use. Every closure reads its owner at call time and answers Unavailable (or no
@@ -28025,6 +28144,17 @@ private:
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->submit(request);
+            };
+            tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+            tool_deps.outbound_request_ports.stopping = [this] {
+                return stop_requested_.load(std::memory_order_acquire);
+            };
+            tool_deps.outbound_request_ports.batch_room =
+                [this](std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)
+                -> std::expected<bool, outbound::RequestError> {
+                if (!outbound_enqueue_service_)
+                    return std::unexpected(outbound::RequestError::Unavailable);
+                return outbound_enqueue_service_->room_for(submitter, body_bytes, requests);
             };
             tool_deps.outbound_request_ports.list =
                 [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
@@ -29867,6 +29997,10 @@ private:
     // Outbound connections (ADR-0077). Declared in this order, so destruction tears down the
     // store first, then the codec it borrows, then the catalogue it reads.
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_; // borrows the pool only
+    // The client key source. Declared before everything that borrows it (the credential test, the
+    // sender and the connection routes), so it is destroyed after all of them.
+    std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
     // The test of a staged credential: borrows the connection store, owns its transport.
@@ -29930,6 +30064,7 @@ private:
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
     std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;
+    std::unique_ptr<OutboundPackRoutes> outbound_pack_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;
@@ -30086,9 +30221,11 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
-    // #10879: used only by reserved sources (client_key_cfg_.reserved_sources()).
+    // #10879: the two below are used only by reserved sources
+    // (client_key_cfg_.reserved_sources()).
     RateLimiter reserved_api_rate_limiter_;
     RateLimiter reserved_login_rate_limiter_;
+    RateLimiter device_login_rate_limiter_; ///< #8307: keyed on a verified cookie's account
     // #8307: boot-validated trusted-proxy config for the login client key (default: none).
     client_key::TrustedProxyConfig client_key_cfg_;
 

@@ -21,12 +21,19 @@
 /// YUZU_TEST_OUTBOUND_PARTB_N is set to a positive integer, which replaces every N (a quick
 /// N = 1 pass first, then the full one).
 
+#include "../../../server/core/src/outbound_client_identity.hpp"
 #include "../../../server/core/src/outbound_transport.hpp"
 #include "fake_vendor/fake_vendor.hpp"
+#include "gateway_peer_test_pki.hpp"
 #include "../test_getenv.hpp"
+#include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -44,6 +51,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <initializer_list>
 #include <memory>
@@ -340,6 +348,93 @@ inline void check_no_payload_after_return(const std::vector<fv::ConnectionSnapsh
     std::this_thread::sleep_for(kQuiet);
     return l.connections();
 }
+
+// ── Client certificates (made at run time, never committed) ──────────────────
+
+namespace gwpeer = yuzu::test::gwpeer;
+
+/// SHA-256 of the DER of the first certificate in `pem`, lowercase hex, by OpenSSL's own calls and
+/// not by the module under test.
+[[nodiscard]] inline std::string cert_sha256(const std::string& pem) {
+    const auto x = gwpeer::detail::load_x509(pem);
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    REQUIRE(X509_digest(x.get(), EVP_sha256(), md, &n) == 1);
+    std::string out;
+    for (unsigned int i = 0; i < n; ++i)
+        out += std::format("{:02x}", md[i]);
+    return out;
+}
+
+/// A client chain: a root, an intermediate under it and a leaf the intermediate issued, for client
+/// use only. `chain` is the canonical text a connection stores: the leaf, then the intermediate.
+struct ClientPki {
+    gwpeer::TestCa root, inter;
+    gwpeer::TestLeaf leaf;
+    std::string chain;
+    std::string leaf_sha256, inter_sha256;
+};
+
+[[nodiscard]] inline ClientPki make_client_pki() {
+    ClientPki p;
+    p.root = gwpeer::make_ca("Yuzu Client Test Root");
+    p.inter = gwpeer::make_intermediate(p.root, "Yuzu Client Test Intermediate");
+    p.leaf = gwpeer::make_agent_leaf(p.inter, "yuzu-test-client");
+    const auto chain = ob::canonical_client_chain(p.leaf.cert_pem + p.inter.cert_pem);
+    REQUIRE(chain.has_value());
+    p.chain = *chain;
+    p.leaf_sha256 = cert_sha256(p.leaf.cert_pem);
+    p.inter_sha256 = cert_sha256(p.inter.cert_pem);
+    return p;
+}
+
+/// The settings of a connection that presents `pki.chain` with the key file named `key`.
+[[nodiscard]] inline ob::TlsSettings client_settings(const ClientPki& pki, std::string key) {
+    ob::TlsSettings s;
+    s.client_cert_pem = pki.chain;
+    s.client_key = std::move(key);
+    return s;
+}
+
+/// A private folder of key files (owner only, as the loader demands) and the identity source over
+/// it. Removed with the object.
+class ClientKeyFolder {
+public:
+    ClientKeyFolder() : dir_("yuzu_test_client_keys_"), source_(made(dir_.path)) {}
+
+    /// Writes `<name>.key`, mode 0600, which must not exist.
+    void put(const std::string& name, const std::string& key_pem) const {
+        const auto path = dir_.path / (name + ".key");
+        fv::OwnedFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+        REQUIRE(fd.valid());
+        for (std::size_t off = 0; off < key_pem.size();) {
+            const auto n = ::write(fd.get(), key_pem.data() + off, key_pem.size() - off);
+            REQUIRE(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+    }
+
+    /// The identity of `settings`; a fault fails the test.
+    [[nodiscard]] ob::ClientIdentityPtr load(const ob::TlsSettings& settings) const {
+        auto r = source_.load(settings);
+        if (!r.has_value())
+            FAIL("the test identity could not be loaded: " + std::string(ob::name(r.error())));
+        return *r;
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const { return dir_.path; }
+
+private:
+    static const std::filesystem::path& made(const std::filesystem::path& p) {
+        std::filesystem::create_directories(p);
+        std::filesystem::permissions(p, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace);
+        return p;
+    }
+
+    yuzu::test::TempDir dir_;
+    ob::FileClientIdentitySource source_;
+};
 
 // ── Raw-socket helpers the fixture does not offer ────────────────────────────
 

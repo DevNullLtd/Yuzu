@@ -157,8 +157,8 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
-    CHECK(d->action_descriptor_count == 5);
+    CHECK(actions == std::vector<std::string>{"discover", "login_keychain", "protocols", "scan", "walk", "delete"});
+    CHECK(d->action_descriptor_count == 6);
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -167,7 +167,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     CHECK(found->linux_leg.support == YUZU_SUPPORT_CONSTRAINED); // the TPM source is never read
     CHECK(found->linux_leg.rung == 1);
     CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->macos_leg.rung == 1);
     CHECK(found->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(found->windows_leg.rung == 1);
     CHECK(found->macos_leg.mechanism != nullptr);
@@ -179,6 +179,32 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     CHECK(std::string_view(found->linux_leg.mechanism).find("OpenPGP") != std::string_view::npos);
     for (const auto* leg : {&found->macos_leg, &found->windows_leg})
         CHECK(std::string_view(leg->fallback).find("no system OpenPGP keyring location is read") != std::string_view::npos);
+}
+
+TEST_CASE("certificates plugin: login_keychain is its one session action, for macOS, and unsupported elsewhere",
+          "[certificates_login_keychain][descriptors]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    REQUIRE(d->session_actions != nullptr);
+    REQUIRE(d->session_action_count == 1);
+    CHECK(std::string_view{d->session_actions[0].action} == "login_keychain");
+    CHECK(d->session_actions[0].os_mask == YUZU_SESSION_OS_MACOS);
+    CHECK(d->session_actions[0].deadline_seconds == 90);
+    CHECK(d->session_actions[0].deferred_collector == nullptr);
+
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "login_keychain")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(found->macos_leg.rung == 1);
+    CHECK(found->linux_leg.support == YUZU_SUPPORT_UNSUPPORTED);
+    CHECK(found->windows_leg.support == YUZU_SUPPORT_UNSUPPORTED);
 }
 
 TEST_CASE("certificates plugin: list, details and any other name are unknown actions",
@@ -302,6 +328,45 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
     plugin->descriptor->shutdown(ctx.get());
 }
 
+TEST_CASE("certificates plugin: the daemon never runs login_keychain itself, and another OS answers unsupported",
+          "[certificates_login_keychain][dispatcher]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run(*plugin, "login_keychain");
+    const auto rows = captured_rows(r.captured);
+#if defined(__APPLE__)
+    // declared for this OS: the daemon's one caller of execute() hands it to the session bridge, and there is none here
+    CHECK(r.rc == 1);
+    CHECK(rows == std::vector<std::string>{"status|not_reachable"});
+#else
+    CHECK(r.rc == 0);
+    REQUIRE_FALSE(rows.empty());
+    INFO(rows.back());
+    const auto t = columns(rows.back());
+    REQUIRE(t[0] == "discover");
+    if (t[1] != "busy") { // a loaded host answers busy and reads nothing
+        CHECK(t[1] == "ok");
+        std::size_t login = 0;
+        for (const std::string& row : rows) {
+            const auto c = columns(row);
+            if (c[0] != "coverage")
+                continue;
+            ++login;
+            CHECK(c[1] == "mac:login");
+            CHECK(c[3] == "unsupported");
+            CHECK(c[4].starts_with("not_supported_here"));
+        }
+        CHECK(login == 1);
+    }
+#endif
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 TEST_CASE("certificates plugin: a filter that matches nothing returns coverage and a trailer, and no object rows",
           "[certificates_discover][dispatcher]") {
     auto plugin = load_plugin();
@@ -340,6 +405,51 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
     CHECK(coverage_rows >= 1); // every source the slices entered is named, whether or not it held a match
     plugin->descriptor->shutdown(ctx.get());
 }
+
+#if defined(__APPLE__)
+TEST_CASE("certificates plugin: macOS discover reports the login keychains and the user trust domain as needing a user "
+          "session",
+          "[certificates_discover][dispatcher][certificates_login_keychain]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // the user and trust kinds under a filter nothing matches: coverage rows, and no certificate
+    constexpr int kMaxSlices = 2;
+    std::string cursor;
+    std::vector<std::string> seen;
+    for (int i = 0; i < kMaxSlices; ++i) {
+        std::vector<std::pair<std::string, std::string>> params = {
+            {"source_kinds", "user,trust"}, {"where", "x509.subject_name eq CN=no-such-certificate-yuzu-test"}};
+        if (!cursor.empty())
+            params.emplace_back("cursor", cursor);
+        const auto r = run(*plugin, "discover", params);
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE_FALSE(rows.empty());
+        INFO(rows.back());
+        if (columns(rows.back())[1] == "busy") { // a loaded host answers busy and reads nothing
+            plugin->descriptor->shutdown(ctx.get());
+            return;
+        }
+        seen.insert(seen.end(), rows.begin(), rows.end());
+        cursor.clear();
+        for (const auto& row : rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7);
+        if (cursor.empty())
+            break;
+    }
+    for (const char* row : {"coverage|mac:login|user|not_attempted|needs_user_session|objects=0",
+                            "coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|objects=0",
+                            "coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0"})
+        CHECK(std::ranges::count(seen, std::string(row)) == 1);
+    plugin->descriptor->shutdown(ctx.get());
+}
+#endif
 
 TEST_CASE("certificates plugin: discover names this OS's machine SSH directory in one coverage row, and the kind names are checked",
           "[certificates_discover][dispatcher][ssh]") {
@@ -419,7 +529,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
+    CHECK(actions == std::vector<std::string>{"discover", "login_keychain", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "scan")
@@ -695,15 +805,14 @@ TEST_CASE("certificates plugin: walk is declared constrained on all three legs a
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
+    CHECK(actions == std::vector<std::string>{"discover", "login_keychain", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "walk")
             found = &d->action_descriptors[i];
     REQUIRE(found != nullptr);
-    // the macOS leg spawns the login-keychain argv in its discover stage (the hop discover's own leg declares, rung 2)
     CHECK(found->linux_leg.rung == 1);
-    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->macos_leg.rung == 1);
     CHECK(found->windows_leg.rung == 1);
     for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
         CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);

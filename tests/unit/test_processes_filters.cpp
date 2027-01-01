@@ -8,6 +8,7 @@
 #include <proc_status_parsers.hpp>
 #include <processes_detail_rows.hpp>
 #include <processes_filters.hpp>
+#include <processes_rows.hpp> // keep_listed_row
 #ifdef _WIN32
 #include <processes_name_equal_win.hpp>
 #endif
@@ -111,11 +112,16 @@ TEST_CASE("processes filters: a value that does not parse names its key", "[proc
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes + 1, 'u')) ==
           "error|filter_invalid|user");
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes, 'u')).empty());
-    for (const char* kind : {"files", "", "FILE ", "map", "mapped", "sock", "Socket", "PIPE", "Directory"}) {
+    for (const auto& [key, cap] : {std::pair{"name", pf::kMaxNameFilterBytes},
+                                   std::pair{"path", pf::kMaxPathFilterBytes}}) {
+        CHECK(error(key, std::string(cap + 1, 'n')) == std::string{"error|filter_invalid|"} + key);
+        CHECK(error(key, std::string(cap, 'n')).empty());
+    }
+    for (const char* kind : {"files", "", "FILE ", "map", "Mapped", "sock", "Socket", "PIPE", "Directory"}) {
         INFO(kind);
         CHECK(error("kind", kind) == (std::string_view{kind}.empty() ? "" : "error|filter_invalid|kind"));
     }
-    for (const char* kind : {"file", "directory", "pipe", "socket", "device", "other"})
+    for (const char* kind : {"file", "directory", "pipe", "socket", "device", "other", "mapped"})
         CHECK(error("kind", kind).empty());
     CHECK(filters({{"kind", "socket"}}).kind == "socket");
     CHECK(error("pid", "4294967295").empty());
@@ -683,4 +689,15 @@ TEST_CASE("matches: a subject with no image is ruled out by a path or sha256 fil
     CHECK(pf::matches(filters({{"path", "/"}}), s) == V::no);
     CHECK(pf::matches(filters({{"sha256", kDigest}}), s) == V::no);
     CHECK(pf::matches(filters({{"name", "kthreadd"}}), s) == V::yes);
+}
+
+TEST_CASE("processes rows: a row with no name or a recycled pid is not listed",
+          "[processes][agent]") {
+    using yuzu::processes::keep_listed_row;
+    CHECK_FALSE(keep_listed_row(false, 7, 7));
+    CHECK_FALSE(keep_listed_row(false, std::nullopt, std::nullopt));
+    CHECK_FALSE(keep_listed_row(true, 7, 8));
+    CHECK(keep_listed_row(true, 7, 7));
+    CHECK(keep_listed_row(true, std::nullopt, 8));
+    CHECK(keep_listed_row(true, 7, std::nullopt));
 }

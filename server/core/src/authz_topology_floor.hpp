@@ -161,6 +161,10 @@ inline constexpr TopologyFloorEntry kTopologyFloor[] = {
     // them). Only Read is consumed. Write and Execute are already admin-only in the legacy
     // branch, so only Read needs a floor entry.
     {"OutboundRequestAll", "Read"},
+    // Stored request packs: the versions and the bytes the server recorded, with the paths
+    // they name. Only Read is consumed; Write and Delete are already admin-only in the
+    // legacy branch, so only Read needs a floor entry.
+    {"OutboundPack", "Read"},
 };
 
 /// True when `(securable, operation)` is in the topology floor, i.e. the

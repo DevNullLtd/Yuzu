@@ -6,6 +6,11 @@ compares and returns, the check that the current credential opens for the row's 
 a stage, and the column the binding mismatch names; the isolation level of a write; the checks
 an update makes before it seals; the lock waits of the id sequence, pause, resume and delete; and
 the rules that compare the client secret with the scope and bound the labels of a host.
+It also covers the TLS trust settings: the rules that refuse them, the settings of a token
+endpoint, the fingerprint, the `connection_tls` table (its CHECKs, its probe, the read that returns
+its texts on the first row of a connection, the canonical form a row must have), the digest of the
+CA bundle and the pins in the sealed plaintext (layouts 3 and 4), and the rule that a change of the
+CA bundle or the pins needs the credential again and a change of the floor does not.
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the connection, store, destination guard, definition,
@@ -54,7 +59,7 @@ REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
     "outbound_connection", "outbound_connection_store", "outbound_request_definition",
-    "outbound_render", "outbound_pack"))
+    "outbound_render", "outbound_pack", "outbound_tls"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_connection", "test_outbound_connection_store", "test_outbound_destination_guard",
     "test_outbound_definition_validate", "test_outbound_render", "test_outbound_injection"))
@@ -162,11 +167,10 @@ MUTANTS = [
     ("32-token-port-not-sealed", "outbound_connection_store.cpp", [
         ("bytes_of(token_port),", 'bytes_of(""),')]),
     ("33-token-path-not-sealed", "outbound_connection_store.cpp", [
-        ("bytes_of(spec.oauth.token_path)} {}", 'bytes_of("")} {}')]),
+        ("bytes_of(spec.oauth.token_path)} {", 'bytes_of("")} {')]),
     ("34-oauth-layout-version-not-set", "outbound_connection_store.cpp", [
-        ("version(count == kBoundFieldsOAuth ? kSealVersionOAuth : kSealVersionPlain),",
-         "version(count == kBoundFieldsOAuth ? static_cast<std::uint8_t>(kSealVersionOAuth - 1) "
-         ": kSealVersionPlain),")]),
+        ("version = oauth ? kSealVersionOAuth : kSealVersionPlain;",
+         "version = oauth ? static_cast<std::uint8_t>(kSealVersionOAuth - 1) : kSealVersionPlain;")]),
     ("35-token-host-move-rule-removed", "outbound_connection_store.cpp", [
         ("moved = text_at(endpoint, 0, 0) != spec.oauth.token_host ||", "moved = false ||")]),
     ("36-token-port-move-rule-removed", "outbound_connection_store.cpp", [
@@ -180,17 +184,17 @@ MUTANTS = [
     ("40-endpoint-row-not-written-on-create", "outbound_connection_store.cpp", [
         ("insert_oauth(conn, id, spec.oauth); !inserted) {\n"
          "                fault = inserted.error();\n                return false;\n            }\n        }\n"
-         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)",
+         "        if (spec.tls) {",
          "std::expected<void, Error>{}; !inserted) {\n"
          "                fault = inserted.error();\n                return false;\n            }\n        }\n"
-         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)")]),
+         "        if (spec.tls) {")]),
     ("41-endpoint-row-not-written-on-update", "outbound_connection_store.cpp", [
         ("insert_oauth(conn, id, spec.oauth); !inserted) {\n"
          "                fault = inserted.error();\n                return false;\n            }\n        }\n"
-         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)",
+         "        const pg::PgResult trust_dropped =",
          "std::expected<void, Error>{}; !inserted) {\n"
          "                fault = inserted.error();\n                return false;\n            }\n        }\n"
-         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)")]),
+         "        const pg::PgResult trust_dropped =")]),
     ("42-old-endpoint-row-kept-on-update", "outbound_connection_store.cpp", [
         ('"WHERE connection_id = $1::bigint",\n                            '
          'std::vector<std::string>{std::to_string(id)});\n        if (dropped.status()',
@@ -643,6 +647,233 @@ MUTANTS = [
          "                fault = locked.error();\n                return false;\n            }\n"
          "            return true;\n        });\n        !held)\n"
          "        return std::unexpected(held.error());\n    return OpenedNext{")]),
+    # --- the TLS trust settings. Each comment names the test case that kills the mutant. ---
+    # "connection: TLS settings that validate_tls refuses are BadTls"
+    ("145-tls-settings-not-validated", "outbound_connection.cpp", [
+        ("if (spec.tls && (stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls)))",
+         "if (false && spec.tls && validate_tls(*spec.tls))")]),
+    # "connection: validate_stored_connection reads a client chain by its form and keeps every other
+    # rule" (the stored check judges the policy of a write)
+    ("199-stored-connection-judged-by-the-write-policy", "outbound_connection.cpp", [
+        ("(stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls))",
+         "validate_tls(*spec.tls)")]),
+    # "connection: a bad client certificate or key name is BadTls" (a write skips the policy)
+    ("200-write-connection-skips-the-chain-policy", "outbound_connection.cpp", [
+        ("(stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls))",
+         "validate_stored_tls(*spec.tls)")]),
+    ("146-tls-fault-answered-as-another-error", "outbound_connection.cpp", [
+        ("        return Error::BadTls;", "        return Error::BadQuotaGroup;")]),
+    # "connection: the token endpoint takes the connection's TLS settings only when it is the
+    # connection's own host and port"
+    ("147-token-endpoint-takes-every-setting-on-any-host", "outbound_connection.cpp", [
+        ("if (spec.oauth.token_host == spec.host && spec.oauth.token_port == spec.port)",
+         "if (true)")]),
+    ("148-token-endpoint-port-not-compared", "outbound_connection.cpp", [
+        ("if (spec.oauth.token_host == spec.host && spec.oauth.token_port == spec.port)",
+         "if (spec.oauth.token_host == spec.host)")]),
+    ("149-token-endpoint-host-not-compared", "outbound_connection.cpp", [
+        ("if (spec.oauth.token_host == spec.host && spec.oauth.token_port == spec.port)",
+         "if (spec.oauth.token_port == spec.port)")]),
+    ("150-token-endpoint-floor-dropped", "outbound_connection.cpp", [
+        ("floor_only.min_version = spec.tls->min_version;", "static_cast<void>(spec.tls);")]),
+    ("151-token-endpoint-default-floor-kept-as-settings", "outbound_connection.cpp", [
+        ("    if (spec.tls->min_version == TlsFloor::Tls12)\n        return std::nullopt;\n",
+         "    if (false)\n        return std::nullopt;\n")]),
+    # "connection: the fingerprint changes with every TLS setting"
+    ("152-fingerprint-ignores-the-ca-bundle", "outbound_connection.cpp", [
+        ("append_field(out, spec.tls->ca_pem);", "static_cast<void>(spec.tls->ca_pem);")]),
+    ("153-fingerprint-ignores-the-pins", "outbound_connection.cpp", [
+        ("            append_field(out, pin);", "            static_cast<void>(pin);")]),
+    ("154-fingerprint-ignores-the-floor", "outbound_connection.cpp", [
+        ("append_field(out, name(spec.tls->min_version));",
+         "static_cast<void>(spec.tls->min_version);")]),
+    # same case, rows "the certificate" and "the certificate removed", and the byte moved between
+    # the certificate and the key name
+    ("195-fingerprint-ignores-the-client-certificate", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->client_cert_pem);\n", "")]),
+    # same case, rows "the key name" and "the key name removed"
+    ("196-fingerprint-ignores-the-client-key-name", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->client_key);\n", "")]),
+    # "connection: the token endpoint takes the connection's TLS settings only when it is the
+    # connection's own host and port", section "the client certificate goes to the connection's own
+    # host and port only"
+    ("197-token-endpoint-floor-keeps-the-client-certificate", "outbound_connection.cpp", [
+        ("    floor_only.min_version = spec.tls->min_version;\n    return floor_only;",
+         "    floor_only.min_version = spec.tls->min_version;\n"
+         "    floor_only.client_cert_pem = spec.tls->client_cert_pem;\n"
+         "    floor_only.client_key = spec.tls->client_key;\n    return floor_only;")]),
+    # "the TLS settings table has its columns, its CHECKs and its cascade"
+    ("155-tls-floor-check-removed", "outbound_connection_store.cpp", [
+        ("\"  min_version   TEXT   NOT NULL CHECK (min_version IN ('1.2','1.3')),\"",
+         "\"  min_version   TEXT   NOT NULL,\"")]),
+    # The check in force is the one migration 6 adds; migration 5's is dropped by migration 6.
+    ("156-tls-defaults-check-removed", "outbound_connection_store.cpp", [
+        ("\"    CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2'\"\n"
+         "            \"           OR client_cert_pem <> '');\"}",
+         "\"    CHECK (true);\"}")]),
+    ("157-tls-row-not-cascaded", "outbound_connection_store.cpp", [
+        ("\"  connection_id BIGINT PRIMARY KEY REFERENCES connection(id) ON DELETE CASCADE,\"",
+         "\"  connection_id BIGINT PRIMARY KEY REFERENCES connection(id),\"")]),
+    # "a migrated database that lost a table or column leaves the store closed"
+    ("158-tls-floor-column-not-probed", "outbound_connection_store.cpp", [
+        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
+         '{"connection_tls", "connection_id, ca_pem, spki_pins, client_cert_pem, "\n'
+         '                           "client_key"},')]),
+    ("159-tls-table-not-probed", "outbound_connection_store.cpp", [
+        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
+         '{"connection", "id"},')]),
+    # "TLS settings round trip with each scheme" and the cases that write a replace
+    ("160-tls-row-not-written-on-create", "outbound_connection_store.cpp", [
+        ("insert_tls(conn, id, *spec.tls); !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)",
+         "std::expected<void, Error>{}; !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (!done)")]),
+    ("161-tls-row-not-written-on-update", "outbound_connection_store.cpp", [
+        ("insert_tls(conn, id, *spec.tls); !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)",
+         "std::expected<void, Error>{}; !inserted) {\n"
+         "                fault = inserted.error();\n                return false;\n            }\n        }\n"
+         "        return insert_allowed(conn, id, spec.allowed, fault);\n    });\n    if (done)")]),
+    ("162-old-tls-row-kept-on-update", "outbound_connection_store.cpp", [
+        ('"DELETE FROM outbound_connection_store.connection_tls "\n'
+         '                            "WHERE connection_id = $1::bigint",',
+         '"DELETE FROM outbound_connection_store.connection_tls "\n'
+         '                            "WHERE connection_id = $1::bigint AND false",')]),
+    ("163-tls-row-not-read", "outbound_connection_store.cpp", [
+        ("if (!tls_at(res, row, 23, c.spec.tls)) {", "if (static_cast<void>(&tls_at), false) {")]),
+    ("164-ca-bundle-of-the-first-row-not-returned", "outbound_connection_store.cpp", [
+        ('d.definition_id COLLATE \\"C\\") = 1 THEN t.ca_pem END, "',
+         'd.definition_id COLLATE \\"C\\") = 2 THEN t.ca_pem END, "')]),
+    ("165-pins-joined-with-another-separator", "outbound_connection_store.cpp", [
+        ("            out.push_back(',');", "            out.push_back(';');")]),
+    # "a TLS row the store did not write is a database error, never a connection without settings"
+    ("166-unreadable-tls-row-read-as-no-settings", "outbound_connection_store.cpp", [
+        ("if (!tls_at(res, row, 23, c.spec.tls)) {",
+         "if (static_cast<void>(tls_at(res, row, 23, c.spec.tls)), false) {")]),
+    ("167-tls-ca-bundle-column-not-read", "outbound_connection_store.cpp", [
+        ("    read.ca_pem = text_at(res, row, first + 1);\n", "    read.ca_pem.clear();\n")]),
+    ("168-tls-pins-column-not-read", "outbound_connection_store.cpp", [
+        ("    read.spki_pins = split_pins(text_at(res, row, first + 2));\n",
+         "    read.spki_pins.clear();\n")]),
+    ("169-tls-floor-name-not-checked", "outbound_connection_store.cpp", [
+        ("    if (!floor)\n        return false;\n    TlsSettings read;\n    read.min_version = *floor;",
+         "    TlsSettings read;\n    read.min_version = floor.value_or(TlsFloor::Tls13);")]),
+    ("170-tls-row-not-validated", "outbound_connection_store.cpp", [
+        ("    if (validate_stored_tls(read))\n        return false;\n", "")]),
+    # "a stored client chain that the write policy refuses is read, listed and described"
+    ("198-tls-row-judged-by-the-write-policy", "outbound_connection_store.cpp", [
+        ("    if (validate_stored_tls(read))\n        return false;\n",
+         "    if (validate_tls(read))\n        return false;\n")]),
+    # "the sealed plaintext binds the digest of a CA bundle and pins, and nothing else of the
+    # settings"
+    ("171-trust-digest-not-sealed", "outbound_connection_store.cpp", [
+        ("fields[count++] = bytes_of(trust_digest);", "static_cast<void>(trust_digest);")]),
+    ("172-trust-layout-version-not-set", "outbound_connection_store.cpp", [
+        ("version = oauth ? kSealVersionOAuthTrust : kSealVersionPlainTrust;",
+         "version = oauth ? kSealVersionOAuth : kSealVersionPlain;")]),
+    ("173-trust-digest-never-computed", "outbound_connection_store.cpp", [
+        ("    if (!spec.tls || !spec.tls->narrows_trust())\n        return std::string{};",
+         "    if (true)\n        return std::string{};")]),
+    ("174-floor-alone-sealed-with-a-digest", "outbound_connection_store.cpp", [
+        ("    if (!spec.tls || !spec.tls->narrows_trust())\n        return std::string{};",
+         "    if (!spec.tls)\n        return std::string{};")]),
+    ("175-seal-ignores-the-trust-digest", "outbound_connection_store.cpp", [
+        ("        return std::nullopt;\n    }\n    const Binding binding{spec, *digest};",
+         "        return std::nullopt;\n    }\n    const Binding binding{spec, std::string_view{}};")]),
+    # "a credential does not follow edited trust settings"
+    ("176-open-ignores-the-trust-digest", "outbound_connection_store.cpp", [
+        ("return std::unexpected(SealFault::DigestUnavailable);\n    const Binding binding{spec, *digest};",
+         "return std::unexpected(SealFault::DigestUnavailable);\n"
+         "    const Binding binding{spec, std::string_view{}};")]),
+    # "a staged credential is sealed for the trust settings and does not follow edited ones"
+    ("177-stage-seals-without-the-trust-digest", "outbound_connection_store.cpp", [
+        ("seal_under_kek_lock(conn, codec_, id, kNextSecretColumn, stored->spec, credential);",
+         "seal_under_kek_lock(conn, codec_, id, kNextSecretColumn,\n"
+         "                                [&] {\n                                    auto without = stored->spec;\n"
+         "                                    without.tls.reset();\n                                    return without;\n"
+         "                                }(),\n                                credential);")]),
+    # "a change of the CA bundle or the pins needs the credential again, a change of the floor does
+    # not"
+    ("178-trust-change-rule-removed", "outbound_connection_store.cpp", [
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "static_cast<void>(stored_ca), static_cast<void>(stored_pins), static_cast<void>(new_ca),\n"
+         "                static_cast<void>(new_pins);")]),
+    ("179-ca-bundle-change-not-compared", "outbound_connection_store.cpp", [
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_pins != new_pins;")]),
+    ("180-pins-change-not-compared", "outbound_connection_store.cpp", [
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_ca != new_ca;")]),
+    ("181-stored-trust-row-read-as-empty", "outbound_connection_store.cpp", [
+        ("const bool had = PQntuples(trust.get()) == 1;", "const bool had = false;")]),
+    ("182-trust-read-only-when-the-host-moved", "outbound_connection_store.cpp", [
+        ("        if (keep) {\n            // The CA bundle and the pins decide",
+         "        if (keep && moved) {\n            // The CA bundle and the pins decide")]),
+    # "an update that waits for its row compares the trust settings of the row it finds"
+    # -- our client certificate and the name of its key file in the settings row. Each comment names
+    # the test case of test_outbound_connection_store.cpp that kills the mutant.
+    # "the TLS settings table has its columns, its CHECKs and its cascade": a client certificate and
+    # its key name come together or not at all
+    ("184-tls-client-pair-check-removed", "outbound_connection_store.cpp", [
+        ('"    CHECK ((client_cert_pem = \'\') = (client_key = \'\')),"',
+         '"    CHECK (true),"')]),
+    # same case ("The pair alone is settings, at the default floor") and "a database at migration 5
+    # keeps its rows and takes client certificates at migration 6"
+    ("185-tls-old-defaults-check-kept", "outbound_connection_store.cpp", [
+        ('"ALTER TABLE connection_tls"\n            "  DROP CONSTRAINT connection_tls_check,"\n',
+         '"ALTER TABLE connection_tls"\n')]),
+    # "a migrated database that lost a table or column leaves the store closed", section "a client
+    # column of the TLS settings table"
+    ("186-tls-client-key-column-not-probed", "outbound_connection_store.cpp", [
+        ('"connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
+         '"connection_id, ca_pem, spki_pins, min_version, client_cert_pem"},')]),
+    # "TLS settings round trip with each scheme, and a settings row goes with its connection", rows
+    # "a client certificate only" and "every member"
+    ("187-tls-client-columns-not-written", "outbound_connection_store.cpp", [
+        ("std::string{name(tls.min_version)}, tls.client_cert_pem,\n                                 tls.client_key});",
+         "std::string{name(tls.min_version)}, std::string{},\n                                 std::string{}});")]),
+    ("188-tls-client-certificate-not-read", "outbound_connection_store.cpp", [
+        ("    read.client_cert_pem = text_at(res, row, first + 4);\n", "")]),
+    # "a read returns the settings of every connection, however many definitions it allows" (the
+    # client certificate is on the first row of a connection only)
+    ("190-client-certificate-of-the-first-row-not-returned", "outbound_connection_store.cpp", [
+        ('d.definition_id COLLATE \\"C\\") = 1 THEN t.client_cert_pem END, "',
+         'd.definition_id COLLATE \\"C\\") = 2 THEN t.client_cert_pem END, "')]),
+    # "a change of the client certificate or the key keeps the credential and the staged one, and
+    # moves the revision"
+    ("192-client-certificate-change-needs-the-credential-again", "outbound_connection_store.cpp", [
+        ('"SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "',
+         '"SELECT ca_pem, spki_pins, client_cert_pem FROM outbound_connection_store.connection_tls "'),
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_ca != new_ca || stored_pins != new_pins ||\n"
+         "                    (had ? text_at(trust, 0, 2) : std::string_view{}) !=\n"
+         "                        (spec.tls ? std::string_view{spec.tls->client_cert_pem} : std::string_view{});")]),
+    ("193-client-key-name-change-needs-the-credential-again", "outbound_connection_store.cpp", [
+        ('"SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "',
+         '"SELECT ca_pem, spki_pins, client_key FROM outbound_connection_store.connection_tls "'),
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_ca != new_ca || stored_pins != new_pins ||\n"
+         "                    (had ? text_at(trust, 0, 2) : std::string_view{}) !=\n"
+         "                        (spec.tls ? std::string_view{spec.tls->client_key} : std::string_view{});")]),
+    # "a change of the client certificate or the key keeps the credential...": a client certificate
+    # alone is a trust narrowing and seals a digest
+    ("194-client-certificate-narrows-the-sealed-trust", "outbound_connection_store.cpp", [
+        ("    if (!spec.tls || !spec.tls->narrows_trust())\n        return std::string{};",
+         "    if (!spec.tls || (!spec.tls->narrows_trust() && !spec.tls->has_client_certificate()))\n"
+         "        return std::string{};")]),
+    ("183-update-row-not-locked-before-the-trust-compare", "outbound_connection_store.cpp", [
+        ('"FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",\n'
+         "            std::vector<std::string>{std::to_string(id)});\n"
+         "        if (old.status() != PGRES_TUPLES_OK)",
+         '"FROM outbound_connection_store.connection WHERE id = $1::bigint",\n'
+         "            std::vector<std::string>{std::to_string(id)});\n"
+         "        if (old.status() != PGRES_TUPLES_OK)")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

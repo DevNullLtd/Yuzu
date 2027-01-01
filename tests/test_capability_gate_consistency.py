@@ -291,6 +291,8 @@ FRAGMENT_FILES = [
 # app_usage.foreground_switch (+1 on top of 282 = 283) and processes.open_files (+1 = 284), then the certificates
 # plugin loses its list and details rows (-2) = 282, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # os_info.support_end (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 282 = 283.
+# certificates.login_keychain (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead): +1 on top of 282 = 283,
+# re-derived by running this test.
 EXPECTED_TOTAL_ROWS = 283
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
