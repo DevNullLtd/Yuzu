@@ -201,7 +201,7 @@ inline DegradeReport hostname_lookup_degraded() {
 /**
  * The sweep pings EVERY host of the requested subnet, so the destination rule is applied to every
  * host address, never to the CIDR base: single-address cloud metadata endpoints (100.100.100.200,
- * 168.63.129.16) sit inside otherwise-allowed /24s. Each host goes through the shared
+ * 168.63.129.16, 192.0.0.192) sit inside /24s that are allowed. Each host goes through the shared
  * `outbound::judge` under `policy` (never-probeable tier; loopback only with the endpoint-wide
  * opt-in). An unparseable host fails closed (dropped, counted). Returns the hosts that may be
  * probed, in order; `refused` counts the rest. Pure.

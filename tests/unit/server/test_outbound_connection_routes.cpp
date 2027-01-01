@@ -72,8 +72,9 @@ const bool kSigpipeIgnored = [] {
 }();
 
 /// The transport config of the credential test: short plain-http calls to the loopback listener.
-TransportConfig trial_transport_config() {
+TransportConfig trial_transport_config(std::shared_ptr<const AddressRules> rules = {}) {
     TransportConfig c;
+    c.address_rules = std::move(rules);
     c.connect_timeout = std::chrono::seconds(1);
     c.read_timeout = std::chrono::seconds(5);
     c.write_timeout = std::chrono::seconds(5);
@@ -160,6 +161,29 @@ std::string token_body(std::string_view token) {
            R"(","token_type":"Bearer","expires_in":1799})";
 }
 
+/// This server's own addresses as a test sets them. `rules()` borrows this object, so it must
+/// outlive every call that reads them. `unknown` makes every read answer "could not be
+/// determined"; `fail_on_read` (1 up) makes that one read do so.
+struct OwnSet {
+    std::vector<std::string> addresses;
+    bool unknown{false};
+    int fail_on_read{0};
+    std::atomic<int> reads{0};
+    [[nodiscard]] std::shared_ptr<const AddressRules> rules() {
+        AddressRules r;
+        r.own_addresses = [this]() -> std::optional<std::set<net::IpAddr>> {
+            const int n = ++reads;
+            if (unknown || n == fail_on_read)
+                return std::nullopt;
+            std::set<net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*net::parse_ip_addr(text));
+            return out;
+        };
+        return std::make_shared<const AddressRules>(std::move(r));
+    }
+};
+
 struct Harness {
     yuzu::test::AdminStoreFixture pg;
 
@@ -208,6 +232,8 @@ struct Harness {
     /// instead of the fakes.
     AuthRoutes* real_gates{nullptr};
     int pool_size{kHostLookupPoolSize};
+    /// The address rules of the host check and of the credential test's transport. Null = none.
+    std::shared_ptr<const AddressRules> rules;
 
     OutboundConnectionRoutes routes;
     TestRouteSink sink; // after the route owner
@@ -231,7 +257,7 @@ struct Harness {
             std::unique_ptr<OutboundTransport> transport = std::move(next_transport);
             if (!transport)
                 transport = std::make_unique<HttplibOutboundTransport>(
-                    trial_transport_config(), loopback_lookup(),
+                    trial_transport_config(rules), loopback_lookup(),
                     std::make_shared<net::ResolverPool>());
             if (vendor_options) {
                 vendor = std::make_unique<fv::Listener>(std::move(*vendor_options));
@@ -337,6 +363,7 @@ struct Harness {
         };
         deps.resolver_pool = std::make_shared<net::ResolverPool>(pool_size);
         deps.client_identities = identities;
+        deps.address_rules = rules;
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -1168,6 +1195,220 @@ TEST_CASE("outbound connection routes[pg]: a full lookup pool is a retryable 503
     CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
     CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"failure"});
     CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: this server's own address is refused on create and on "
+          "a host change",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+
+    // The name resolves to an address this server holds: refused, nothing stored, no address shown.
+    own.addresses = {"93.184.216.34"};
+    const auto mine = h.call("POST", kBase, create_body().dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the host must be a public address that is "
+                               "not one of this server's own");
+    CHECK(mine->body.find("93.184.216.34") == std::string::npos);
+    CHECK(h.count() == 0);
+    CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"denied"});
+    CHECK(own.reads == 1);
+
+    // A literal is judged by the same rules.
+    own.addresses = {"93.184.216.40"};
+    auto literal = create_body("literal");
+    literal["host"] = "93.184.216.40";
+    CHECK(h.call("POST", kBase, literal.dump())->status == 400);
+    CHECK(h.count() == 0);
+
+    // Another address: stored. A replace that keeps the host reads nothing.
+    own.addresses = {"93.184.216.99"};
+    const auto id = h.create(create_body());
+    const int reads_after_create = own.reads;
+    auto same = replace_body(h.stored(id));
+    same["allowed_definitions"] = json::array();
+    CHECK(h.call("PUT", path_of(id), same.dump())->status == 200);
+    CHECK(own.reads == reads_after_create);
+
+    // A replace with a new host that resolves to an own address is refused and changes nothing.
+    h.answers_by_name["other.example.com"] = {"93.184.216.99"};
+    auto moved = replace_body(h.stored(id));
+    moved["host"] = "other.example.com";
+    moved["credential"] = {{"secret", "tok-new"}};
+    const auto refused = h.call("PUT", path_of(id), moved.dump());
+    CHECK(refused->status == 400);
+    CHECK(h.stored(id).spec.host == "records.example.com");
+    CHECK(own.reads == reads_after_create + 1);
+
+    // A private address is refused by its class, before the own set is read.
+    h.answers_by_name["other.example.com"] = {"10.0.0.5"};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 400);
+    CHECK(own.reads == reads_after_create + 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: an unreadable own-address set is a retryable 503 on "
+          "create and on a host change",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    const auto id = h.create(create_body());
+    own.unknown = true;
+
+    const auto refused = h.call("POST", kBase, create_body("second").dump());
+    INFO(refused->body);
+    CHECK(refused->status == 503);
+    CHECK(reason_of(*refused) == "own_addresses_unavailable");
+    CHECK(message_of(*refused) == "this server's own addresses could not be determined");
+    CHECK(json::parse(refused->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.count() == 1);
+    CHECK(h.results("outbound.connection.create").back() == "failure");
+    CHECK(h.audit.back().detail.find("reason=own_addresses_unavailable") != std::string::npos);
+
+    auto moved = replace_body(h.stored(id));
+    moved["host"] = "other.example.com";
+    moved["credential"] = {{"secret", "tok-new"}};
+    const auto replace = h.call("PUT", path_of(id), moved.dump());
+    CHECK(replace->status == 503);
+    CHECK(reason_of(*replace) == "own_addresses_unavailable");
+    CHECK(h.stored(id).spec.host == "records.example.com");
+
+    // A replace that keeps the host reads nothing, so it still succeeds.
+    auto kept = replace_body(h.stored(id));
+    kept["allowed_definitions"] = json::array();
+    const int reads_before = own.reads;
+    CHECK(h.call("PUT", path_of(id), kept.dump())->status == 200);
+    CHECK(own.reads == reads_before);
+}
+
+TEST_CASE("outbound connection routes[pg]: a write answered own_addresses_unavailable logs one "
+          "warning with no address and no secret",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    // The warning is throttled per process by slug: this slug is used by this case only.
+    const std::string slug = "own_write_warning";
+    OwnSet own;
+    own.addresses = {"93.184.216.34"};
+    own.unknown = true;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    LogCapture logs;
+    const auto first = h.call("POST", kBase, create_body(slug).dump());
+    const auto second = h.call("POST", kBase, create_body(slug).dump());
+    const std::string text = logs.text();
+    CHECK(first->status == 503);
+    CHECK(second->status == 503);
+    const auto count = [&text](std::string_view needle) {
+        std::size_t n = 0;
+        for (auto at = text.find(needle); at != std::string::npos;
+             at = text.find(needle, at + needle.size()))
+            ++n;
+        return n;
+    };
+    CHECK(count("this server's network interfaces could not be read") == 1);
+    CHECK(count(slug) == 1);
+    CHECK(text.find("93.184.216.34") == std::string::npos);
+    CHECK(text.find("tok-123456") == std::string::npos);
+}
+
+TEST_CASE("outbound connection routes[pg]: rules with no own-address reader refuse a create",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    Harness h;
+    h.rules = std::make_shared<const AddressRules>();
+    h.start();
+    const auto none = h.call("POST", kBase, create_body().dump());
+    CHECK(none->status == 503);
+    CHECK(reason_of(*none) == "own_addresses_unavailable");
+    CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: no rules leave the host check to the address class",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    Harness h;
+    h.start();
+    CHECK(h.call("POST", kBase, create_body().dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: the token host is judged against this server's own "
+          "addresses too",
+          "[pg][outbound_connection_routes][outbound_oauth][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+
+    // The connection host passes; the token host resolves to an own address.
+    h.answers_by_name["auth.example.com"] = {"93.184.216.35"};
+    own.addresses = {"93.184.216.35"};
+    const auto mine = h.call("POST", kBase, oauth_create_body().dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the token host must be a public address that "
+                               "is not one of this server's own");
+    CHECK(mine->body.find("93.184.216.35") == std::string::npos);
+    CHECK(h.count() == 0);
+    CHECK(own.reads == 2); // one read for each judgement
+    CHECK(h.audit.back().detail.find("reason=token_destination_refused") != std::string::npos);
+
+    // The set is readable for the connection host and not for the token host.
+    own.reads = 0;
+    own.fail_on_read = 2;
+    const auto blind = h.call("POST", kBase, oauth_create_body().dump());
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(h.count() == 0);
+
+    // Not an own address: stored.
+    own.fail_on_read = 0;
+    own.addresses = {"93.184.216.77"};
+    CHECK(h.call("POST", kBase, oauth_create_body().dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace that moves only the token host judges it "
+          "against this server's own addresses",
+          "[pg][outbound_connection_routes][outbound_oauth][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    own.addresses = {"93.184.216.77"};
+    const auto id = h.create(oauth_create_body());
+    own.reads = 0;
+
+    auto moved = oauth_replace_body(h.stored(id));
+    moved["oauth"]["token_host"] = "auth2.example.com";
+    moved["credential"] = {{"user", "client-id-1"}, {"secret", "client-secret-value"}};
+
+    // The new token host is the server's own: refused, nothing changes, one read.
+    h.answers_by_name["auth2.example.com"] = {"93.184.216.77"};
+    const auto mine = h.call("PUT", path_of(id), moved.dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the token host must be a public address that "
+                               "is not one of this server's own");
+    CHECK(mine->body.find("93.184.216.77") == std::string::npos);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth.example.com");
+    CHECK(h.stored(id).revision == 1);
+    CHECK(own.reads == 1);
+    CHECK(h.audit.back().detail.find("reason=token_destination_refused") != std::string::npos);
+
+    // The set cannot be determined: 503, retryable, nothing changes.
+    own.unknown = true;
+    const auto blind = h.call("PUT", path_of(id), moved.dump());
+    INFO(blind->body);
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(json::parse(blind->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth.example.com");
+    CHECK(h.stored(id).revision == 1);
+    CHECK(h.audit.back().detail.find("reason=own_addresses_unavailable") != std::string::npos);
+
+    // Another address, and the set readable again: stored.
+    own.unknown = false;
+    own.addresses = {"93.184.216.78"};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 200);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth2.example.com");
 }
 
 TEST_CASE("outbound connection routes[pg]: a refused body writes one denied row",
@@ -2402,7 +2643,8 @@ TEST_CASE("outbound connection routes[pg]: the token host is judged like the hos
     const auto private_name = h.call("POST", kBase, oauth_create_body().dump());
     CHECK(private_name->status == 400);
     CHECK(message_of(*private_name) ==
-          "destination refused: the token host must be a public address");
+          "destination refused: the token host must be a public address that is not one of this "
+          "server's own");
     CHECK(private_name->body.find("10.0.0.5") == std::string::npos);
     CHECK(h.count() == 0);
     CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"denied"});
@@ -2806,6 +3048,44 @@ TEST_CASE("outbound connection routes[pg]: a credential test answers 200 with on
     CHECK(first->request_head.find(base64_of(std::string{kLiveUser} + ":" + kLiveSecret)) ==
           std::string::npos);
     CHECK(first->request_body.starts_with("grant_type=client_credentials"));
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test sends nothing to this server's own "
+          "address or when its own addresses are unreadable",
+          "[pg][outbound_connection_routes][outbound_trial][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    fv::ListenerOptions options;
+    options.scripts.push_back(fv::Script::token_response("vendor-token-1", 1799));
+    h.use_vendor(std::move(options));
+    h.start();
+    const auto control = trial_connection(h, "own_control");
+    const auto mine = trial_connection(h, "own_mine");
+    const auto blind = trial_connection(h, "own_blind");
+    const auto unreadable = [&](const httplib::Response& res) {
+        INFO(res.body);
+        REQUIRE(res.status == 200);
+        CHECK(data_of(res).at("result") == "unavailable");
+        CHECK(data_of(res).at("status_class") == "none");
+    };
+
+    // Not an own address: the call is made.
+    own.addresses = {"192.0.2.1"};
+    const auto ok = run_test(h, control);
+    REQUIRE(ok->status == 200);
+    CHECK(data_of(*ok).at("result") == "ok");
+    CHECK(h.vendor->accepted() == 1);
+
+    // The vendor's address is the server's own: nothing is sent.
+    own.addresses = {"127.0.0.1"};
+    unreadable(*run_test(h, mine));
+    // The set cannot be read: nothing is sent.
+    own.addresses = {"192.0.2.1"};
+    own.unknown = true;
+    unreadable(*run_test(h, blind));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(h.vendor->accepted() == 1);
 }
 
 TEST_CASE("outbound connection routes[pg]: a credential test refused before the call sends "
@@ -4068,6 +4348,45 @@ TEST_CASE("outbound connection routes[pg]: a client certificate whose key cannot
     auto create = create_body("mtls");
     create["tls"] = client_tls_object(fixture);
     CHECK(h.call("POST", kBase, create.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: with a client certificate and an unreadable own-address "
+          "set, the key is judged first and each refusal writes one row",
+          "[pg][outbound_connection_routes][outbound_client_cert][outbound_address_rules]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    OwnSet own;
+    own.unknown = true;
+    Harness h;
+    h.identities = &source;
+    h.rules = own.rules();
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+
+    // Both faults: the key answers, before any lookup or read of the own set.
+    fixture.remove_key();
+    const auto both = h.call("POST", kBase, body.dump());
+    INFO(both->body);
+    CHECK(both->status == 400);
+    CHECK(reason_of(*both) == "bad_client_key");
+    CHECK(h.lookups->load() == 0);
+    CHECK(own.reads == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+
+    // The key mended: the own set answers.
+    fixture.write_key();
+    h.audit.clear();
+    const auto blind = h.call("POST", kBase, body.dump());
+    INFO(blind->body);
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(own.reads == 1);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.count() == 0);
 }
 
 TEST_CASE("outbound connection routes[pg]: a client certificate with no key source is a 503 and "

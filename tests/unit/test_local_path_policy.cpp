@@ -708,6 +708,12 @@ TEST_CASE("outbound: IPv4 classes", "[shared][outbound]") {
     CHECK(v4(168, 63, 129, 16) == ob::AddressClass::CloudMetadata);   // Azure WireServer (was Public)
     CHECK(v4(100, 100, 100, 200) == ob::AddressClass::CloudMetadata); // Alibaba (was Private)
     CHECK(v4(168, 63, 129, 17) == ob::AddressClass::Public);          // only the one address
+    CHECK(v4(192, 0, 0, 192) == ob::AddressClass::CloudMetadata);     // Oracle metadata address
+    CHECK(v4(192, 0, 0, 191) == ob::AddressClass::OtherNonGlobal);    // only the one address
+    CHECK(v4(192, 0, 0, 193) == ob::AddressClass::OtherNonGlobal);
+    CHECK(v4(192, 0, 0, 0) == ob::AddressClass::OtherNonGlobal);
+    CHECK(v4(192, 0, 0, 255) == ob::AddressClass::OtherNonGlobal);
+    CHECK(v4(192, 0, 1, 192) == ob::AddressClass::Public);
     CHECK(v4(224, 0, 0, 1) == ob::AddressClass::Multicast);
     CHECK(v4(239, 255, 255, 250) == ob::AddressClass::Multicast);
     CHECK(v4(240, 0, 0, 1) == ob::AddressClass::Reserved);
@@ -729,6 +735,51 @@ TEST_CASE("outbound: IPv6 classes including the embedded-IPv4 forms", "[shared][
     CHECK(v6({0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x54}) ==
           ob::AddressClass::CloudMetadata); // fd00:ec2::254 (AWS IMDS over IPv6)
     CHECK(v6({0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}) == ob::AddressClass::Private);
+    // The whole AWS block fd00:ec2::/32: first, last and one past each edge.
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+              0xff, 0xff}) == ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) ==
+          ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x53}) ==
+          ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x55}) ==
+          ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+              0xff, 0xff}) == ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x00, 0x0e, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x01, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x54}) ==
+          ob::AddressClass::Private);
+    // Google fd20:ce::254 and Oracle fd00:c1::a9fe:a9fe: the exact address, a neighbour on each
+    // side.
+    CHECK(v6({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x54}) ==
+          ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x53}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x55}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x20, 0x00, 0xcf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x54}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe}) ==
+          ob::AddressClass::CloudMetadata);
+    CHECK(v6({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfd}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xff}) ==
+          ob::AddressClass::Private);
+    CHECK(v6({0xfd, 0x00, 0x00, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe}) ==
+          ob::AddressClass::Private);
+    // 192.0.0.192 inside each IPv6 form that embeds an IPv4 address; 192.0.0.191 and .193 stay
+    // non-global.
+    for (const unsigned last : {191u, 192u, 193u}) {
+        const auto expected =
+            last == 192 ? ob::AddressClass::CloudMetadata : ob::AddressClass::OtherNonGlobal;
+        const auto l = static_cast<std::uint8_t>(last);
+        CHECK(v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 0, l}) == expected); // mapped
+        CHECK(v6({0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 192, 0, 0, l}) == expected); // SIIT
+        CHECK(v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, l}) == expected); // compatible
+        CHECK(v6({0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, l}) == expected);
+        CHECK(v6({0x20, 0x02, 192, 0, 0, l, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}) == expected); // 6to4
+    }
     CHECK(v6({0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}) == ob::AddressClass::Multicast);
     CHECK(v6({0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}) ==
           ob::AddressClass::OtherNonGlobal); // site-local
@@ -1474,6 +1525,24 @@ TEST_CASE("windows_updates plugin: the TCP probe path runs to completion (addrin
     CHECK(contains(r.captured, "target|http://10.255.255.1:9/|dns_ok|true"));
     CHECK(contains(r.captured, "tcp_ok|"));
     CHECK(contains(r.captured, "summary|targets_tested|1|"));
+}
+
+TEST_CASE(
+    "windows_updates plugin: a cloud metadata target is refused and shows no DNS or TCP result",
+    "[shared][outbound][windows_updates]") {
+    // 192.0.0.192 and 169.254.169.254 are literals, so nothing is looked up from outside: the row
+    // is the refusal alone, with no dns_ok, tcp_ok or address in it.
+    auto plugin = load_or_fail("windows_updates");
+    for (const char* url : {"http://192.0.0.192/", "http://169.254.169.254/"}) {
+        CAPTURE(url);
+        std::vector<YuzuParam> params{{"targets", url}, {"timeout_seconds", "1"}};
+        yuzu::agent::LocalDispatcher dispatcher;
+        const auto r = dispatcher.run(plugin.descriptor, "patch_connectivity", params);
+        CHECK(
+            contains(r.captured, std::string{"target|"} + url + "|refused|address_not_probeable"));
+        CHECK_FALSE(contains(r.captured, "dns_ok"));
+        CHECK_FALSE(contains(r.captured, "tcp_ok"));
+    }
 }
 
 #ifdef __linux__

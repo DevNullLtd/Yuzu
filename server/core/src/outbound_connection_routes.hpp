@@ -120,6 +120,9 @@ public:
         net::LookupFn lookup;
         /// Null = a pool of kHostLookupPoolSize of the routes' own.
         std::shared_ptr<net::ResolverPool> resolver_pool;
+        /// Extra destination rules of the host check (the declared NAT64 prefixes and this
+        /// server's own addresses). Null = none.
+        std::shared_ptr<const AddressRules> address_rules;
         /// Builds the health report of the health read: connections, queue counts and the
         /// breaker's snapshot. Empty = not wired: the read answers 503.
         outbound::HealthFn health_fn;

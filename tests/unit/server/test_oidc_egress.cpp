@@ -158,7 +158,9 @@ TEST_CASE("OIDC egress: link-local and cloud-metadata targets are refused even w
          {"http://169.254.169.254", "http://169.254.169.254:8080/realms/x", "http://169.254.0.1",
           "http://[fe80::1]", "http://[::ffff:a9fe:a9fe]", "http://[fd00:ec2::254]",
           "http://100.100.100.200", "http://168.63.129.16", "http://0.0.0.0:1", "http://[::]:1",
-          "http://224.0.0.1", "http://255.255.255.255"}) {
+          "http://224.0.0.1", "http://255.255.255.255", "http://192.0.0.192",
+          "http://[fd00:ec2::1]", "http://[fd20:ce::254]", "http://[fd00:c1::a9fe:a9fe]",
+          "http://[::ffff:c000:c0]"}) {
         CAPTURE(issuer);
         for (const bool allow : {false, true}) {
             auto doc = OidcProvider::fetch_discovery_document(issuer, false, allow, 1000);
