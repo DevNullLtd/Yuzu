@@ -886,7 +886,7 @@ public:
     std::string_view name() const noexcept override { return "processes"; }
     std::string_view version() const noexcept override { return "0.1.0"; }
     std::string_view description() const noexcept override {
-        return "Process listing — enumerate and query running processes";
+        return "Process listing — enumerate and query running processes; inspect one process";
     }
 
     const char* const* actions() const noexcept override {
