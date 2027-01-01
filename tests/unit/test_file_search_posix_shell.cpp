@@ -904,7 +904,7 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
     const std::string top = fs::canonical(tmp.path).string();
     fs::create_directories(top + "/nas/disk/inner");
     fs::create_directories(top + "/nas/keep");
-    for (const std::string fstype : {"exfat", "nfs4"}) {
+    for (const std::string fstype : {"apfs", "exfat", "nfs4"}) {
         CAPTURE(fstype);
         yuzu::file_search_test::Mounts m;
         m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(top + "/NAS/disk", fstype, "9:9", "/", "/dev/disk9s1");
@@ -913,10 +913,20 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
         const Unit& unit = plan.units[0];
         REQUIRE(unit.walk_root == top + "/nas");
         REQUIRE(unit.respelled == std::vector<std::string>{top + "/nas/disk"});
-        REQUIRE(unit.answered == unit.respelled);
-        auto leg = fsw::make_search_leg(unit.prune, {}, {}, {}, unit.network, unit.respelled, unit.answered);
+        // only a mount a search enters is answered for: a refused one's entry is a gap with nothing of it read
+        const bool admitted = fstype == "apfs";
+        REQUIRE(unit.answered == (admitted ? unit.respelled : std::vector<std::string>{}));
+        std::vector<std::string> asked;
+        fsw::SearchHooks hooks;
+        if (!admitted) // would answer another device, which would leave the entry out
+            hooks.device = [&asked](const std::string& path) {
+                asked.push_back(path);
+                return std::uint64_t{1};
+            };
+        auto leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled, unit.answered);
         const auto listing = leg.ops.list(unit.walk_root, 100);
         REQUIRE_FALSE(listing.error);
+        CHECK(asked.empty());
         REQUIRE(listing.entries.size() == 2);
 #if defined(__APPLE__)
         const auto cause = fstype == "nfs4" ? fsr::GapCause::network_mount : fsr::GapCause::other_device;

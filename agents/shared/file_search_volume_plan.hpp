@@ -79,12 +79,17 @@
  * that volume through its firmlinks, so no walk of any root is planned.
  *
  * PRUNING. A unit's prune set is its network spellings and every in-scope mount point strictly BELOW its walk root,
- * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
+ * refused and dropped mounts included, never an ancestor. The walk never enters them and reports nothing for them: the
  * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
  * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
- * directory name is not a match candidate. The exception is a path in Unit::respelled: the walk never enters it and
- * names it as a gap where its directory is listed (a root typed in another case; a macOS Data tree with no verified
- * firmlinks).
+ * directory name is not a match candidate. The exception is a path in Unit::respelled, a spelling the table does not
+ * list: walk_root's spelling of a mount under a root typed in another case, a share's other spelling that the share's
+ * own row does not stand for, and, on a Data tree with no verified firmlink, the Data spelling of a refused local
+ * mount. A walk given the list names such a path as a gap where its directory is listed (network_mount for a share's
+ * spelling on macOS, else other_device) and adds no row. Unit::answered holds the re-spellings of a typed root that
+ * stand for a mount the type rules admit: the walk reads the device of such an entry, and leaves it out with no gap
+ * when it is on another device, since that mount's own unit, row or dropped count answers for it. Nothing of any other
+ * respelled entry is read.
  * The Data volume's tree also prunes its verified firmlink directories (DATA VOLUME).
  *
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
@@ -119,8 +124,8 @@
  * own mount point prunes no firmlink directory: the volume is the containing mount. With verified pairs the Data tree
  * also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
  * SPELLINGS covers every share). A share's other spelling that the share's own row does not stand for (a Data
- * spelling on no verified firmlink, or a share listed outside the root) is a refused row too, since it can be a local
- * directory of its own.
+ * spelling on no verified firmlink, or a share listed outside the root) goes to Unit::respelled, since it can be a
+ * local directory of its own (PRUNING).
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -289,8 +294,9 @@ struct Unit {
     /// otherwise, or, on a macOS Data tree with no verified firmlink, the Data spelling of a refused local mount. Either
     /// can be a local directory of its own, so a walk reports it as a gap.
     std::vector<std::string> respelled;
-    /// The `respelled` entries that are walk_root's spelling of a mount: a unit or a row of the plan answers for that
-    /// mount, so a walk may leave such an entry out when it is on another device.
+    /// The `respelled` entries that are walk_root's spelling of a mount the type rules admit (a unit, its twin, or a
+    /// unit the cap drops): that mount is searched or counted under its own name, so a walk may leave such an entry out
+    /// when it is on another device. No other entry is read.
     std::vector<std::string> answered;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
@@ -948,7 +954,10 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 std::string walked = detail::respelled_below(pruned, u.walk_root);
                 if (walked != pruned) {
                     u.respelled.push_back(walked);
-                    u.answered.push_back(walked);
+                    if (std::ranges::any_of(candidates, [&](const MountEntry* admitted) {
+                            return yuzu::shared::detail::without_trailing_separators(admitted->mount_point) == pruned;
+                        }))
+                        u.answered.push_back(walked);
                 }
                 pruned = std::move(walked);
             }

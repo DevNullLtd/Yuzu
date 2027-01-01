@@ -556,6 +556,29 @@ TEST_CASE("file_search volumes: with no verified pair the data tree leaves out t
     CHECK(full_tree.respelled.empty());
 }
 
+TEST_CASE("file_search volumes: a root typed in another case answers only for the mounts the type rules admit",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/T/disk", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/T/twin", "apfs", "9:9", "/", "/dev/disk9s1") // one volume twice
+        .add("/Volumes/T/usb", "exfat", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/T/nas", "nfs4", "0:9", "/", "server:/x");
+    for (const auto& table : tables_of(m, "/volumes/t", Os::macos)) {
+        const VolumePlan p = build_plan(table, "/volumes/t", Os::macos);
+        REQUIRE(p.valid);
+        const Unit& tree = p.units.front();
+        CHECK(tree.respelled == Strs{"/volumes/t/disk", "/volumes/t/nas", "/volumes/t/twin", "/volumes/t/usb"});
+        CHECK(tree.answered == Strs{"/volumes/t/disk", "/volumes/t/twin"});
+    }
+    // a volume the cap drops is still one a search enters
+    for (std::size_t i = 0; i < fsr::kMaxVolumes; ++i)
+        m.add("/Volumes/T/x" + std::to_string(i), "apfs", "10:" + std::to_string(i), "/",
+              "/dev/disk10s" + std::to_string(i + 1));
+    const VolumePlan many = build_plan(m.table(), "/volumes/t", Os::macos);
+    CHECK(many.volumes_dropped > 0);
+    CHECK(many.units.front().answered.size() == fsr::kMaxVolumes + 2);
+}
+
 TEST_CASE("file_search volumes: a mount under /System/Volumes is not left out of the Data tree by its Data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";
