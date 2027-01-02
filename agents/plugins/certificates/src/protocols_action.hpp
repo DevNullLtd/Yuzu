@@ -329,6 +329,12 @@ namespace detail {
             // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
+                // the slice's clock is asked between two decodes, directly: a file budget stopped for a cap asks it no
+                // more. A stop keeps and applies nothing
+                if (bd.out_of_time && bd.out_of_time()) {
+                    res.out_of_time = true;
+                    return res;
+                }
                 // discover's own recognition rule, by its own production decoder: an object counts as a
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
@@ -671,19 +677,22 @@ namespace detail {
             stop = Stop::size;
             break;
         }
-        Row out = c.entries[at - c.base].row; // a row that needs no read is delivered whatever the clock says
+        const Row& kept = c.entries[at - c.base].row; // a row that needs no read is delivered whatever the clock says
         std::optional<sc::SourceStatus> gap;
-        if (auto* binding = std::get_if<Binding>(&out)) {
-            const auto r = resolve_binding(*binding, bd, slice.memo);
+        cd::Item item;
+        if (const auto* binding = std::get_if<Binding>(&kept)) {
+            Binding resolved = *binding; // only a binding is changed by its resolution, so only it is copied
+            const auto r = resolve_binding(resolved, bd, slice.memo);
             if (r.out_of_time) {
                 stop = Stop::clock;
                 break;
             }
             if (r.gap)
                 gap = sc::SourceStatus{CoverageState::partial, reason::binding_unresolved};
+            item.row = format_row(resolved);
+        } else {
+            item.row = format_row(kept);
         }
-        cd::Item item;
-        item.row = format_row(out);
         item.position_before = encode_position(static_cast<std::uint32_t>(at), c.digest_before(at));
         item.gap = std::move(gap);
         bytes += item.row.size() + 1;

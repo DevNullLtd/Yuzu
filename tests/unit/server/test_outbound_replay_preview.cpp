@@ -395,6 +395,42 @@ TEST_CASE("preview: each refusal, in the order the sender would give them", "[ou
     }
 }
 
+TEST_CASE("preview: a stored client chain that the write policy refuses is not a refusal, and "
+          "another broken field still is",
+          "[outbound_replay]") {
+    // A self-signed certificate that is not an authority, twice: canonical form, but the second
+    // certificate did not issue the first, which the policy of a write refuses.
+    constexpr const char* kCertificate = R"pem(-----BEGIN CERTIFICATE-----
+MIIBizCCATCgAwIBAgIUE16I1KMNOlZs7a9ubr3jzdBGcxkwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQbGVhZi5leGFtcGxlLmNvbTAgFw0yNjEyMzAxNjMzMDhaGA8y
+MTI2MTIwNjE2MzMwOFowGzEZMBcGA1UEAwwQbGVhZi5leGFtcGxlLmNvbTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFGUXhuUtS3KYsn8Hct6mc2T6EUCMOltUuWG
+LF0kyo+Z4Tuv2Pn1Ns3b50LRYnEieFTaI0TUbhdB3QDzLT+m0YyjUDBOMB0GA1Ud
+DgQWBBRzl/HO7HKcmzPhRTDqNfmvPaOq+TAfBgNVHSMEGDAWgBRzl/HO7HKcmzPh
+RTDqNfmvPaOq+TAMBgNVHRMBAf8EAjAAMAoGCCqGSM49BAMCA0kAMEYCIQC9Jr7g
+ZhtPREiJaFeJWN0f8jZyC1gKz0E3bsT08P2e3AIhALU8c1qr5cH6p57O6LRuvC/1
+baC+7wbqc0volgEPcmoC
+-----END CERTIFICATE-----
+)pem";
+    const auto one = canonical_client_chain(kCertificate);
+    REQUIRE(one.has_value());
+    TlsSettings tls;
+    tls.client_cert_pem = *one + *one;
+    tls.client_key = "vendor-a";
+    REQUIRE(validate_tls(tls) == TlsFault::ClientChainOrder);
+    REQUIRE_FALSE(validate_stored_tls(tls).has_value());
+
+    Fixture f;
+    f.connection.spec.tls = tls;
+    const auto p = f.preview();
+    CHECK(p.has_value());
+
+    f.connection.spec.port = 0;
+    const auto broken = f.preview();
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(broken.error() == Refusal::ConnectionInvalid);
+}
+
 TEST_CASE("preview: a paused connection is shown, not refused", "[outbound_replay]") {
     Fixture f;
     const auto unpaused = f.preview();

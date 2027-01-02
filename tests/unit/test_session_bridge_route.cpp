@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -348,12 +349,20 @@ TEST_CASE("select_targets: session_user matches the macOS short name by ASCII fo
     CHECK(select_targets(mac, "")->size() == 2);
 }
 
+namespace {
+template <class T>
+concept ReadableSessions = std::ranges::range<T> || requires(T t) { t.items_; };
+} // namespace
+// The background sessions have one reader, select_targets.
+static_assert(!ReadableSessions<BackgroundTargets>);
+
 TEST_CASE("select_targets: a background session is reached only by a call that names its account",
           "[session_bridge][route]") {
     SessionListing mac;
     mac.state = ListingState::usable;
     mac.targets = {{100015, "kim", "uid:501"}};
-    mac.background = {{100031, "sam", "uid:502"}, {100040, "lee", "uid:503"}};
+    mac.background.add({100031, "sam", "uid:502"});
+    mac.background.add({100040, "lee", "uid:503"});
 
     SECTION("an empty session_user reads the console targets only") {
         const auto all = select_targets(mac, "", true);
@@ -397,9 +406,9 @@ TEST_CASE("select_targets: a background session is reached only by a call that n
     }
     SECTION("the limit applies to the selected set") {
         auto crowd = mac;
-        crowd.background.clear();
+        crowd.background = {};
         for (std::uint32_t i = 0; i <= 32; ++i)
-            crowd.background.push_back({200000 + i, "same", "uid:" + std::to_string(600 + i)});
+            crowd.background.add({200000 + i, "same", "uid:" + std::to_string(600 + i)});
         const auto named = select_targets(crowd, "same", true);
         REQUIRE_FALSE(named);
         CHECK(named.error() == "too many sessions (limit 32)");

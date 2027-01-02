@@ -7,6 +7,7 @@
 #include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 #include "outbound_encoders.hpp" // is_wire_key: the wire key charset
@@ -87,17 +88,28 @@ bool pointer_matches(const OutcomeRule& rule, const Json& doc) {
     return literal_equals(*v, *rule.literal);
 }
 
-/// A rule needed the body and it was unusable: a mutation with a success status is an assumed
-/// effect, any other mutation status is ambiguous, a read failed.
-void set_undecidable(Evaluation& e, bool mutation, int status) {
-    e.outcome = !mutation                    ? Out::ReadFailed
-                : in_range(status, 200, 299) ? Out::EffectAssumed
-                                             : Out::Ambiguous;
+/// Does `rule` match `doc`? Its pointer first, then its conditions.
+Truth rule_matches(const OutcomeRule& rule, const Json& doc, VisitBudget& budget) {
+    if (rule.pointer.has_value() && !pointer_matches(rule, doc))
+        return Truth::False;
+    return conditions_hold(rule.when, doc, budget);
+}
+
+/// A rule needed the body and it was unusable, or one of its conditions was in doubt: a read failed
+/// and a mutation is ambiguous. The one exception is a mutation's success status that no rule with
+/// conditions covers, which is an assumed effect: conditions are there because the status alone
+/// does not say what the vendor did, whichever rule was reached first.
+void set_undecidable(Evaluation& e, const RequestDefinition& def, bool mutation, int status) {
+    const bool conditional = std::ranges::any_of(def.rules, [&](const OutcomeRule& rule) {
+        return !rule.when.empty() && in_range(status, rule.status_lo, rule.status_hi);
+    });
+    const bool assumed = !conditional && in_range(status, 200, 299);
+    e.outcome = !mutation ? Out::ReadFailed : assumed ? Out::EffectAssumed : Out::Ambiguous;
     e.undecidable = true;
 }
 
 /// The rule at `index` matched: its outcome. The definition passed validate_definition (the caller
-/// checks), so the outcome is one of the six the enum names; to_contract's empty answer cannot
+/// checks), so the outcome is one of the seven the enum names; to_contract's empty answer cannot
 /// happen and is read as Ambiguous / ReadFailed rather than dereferenced.
 void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation) {
     e.by_rule = true;
@@ -142,18 +154,19 @@ Out unmatched_read(int status) {
 
 /// Steps 1 to 3 of the evaluation.
 void decide(const RequestDefinition& def, const CompleteResponse& response, LazyBody& body,
-            bool mutation, Evaluation& e) {
+            VisitBudget& budget, bool mutation, Evaluation& e) {
     for (std::size_t i = 0; i < def.rules.size(); ++i) {
         const auto& rule = def.rules[i];
         if (!in_range(response.status, rule.status_lo, rule.status_hi))
             continue;
-        if (rule.pointer.has_value()) {
+        if (rule.pointer.has_value() || !rule.when.empty()) {
             const Json* doc = body.get();
-            if (doc == nullptr) {
-                set_undecidable(e, mutation, response.status);
+            const Truth matches = doc != nullptr ? rule_matches(rule, *doc, budget) : Truth::Doubt;
+            if (matches == Truth::Doubt) {
+                set_undecidable(e, def, mutation, response.status);
                 return;
             }
-            if (!pointer_matches(rule, *doc))
+            if (matches == Truth::False)
                 continue;
         }
         apply_rule(e, rule, i, mutation);
@@ -223,16 +236,17 @@ std::optional<ExtractFault> refuse_value(std::string_view s) noexcept {
 }
 
 /// Step 4. Returns true when a reference spec could not be read.
-bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView headers, Extracted& out) {
-    // The body is parsed here only when a JSON pointer spec exists. An unusable body is a null
-    // scope: every pointer spec is then Absent, a header spec reads its header as usual.
+bool extract_all(const RequestDefinition& def, LazyBody& body, VisitBudget& budget,
+                 HeaderView headers, Extracted& out) {
+    // The body is parsed here only when a spec reads it. An unusable body is a null scope: every
+    // such spec is then Absent, a header spec reads its header as usual.
     const bool needs_body = std::ranges::any_of(def.extraction, [](const ExtractionSpec& e) {
-        return e.source == ExtractionSource::JsonPointer;
+        return e.source != ExtractionSource::ResponseHeader;
     });
     const Json* scope = needs_body ? body.get() : nullptr;
     bool reference_failed = false;
     for (const auto& spec : def.extraction) {
-        auto value = extract_one(spec, scope, headers);
+        auto value = extract_one(spec, scope, headers, budget);
         if (!value.has_value()) {
             out.faults.emplace_back(spec.name, value.error());
             reference_failed = reference_failed || spec.is_reference;
@@ -247,8 +261,9 @@ bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView header
 
 // --- probe --------------------------------------------------------------------------------------
 
-/// A 2xx answer that is not a complete, checked list, or a refused definition or wire key at any
-/// status: a read that failed, undecidable. No rule decided the verdict, so no rule is named.
+/// A 2xx answer that is not a complete, checked list or a readable job answer, or a refused
+/// definition or wire key at any status: a read that failed, undecidable. No rule decided the
+/// verdict, so no rule is named.
 void probe_unreadable(Evaluation& e) {
     e.outcome = Out::ReadFailed;
     e.by_rule = false;
@@ -287,10 +302,62 @@ void read_probe_reference(const PackPointer& pointer, const Json& row, HeaderVie
         out.reference_fault = value.error();
 }
 
+// --- jobs ---------------------------------------------------------------------------------------
+
+/// A `job_started` rule decided: read the job's reference from the body, by extract_one's rules for
+/// a reference, and keep it only when it is a job reference. Otherwise the job is recorded with no
+/// reference and the response is an unclear send, whose cause is undecidable.
+void read_job_start(const RequestDefinition& def, LazyBody& body, VisitBudget& budget,
+                    HeaderView headers, ResponseVerdict& verdict) {
+    verdict.job.emplace();
+    if (def.job.has_value()) {
+        ExtractionSpec spec;
+        spec.name = "job_reference";
+        spec.source = ExtractionSource::JsonPointer;
+        spec.pointer = def.job->reference;
+        spec.is_reference = true;
+        auto value = extract_one(spec, body.get(), headers, budget);
+        if (value.has_value() && is_job_reference(*value)) {
+            verdict.job->reference = std::move(*value);
+            return;
+        }
+    }
+    verdict.evaluation.outcome = Out::Ambiguous;
+    verdict.evaluation.undecidable = true;
+}
+
+/// Does `set` hold in `doc`? An empty or absent set is false: conditions_hold says true for no
+/// conditions, and a set that is not declared says nothing about the job.
+Truth judge_set(const std::vector<Condition>& set, const Json& doc, VisitBudget& budget) {
+    if (set.empty())
+        return Truth::False;
+    return conditions_hold(set, doc, budget);
+}
+
+/// What the four sets (succeeded, partial, failed, running, in that order) say: the one that holds
+/// when exactly one does and the others are false; otherwise Unclear, whether none holds, two or
+/// more do, or any is in doubt.
+JobFinding pick_job_finding(const std::array<Truth, 4>& held) noexcept {
+    constexpr std::array<JobFinding, 4> kFindings{JobFinding::Succeeded, JobFinding::Partial,
+                                                  JobFinding::Failed, JobFinding::Running};
+    std::optional<std::size_t> hit;
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        if (held[i] == Truth::Doubt)
+            return JobFinding::Unclear;
+        if (held[i] == Truth::True) {
+            if (hit.has_value())
+                return JobFinding::Unclear;
+            hit = i;
+        }
+    }
+    return hit.has_value() ? kFindings[*hit] : JobFinding::Unclear;
+}
+
 } // namespace
 
-std::expected<std::string, ExtractFault>
-extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers) {
+std::expected<std::string, ExtractFault> extract_one(const ExtractionSpec& spec,
+                                                     const nlohmann::json* scope,
+                                                     HeaderView headers, VisitBudget& budget) {
     std::expected<std::string, ExtractFault> raw = std::unexpected(ExtractFault::Absent);
     switch (spec.source) {
     case ExtractionSource::JsonPointer:
@@ -298,6 +365,10 @@ extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView 
         break;
     case ExtractionSource::ResponseHeader:
         raw = read_header_value(spec, headers);
+        break;
+    case ExtractionSource::FirstElement:
+        if (scope != nullptr && spec.first.has_value())
+            raw = read_pointer_value(spec, first_match(*spec.first, *scope, budget).element);
         break;
     case ExtractionSource::kCount:
         break;
@@ -332,19 +403,26 @@ ResponseVerdict evaluate_response(const RequestDefinition& def, const CompleteRe
 
     const bool mutation = def.effect == Effect::Mutation;
     LazyBody body{response};
-    decide(def, response, body, mutation, e);
+    VisitBudget budget; // one for the response: its rules and its extractions share it
+    decide(def, response, body, budget, mutation, e);
 
-    // A read with `matches` is answered by evaluate_probe; a plain verdict of Delivered for it
-    // would read an unchecked list as a finding.
-    if (def.matches.has_value() && e.outcome == Out::Delivered) {
+    // A read with `matches` is answered by evaluate_probe and a job poll by evaluate_job_poll; a
+    // plain verdict of Delivered for either would read an unchecked answer as a finding.
+    if ((def.matches.has_value() || is_job_poll(def)) && e.outcome == Out::Delivered) {
         probe_unreadable(e);
         return verdict;
     }
 
+    if (e.outcome == Out::JobStarted)
+        read_job_start(def, body, budget, response.headers, verdict);
+
     if (mutation && e.outcome == Out::Delivered &&
-        extract_all(def, body, response.headers, verdict.extracted)) {
+        extract_all(def, body, budget, response.headers, verdict.extracted)) {
         e.outcome = Out::EffectAssumed;
     }
+    // A job never assumes its effect: the answer that would have said so says unclear.
+    if (def.job.has_value() && e.outcome == Out::EffectAssumed)
+        e.outcome = Out::Ambiguous;
     return verdict;
 }
 
@@ -363,7 +441,8 @@ ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_
     }
 
     LazyBody body{response};
-    decide(def, response, body, /*mutation=*/false, e);
+    VisitBudget budget;
+    decide(def, response, body, budget, /*mutation=*/false, e);
     if (e.outcome != Out::Delivered)
         return verdict; // the rules or the table said something else (or the body was unusable)
 
@@ -382,6 +461,44 @@ ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_
                                     : ProbeFinding::Many;
     if (*verdict.finding == ProbeFinding::One && m.reference_pointer.has_value())
         read_probe_reference(*m.reference_pointer, list->front(), response.headers, verdict);
+    return verdict;
+}
+
+JobVerdict evaluate_job_poll(const RequestDefinition& start, const RequestDefinition& poll,
+                             const CompleteResponse& response, const EvalContext& ctx) {
+    JobVerdict verdict;
+    Evaluation& e = verdict.evaluation;
+    e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);
+
+    // Fail closed, as evaluate_probe does: no finding unless both definitions are valid, `start`
+    // declares a job and names `poll` as its poll, and `poll` is a job poll.
+    if (validate_definition(start).has_value() || validate_definition(poll).has_value() ||
+        !start.job.has_value() || start.job->poll != poll.id || !is_job_poll(poll)) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    LazyBody body{response};
+    VisitBudget budget; // one for the answer: the poll's rules and the four sets share it
+    decide(poll, response, body, budget, /*mutation=*/false, e);
+    if (e.outcome != Out::Delivered)
+        return verdict; // the rules or the table said something else (or the body was unusable)
+
+    // Only a 200, 201 or 202 with a usable body is read.
+    const bool status_ok = response.status >= 200 && response.status <= 202;
+    const Json* doc = status_ok ? body.get() : nullptr;
+    if (doc == nullptr) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    // All four sets are judged every time, in this order, so the order a pack states them in
+    // cannot decide the answer.
+    const JobDecl& job = *start.job;
+    const std::array<Truth, 4> held{
+        judge_set(job.succeeded, *doc, budget), judge_set(job.partial, *doc, budget),
+        judge_set(job.failed, *doc, budget), judge_set(job.running, *doc, budget)};
+    verdict.finding = pick_job_finding(held);
     return verdict;
 }
 

@@ -29,6 +29,7 @@
  */
 
 #include "audit_store.hpp"
+#include <yuzu/server/auth.hpp>
 #include "auth_routes.hpp"
 #include "data_inventory_routes.hpp"
 #include "engine_principal_store.hpp"

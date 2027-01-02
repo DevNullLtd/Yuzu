@@ -44,32 +44,60 @@ std::string rec(std::initializer_list<std::string_view> fields) {
     return out;
 }
 
-const std::string kCfg = rec({"cfg", "schema", "1"});
-const std::string kEmptyReport = kCfg + rec({"st", "av_product", "unavailable", "agent:no_status_row"}) +
+const std::string kCfg = rec({"cfg", "schema", "2"});
+const std::string kNoServices = rec({"st", "service", "ok", "-"});
+const std::string kEmptyReport = kCfg +
+                                 rec({"st", "av_product", "unavailable", "agent:no_status_row"}) +
                                  rec({"st", "av_status", "disabled", "switched_off"}) +
-                                 rec({"st", "encryption", "unsupported", "-"});
+                                 rec({"st", "encryption", "unsupported", "-"}) + kNoServices;
 
 // The report agents/core's test pins byte for byte (tests/unit/test_sync_source_protection.cpp).
-constexpr std::string_view kAgentPinned =
-    "cfg\x1f" "schema\x1f" "1\x1e"
-    "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-    "av_product\x1f" "Acme Guard\x1f" "active\x1e"
-    "av_product\x1f" "Zed AV\x1f" "inactive\x1e"
-    "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
-    "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
-    "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
+constexpr std::string_view kAgentPinned = "cfg\x1f"
+                                          "schema\x1f"
+                                          "2\x1e"
+                                          "st\x1f"
+                                          "av_product\x1f"
+                                          "ok\x1f"
+                                          "-\x1e"
+                                          "av_product\x1f"
+                                          "Acme Guard\x1f"
+                                          "active\x1e"
+                                          "av_product\x1f"
+                                          "Zed AV\x1f"
+                                          "inactive\x1e"
+                                          "st\x1f"
+                                          "av_status\x1f"
+                                          "ok\x1f"
+                                          "-\x1e"
+                                          "av_status\x1f"
+                                          "enabled\x1f"
+                                          "2026-12-01\x1e"
+                                          "st\x1f"
+                                          "encryption\x1f"
+                                          "constrained\x1f"
+                                          "host:limited\x1e"
+                                          "st\x1f"
+                                          "service\x1f"
+                                          "ok\x1f"
+                                          "-\x1e"
+                                          "service\x1f"
+                                          "Spooler\x1f"
+                                          "not_found\x1e"
+                                          "service\x1f"
+                                          "sshd\x1f"
+                                          "running\x1e";
 
 std::string refusal(std::string_view blob) {
     const auto r = parse_protection_blob(blob);
     return r ? std::string{"ACCEPTED"} : r.error();
 }
 
-// A full report whose three sections are all `ok`, with `rows` after each status record.
+// A full report whose four sections are all `ok`, with `rows` after each status record.
 std::string ok_report(const std::string& products, const std::string& status,
-                      const std::string& volumes) {
+                      const std::string& volumes, const std::string& services = "") {
     return kCfg + rec({"st", "av_product", "ok", "-"}) + products +
            rec({"st", "av_status", "ok", "-"}) + status + rec({"st", "encryption", "ok", "-"}) +
-           volumes;
+           volumes + rec({"st", "service", "ok", "-"}) + services;
 }
 
 } // namespace
@@ -91,6 +119,12 @@ TEST_CASE("protection ingest: the report the agent pins parses to its sections a
     CHECK(r->sections[2].level == "constrained");
     CHECK(r->sections[2].reason == "host:limited");
     CHECK(r->volumes.empty());
+    CHECK(r->sections[3].level == "ok");
+    REQUIRE(r->services.size() == 2);
+    CHECK(r->services[0].name == "Spooler");
+    CHECK(r->services[0].state == "not_found");
+    CHECK(r->services[1].name == "sshd");
+    CHECK(r->services[1].state == "running");
     // The hash is of the bytes as received.
     CHECK(protection_raw_hash(kAgentPinned).size() == 64);
     CHECK(protection_raw_hash(kAgentPinned) == protection_raw_hash(std::string{kAgentPinned}));
@@ -123,15 +157,16 @@ TEST_CASE("protection ingest: a missing, repeated or out-of-order status record 
           "[protection_ingest][parse]") {
     const std::string a = rec({"st", "av_product", "unavailable", "-"});
     const std::string b = rec({"st", "av_status", "unavailable", "-"});
-    const std::string c = rec({"st", "encryption", "unavailable", "-"});
+    const std::string c = rec({"st", "encryption", "unavailable", "-"}) + kNoServices;
     CHECK(refusal(kCfg + a + b + c) == "ACCEPTED");
+    CHECK(refusal(kCfg + a + b + rec({"st", "encryption", "unavailable", "-"})) == "status_order");
     CHECK(refusal(kCfg + a + b) == "status_order");
     CHECK(refusal(kCfg) == "status_order");
     CHECK(refusal(kCfg + a + a + b + c) == "status_order");
     CHECK(refusal(kCfg + b + a + c) == "status_order");
     CHECK(refusal(kCfg + a + b + c + c) == "status_order");
     CHECK(refusal(a + b + c) == "bad_cfg");
-    CHECK(refusal(rec({"cfg", "schema", "2"}) + a + b + c) == "bad_version");
+    CHECK(refusal(rec({"cfg", "schema", "1"}) + a + b + c) == "bad_version");
     CHECK(refusal(rec({"cfg", "schema"}) + a + b + c) == "bad_cfg");
     CHECK(refusal(rec({"st", "av_product", "unavailable"}) + b + c) == "bad_cfg");
     CHECK(refusal(kCfg + rec({"st", "av_product", "unavailable"}) + b + c) == "bad_status");
@@ -141,19 +176,21 @@ TEST_CASE("protection ingest: a missing, repeated or out-of-order status record 
 TEST_CASE("protection ingest: an unknown level, or rows under a non-ok level, refuse the report",
           "[protection_ingest][parse]") {
     const std::string b = rec({"st", "av_status", "unavailable", "-"});
-    const std::string c = rec({"st", "encryption", "unavailable", "-"});
+    const std::string c = rec({"st", "encryption", "unavailable", "-"}) + kNoServices;
     CHECK(refusal(kCfg + rec({"st", "av_product", "OK", "-"}) + b + c) == "bad_level");
     CHECK(refusal(kCfg + rec({"st", "av_product", "partial", "-"}) + b + c) == "bad_level");
     CHECK(refusal(kCfg + rec({"st", "av_product", "constrained", "-"}) +
                   rec({"av_product", "A", "active"}) + b + c) == "rows_under_non_ok");
-    CHECK(refusal(kCfg + rec({"st", "av_product", "unavailable", "-"}) + b + c +
-                  rec({"encryption", "C:", "encrypted", "aes"})) == "rows_under_non_ok");
+    CHECK(refusal(kCfg + rec({"st", "av_product", "unavailable", "-"}) + b +
+                  rec({"st", "encryption", "unavailable", "-"}) +
+                  rec({"encryption", "C:", "encrypted", "aes"}) + kNoServices) ==
+          "rows_under_non_ok");
 }
 
 TEST_CASE("protection ingest: a reason outside the grammar refuses the whole report",
           "[protection_ingest][parse]") {
     const std::string b = rec({"st", "av_status", "unavailable", "-"});
-    const std::string c = rec({"st", "encryption", "unavailable", "-"});
+    const std::string c = rec({"st", "encryption", "unavailable", "-"}) + kNoServices;
     const auto reason = GENERATE(as<std::string>{}, "a b", "a|b", "a\x01" "b", "a\nb", "",
                                  std::string(65, 'r'));
     CHECK(refusal(kCfg + rec({"st", "av_product", "unavailable", reason}) + b + c) == "bad_reason");
@@ -278,6 +315,43 @@ TEST_CASE("protection ingest: a product name is scrubbed to UTF-8 before the cla
     const auto over = parse_protection_blob(
         ok_report(rec({"av_product", std::string(129, 'n'), "active"}), "", ""));
     CHECK(over->av_products[0].name.size() == 128);
+}
+
+TEST_CASE("protection ingest: a service row is a valid name and one of three states",
+          "[protection_ingest][parse]") {
+    const auto services = [](const std::string& rows) {
+        return ok_report("", "", "", rows);
+    };
+    for (const char* v : {"running", "stopped", "not_found"})
+        CHECK(refusal(services(rec({"service", "sshd", v}))) == "ACCEPTED");
+    for (const char* v : {"active", "Running", ""})
+        CHECK(refusal(services(rec({"service", "sshd", v}))) == "bad_row");
+    CHECK(refusal(services(rec({"service", "sshd", "running", "x"}))) == "bad_row");
+    // The agent's accept and refuse table (test_sync_source_protection.cpp).
+    for (const auto& name : std::vector<std::string>{
+             "sshd", "sshd.service", "getty@tty1", "com.example.agent", "SQL Server",
+             "MSSQL$SQLEXPRESS", "a:b_c-d", std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK(refusal(services(rec({"service", name, "running"}))) == "ACCEPTED");
+    }
+    for (const auto& name : std::vector<std::string>{
+             "", std::string(97, 'n'), " sshd", "sshd ", "a|b", "a=b", "a\\b", "a/b", "a\nb",
+             "a\x1f"
+             "b",
+             std::string("a\0b", 3), "caf\xc3\xa9"}) {
+        CAPTURE(name);
+        CHECK(refusal(services(rec({"service", name, "running"}))) == "bad_row");
+    }
+    CHECK(refusal(services(rec({"service", "a", "running"}) + rec({"service", "a", "stopped"}))) ==
+          "duplicate_row");
+    const auto rows = [&services](int n) {
+        std::string out;
+        for (int i = 0; i < n; ++i)
+            out += rec({"service", "s" + std::to_string(i), "running"});
+        return services(out);
+    };
+    CHECK(refusal(rows(16)) == "ACCEPTED");
+    CHECK(refusal(rows(17)) == "row_cap");
 }
 
 // ── The ingest seam over a real store ────────────────────────────────────────

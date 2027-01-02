@@ -78,7 +78,7 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
-#include <yuzu/server/auth.hpp> // auth::Session, effective_role, role_to_string
+#include <yuzu/server/auth_types.hpp> // auth::Session, effective_role, role_to_string
 
 #include <functional>
 #include <optional>

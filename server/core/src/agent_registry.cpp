@@ -38,7 +38,7 @@
 #include "tag_store.hpp"
 #include "web_utils.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 #include <yuzu/log_token.hpp>
 
 namespace yuzu::server::detail {
@@ -1346,6 +1346,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
         {"os_info.last_boot", "Time of the last boot as unix seconds; it moves only on a restart or when the system clock is stepped"},
         {"os_info.install_date", "Operating system install date as unix seconds (Windows InstallDate; the birth time of the root filesystem on Linux; when Setup Assistant last completed on macOS)"},
+        {"os_info.support_end", "End-of-support date the OS itself declares (os-release SUPPORT_END, Linux only)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
@@ -1441,6 +1442,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // certificates
         {"certificates.delete", "Delete the one certificate a discover row names by its occurrence id (the occ_id column), found again in the same call, from a system store, a keychain or a trust directory file that holds that certificate alone"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.login_keychain", "macOS: report the certificates of a signed-in user's login keychain, read in that user's session; session_user names the user, otherwise the console user"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
         {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
         {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
@@ -3778,9 +3780,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int plugin_reject_unknown = 0;
     int plugin_reject_malformed = 0;
     int plugin_reject_over_cap = 0;
-    // #5332: agents whose daily sync of a source is skipping, one series per source. Only
-    // `protection` sets a skip reason in this build, so `installed_software` publishes 0. The tag
-    // keys are std::string because get_view below takes const std::string&.
+    // #5332: agents whose daily sync of a source is skipping, one series for each of the two
+    // sources in `kSyncSkip`. `protection` and `os_support` set a skip reason; `installed_software`
+    // sets none, so it publishes 0, and `os_support` has no series. The tag keys are std::string
+    // because get_view below takes const std::string&.
     struct SyncSkipSource {
         std::string source;
         std::string key;

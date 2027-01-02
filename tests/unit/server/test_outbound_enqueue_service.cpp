@@ -36,6 +36,9 @@ public:
     std::vector<std::string> cleared_ids;
     mutable int key_lookups = 0;
     mutable int room_checks = 0;
+    mutable std::string room_submitter;
+    mutable std::int64_t room_body_bytes = -1;
+    mutable std::int64_t room_requests = -1;
 
     bool open() const override { return is_open; }
     std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
@@ -52,8 +55,12 @@ public:
         ++key_lookups;
         return key_hit;
     }
-    std::expected<bool, RequestError> has_room(std::string_view, std::int32_t) const override {
+    std::expected<bool, RequestError> has_room(std::string_view submitter, std::int64_t body_bytes,
+                                               std::int64_t requests) const override {
         ++room_checks;
+        room_submitter = std::string{submitter};
+        room_body_bytes = body_bytes;
+        room_requests = requests;
         return room;
     }
     std::expected<bool, RequestError> mark_submit_audit_written(std::string_view id) override {
@@ -119,10 +126,35 @@ TEST_CASE("submit: a good request is stored once, bound to its pack and payload"
     CHECK(row.ttl == kDefaultTtl);
     CHECK(static_cast<std::size_t>(row.body_bytes) ==
           std::string{R"({"title":"secret-title-value"})"}.size());
-    // The stored variables are the exact bytes the digest covers.
-    CHECK(row.payload_digest == *payload_digest("example_api", 1, row.pack_digest, "create_record",
-                                                7, kOutboundRegistryVersion, row.variables));
+    // The stored variables are the exact bytes the digest covers. The pack states registry version
+    // 6, and the digest binds that number, not the highest one the server reads.
+    REQUIRE(rig.catalogue.find_pack("example_api")->registry_version() == 6);
+    CHECK(row.payload_digest ==
+          *payload_digest("example_api", 1, row.pack_digest, "create_record", 7, 6, row.variables));
     CHECK(row.variables.find("secret-title-value") != std::string::npos);
+}
+
+TEST_CASE("submit: the payload digest binds the registry version the pack states",
+          "[outbound_enqueue]") {
+    // The same pack twice, stating 6 and then 7: the digest binds the number each states.
+    for (const std::uint32_t version : {6u, 7u}) {
+        INFO(version);
+        std::string json = yuzu::test::request_pack_json();
+        const std::string six = R"("registry_version": 6)";
+        const auto at = json.find(six);
+        REQUIRE(at != std::string::npos);
+        json.replace(at, six.size(), R"("registry_version": )" + std::to_string(version));
+        Rig rig;
+        rig.catalogue = yuzu::test::request_catalogue(json);
+        REQUIRE(rig.catalogue.find_pack("example_api")->registry_version() == version);
+        REQUIRE(rig.service.submit(rig.request()).has_value());
+        const auto& row = rig.backend.stored.at(0);
+        CHECK(row.payload_digest == *payload_digest("example_api", 1, row.pack_digest,
+                                                    "create_record", 7, version, row.variables));
+        CHECK(row.payload_digest != *payload_digest("example_api", 1, row.pack_digest,
+                                                    "create_record", 7, 13 - version,
+                                                    row.variables));
+    }
 }
 
 TEST_CASE("submit: the audit rows are an attempt and an outcome and hold no request value",
@@ -374,6 +406,129 @@ TEST_CASE("dry run: a check request is refused before the connection is read",
     CHECK(gone.backend.connection_reads == 0);
 }
 
+namespace {
+
+/// A mutation that only starts a job and the read that asks about it. The read is a job poll: it
+/// is never queued by a submitter.
+const char* const kJobPack =
+    R"({"pack_format":1,"registry_version":8,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"start_job","effect":"mutation","method":"post","path_segments":["jobs"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"title":{"$var":"title"}},)"
+    R"("rules":[{"status_lo":202,"status_hi":202,"outcome":"job_started"}],)"
+    R"("guarantee":{"class":"none"},)"
+    R"("job":{"reference":"/id","poll":"read_job","interval_seconds":30,"max_wait_seconds":3600,)"
+    R"("succeeded":[{"pointer":"/state","op":"eq","value":"done"}],)"
+    R"("failed":[{"pointer":"/state","op":"eq","value":"failed"}],)"
+    R"("running":[{"pointer":"/state","op":"eq","value":"running"}]}},)"
+    R"({"id":"read_job","effect":"read","method":"get",)"
+    R"("path_segments":["jobs",{"$job_ref":true},"state"]},)"
+    R"({"id":"read_job_by_query","effect":"read","method":"get","path_segments":["jobs"],)"
+    R"("query":[{"name":"id","value":{"$job_ref":true}}]}]})";
+
+/// A rig over the job pack whose connection allows every definition of it.
+void use_job_pack(Rig& rig) {
+    rig.catalogue = yuzu::test::request_catalogue(kJobPack);
+    rig.backend.conn->spec.allowed = {{"example_api", "start_job"},
+                                      {"example_api", "read_job"},
+                                      {"example_api", "read_job_by_query"}};
+}
+
+SubmitRequest poll_request(const Rig& rig, const char* id) {
+    auto r = rig.request();
+    r.definition_id = id;
+    r.caller_key.reset();
+    r.variables.clear();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("submit: a job poll is refused right after the definition is found, before the "
+          "connection is read",
+          "[outbound_enqueue][outbound_job]") {
+    for (const char* id : {"read_job", "read_job_by_query"}) {
+        INFO(id);
+        yuzu::MetricsRegistry metrics;
+        Rig rig;
+        use_job_pack(rig);
+        rig.service.set_metrics(&metrics);
+        const auto out = rig.service.submit(poll_request(rig, id));
+        REQUIRE_FALSE(out.has_value());
+        CHECK(error_of(out) == Err::DefinitionNotAllowed);
+        CHECK(rig.backend.connection_reads == 0);
+        CHECK(rig.backend.stored.empty());
+        CHECK(rig.rows.empty());
+        CHECK(metrics.serialize().find(
+                  "yuzu_server_outbound_submit_refused_total{reason=\"definition_"
+                  "not_allowed\"} 1") != std::string::npos);
+
+        // Whatever the connection would have said, the answer is the same: it is never read.
+        for (const auto& arrange : std::vector<std::function<void(FakeBackend&)>>{
+                 [](FakeBackend& b) { b.conn = std::unexpected(ConnectionError::NotFound); },
+                 [](FakeBackend& b) {
+                     b.conn = std::unexpected(ConnectionError::StoreUnavailable);
+                 },
+                 [](FakeBackend& b) {
+                     b.conn->paused = true;
+                 }}) {
+            Rig other;
+            use_job_pack(other);
+            arrange(other.backend);
+            CHECK(error_of(other.service.submit(poll_request(other, id))) ==
+                  Err::DefinitionNotAllowed);
+            CHECK(other.backend.connection_reads == 0);
+        }
+
+        // A caller key, an ordering key and a ttl do not change it.
+        auto keyed = poll_request(rig, id);
+        keyed.caller_key = "order-42";
+        keyed.ordering_key = "lane-1";
+        keyed.ttl = std::chrono::seconds{60};
+        CHECK(error_of(rig.service.submit(keyed)) == Err::DefinitionNotAllowed);
+        CHECK(rig.backend.connection_reads == 0);
+
+        // The syntax checks and the unknown-definition check still come first.
+        auto bad = poll_request(rig, id);
+        bad.ttl = std::chrono::seconds{0};
+        CHECK(error_of(rig.service.submit(bad)) == Err::BadTtl);
+        bad = poll_request(rig, id);
+        bad.definition_id = "nope";
+        CHECK(error_of(rig.service.submit(bad)) == Err::UnknownDefinition);
+    }
+}
+
+TEST_CASE("dry run: a job poll is refused before the connection is read",
+          "[outbound_enqueue][outbound_job]") {
+    Rig rig;
+    use_job_pack(rig);
+    CHECK(error_of(rig.service.dry_run(poll_request(rig, "read_job"))) ==
+          Err::DefinitionNotAllowed);
+    CHECK(error_of(rig.service.dry_run(poll_request(rig, "read_job_by_query"))) ==
+          Err::DefinitionNotAllowed);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.backend.key_lookups == 0);
+    CHECK(rig.backend.room_checks == 0);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("submit: the mutation that starts a job is queued, and its dry render needs no reference",
+          "[outbound_enqueue][outbound_job]") {
+    Rig rig;
+    use_job_pack(rig);
+    auto r = poll_request(rig, "start_job");
+    r.variables = {{"title", "hello"}};
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(static_cast<std::size_t>(dry->body_bytes) == std::string{R"({"title":"hello"})"}.size());
+    const auto out = rig.service.submit(r);
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    CHECK(rig.backend.stored[0].definition_id == "start_job");
+    CHECK(rig.catalogue.find_pack("example_api")->registry_version() == 8);
+    CHECK(rig.backend.connection_reads >= 1);
+}
+
 TEST_CASE("submit: a class ProbeReconcile mutation is queued, and its dry render holds a wire key",
           "[outbound_enqueue][outbound_probe]") {
     Rig rig;
@@ -596,12 +751,11 @@ TEST_CASE("submit: an ordering key is stored, bound into the payload digest and 
     CHECK(with_key.ordering_key == "record:42");
     CHECK_FALSE(without.ordering_key.has_value());
     CHECK(with_key.payload_digest == *payload_digest("example_api", 1, with_key.pack_digest,
-                                                     "create_record", 7, kOutboundRegistryVersion,
-                                                     with_key.variables, "record:42"));
+                                                     "create_record", 7, 6, with_key.variables,
+                                                     "record:42"));
     // The unkeyed row's digest is the one computed with no ordering key at all.
     CHECK(without.payload_digest == *payload_digest("example_api", 1, without.pack_digest,
-                                                    "create_record", 7, kOutboundRegistryVersion,
-                                                    without.variables));
+                                                    "create_record", 7, 6, without.variables));
     CHECK(with_key.payload_digest != without.payload_digest);
     // The audit rows say only whether there was a key, never its value.
     CHECK(rig.rows.at(1).detail.find("ordered=true") != std::string::npos);
@@ -948,4 +1102,152 @@ TEST_CASE("dry run: a backend that cannot look a key up refuses (the base defaul
                                    }};
     Rig sample;
     CHECK(error_of(service.dry_run(sample.request())) == Err::Unavailable);
+}
+
+// --- the batch: a place in the rows, room for several, and the call's own rows ------------------
+
+TEST_CASE("submit: a request of a batch shows its place in every row, and a single one shows none",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    auto r = rig.request();
+    r.batch_item = "3/40";
+    REQUIRE(rig.service.submit(r).has_value());
+    REQUIRE(rig.rows.size() == 2);
+    for (const auto& row : rig.rows)
+        CHECK(row.detail.find(" item=3/40") != std::string::npos);
+    Rig single;
+    REQUIRE(single.service.submit(single.request()).has_value());
+    for (const auto& row : single.rows)
+        CHECK(row.detail.find("item=") == std::string::npos);
+    // The failure row of a refused store write says it too.
+    Rig failed;
+    failed.backend.result = std::unexpected(Err::DbError);
+    auto f = failed.request();
+    f.batch_item = "2/5";
+    CHECK(error_of(failed.service.submit(f)) == Err::DbError);
+    REQUIRE(failed.rows.size() == 2);
+    CHECK(failed.rows[1].result == "failure");
+    CHECK(failed.rows[1].detail.find(" item=2/5") != std::string::npos);
+}
+
+TEST_CASE("submit: the place of a batch request cannot forge a field of the row",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    auto r = rig.request();
+    r.batch_item = "1/2 token=forged";
+    REQUIRE(rig.service.submit(r).has_value());
+    for (const auto& row : rig.rows) {
+        CHECK(row.detail.find("token=forged") == std::string::npos);
+        CHECK(row.detail.find(" item=1/2_token_forged") != std::string::npos);
+    }
+}
+
+TEST_CASE("dry run: asks the backend for room for one request of its own size",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    REQUIRE(rig.service.dry_run(rig.request()).has_value());
+    CHECK(rig.backend.room_checks == 1);
+    CHECK(rig.backend.room_submitter == "alice");
+    CHECK(rig.backend.room_requests == 1);
+    CHECK(rig.backend.room_body_bytes ==
+          static_cast<std::int64_t>(std::string{R"({"title":"secret-title-value"})"}.size()));
+}
+
+TEST_CASE("room_for: passes the submitter, the bytes and the count to the backend, and its answer "
+          "back",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    const auto ok = rig.service.room_for("alice", 900, 5);
+    REQUIRE(ok.has_value());
+    CHECK(*ok);
+    CHECK(rig.backend.room_submitter == "alice");
+    CHECK(rig.backend.room_body_bytes == 900);
+    CHECK(rig.backend.room_requests == 5);
+    rig.backend.room = std::unexpected(Err::QueueFull);
+    CHECK(error_of(rig.service.room_for("alice", 1, 1)) == Err::QueueFull);
+    rig.backend.room = std::unexpected(Err::DbError);
+    CHECK(error_of(rig.service.room_for("alice", 1, 1)) == Err::DbError);
+    // Nothing is written or counted by a room check.
+    CHECK(rig.rows.empty());
+    CHECK(rig.backend.stored.empty());
+    // A submitter the store could not hold is refused before the backend is asked.
+    Rig bad;
+    CHECK(error_of(bad.service.room_for("", 1, 1)) == Err::BadSubmitter);
+    CHECK(bad.backend.room_checks == 0);
+}
+
+TEST_CASE("room_for: a backend that cannot count refuses (the base default fails closed)",
+          "[outbound_enqueue][outbound_batch]") {
+    class Bare final : public SubmitBackend {
+    public:
+        bool open() const override { return true; }
+        std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+            return yuzu::test::request_connection();
+        }
+        std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+            return std::unexpected(Err::DbError);
+        }
+    };
+    Bare backend;
+    const auto catalogue = yuzu::test::request_catalogue();
+    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) {
+                                       return true;
+                                   }};
+    CHECK(error_of(service.room_for("alice", 1, 1)) == Err::Unavailable);
+}
+
+TEST_CASE("write_batch_row: stores one row through the sink and says whether it was stored",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    SubmitAuditRow row{"alice",
+                       "corr-1",
+                       "outbound.request.submit_batch",
+                       "attempted",
+                       "batch",
+                       "items=3",
+                       {"agent", "203.0.113.9", "curl/8", "sess", "admin"}};
+    CHECK(rig.service.write_batch_row(row));
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].action == "outbound.request.submit_batch");
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[0].target_id == "batch");
+    CHECK(rig.rows[0].detail == "items=3");
+    CHECK(rig.rows[0].attribution.source_ip == "203.0.113.9");
+    rig.audit_ok = false;
+    CHECK_FALSE(rig.service.write_batch_row(row));
+    rig.audit_ok = true;
+    rig.throw_attempted = true;
+    CHECK_FALSE(rig.service.write_batch_row(row));
+    // No sink: not stored.
+    FakeBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue();
+    OutboundEnqueueService no_sink{backend, catalogue, SubmitAuditSink{}};
+    CHECK_FALSE(no_sink.write_batch_row(row));
+}
+
+TEST_CASE("write_batch_row: the principal and correlation id are made safe and cut as a submit's "
+          "are",
+          "[outbound_enqueue][outbound_batch]") {
+    Rig rig;
+    SubmitAuditRow row;
+    row.principal = "al ice=x,y\nz" + std::string(kMaxAuditPrincipalBytes + 50, 'p');
+    row.correlation_id = "c=1 2";
+    row.action = "outbound.request.submit_batch";
+    row.result = "attempted";
+    row.target_id = "batch";
+    REQUIRE(rig.service.write_batch_row(row));
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].principal.size() == kMaxAuditPrincipalBytes);
+    for (const char c : rig.rows[0].principal + rig.rows[0].correlation_id) {
+        CHECK(c != ' ');
+        CHECK(c != '=');
+        CHECK(c != ',');
+        CHECK(c != '\n');
+    }
+    // The cut never lands inside a multi-byte character, as in a submit.
+    Rig utf;
+    SubmitAuditRow u = row;
+    u.principal = std::string(kMaxAuditPrincipalBytes - 1, 'p') + "\xC3\xA9\xC3\xA9";
+    REQUIRE(utf.service.write_batch_row(u));
+    CHECK(utf.rows.at(0).principal == std::string(kMaxAuditPrincipalBytes - 1, 'p'));
 }

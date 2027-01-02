@@ -411,7 +411,9 @@ int main(int argc, char* argv[]) {
         ->each([&cfg](const std::string&) { cfg.no_default_certs = true; })
         ->envname("YUZU_NO_DEFAULT_CERTS");
     app.add_option("--ca-dir", cfg.ca_dir,
-                   "Directory for the built-in CA + default certs (default: platform cert dir)")
+                   "Directory for the built-in CA + default certs (default: platform cert dir); its "
+                   "subfolder outbound-client-keys holds the private keys of outbound client "
+                   "certificates")
         ->envname("YUZU_CA_DIR");
     app.add_option("--cert-san", cfg.cert_sans,
                    "Extra Subject Alternative Name for the auto-generated default certs "
@@ -1086,7 +1088,8 @@ int main(int argc, char* argv[]) {
                    "network does not announce them. A configured prefix asserts that a NAT64 "
                    "translator lives there and can permit HTTPS connections to ULA addresses "
                    "even when --oidc-allow-private-networks is off: declare only actual "
-                   "translation prefixes (always-refused addresses stay blocked). Default: none")
+                   "translation prefixes (always-refused addresses stay blocked). For outbound "
+                   "connections a prefix is not learned and can only refuse. Default: none")
         ->envname("YUZU_OIDC_NAT64_PREFIXES")
         ->check(CLI::Validator(
             [](const std::string& value) -> std::string {

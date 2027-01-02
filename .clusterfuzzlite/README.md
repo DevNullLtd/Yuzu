@@ -54,19 +54,31 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_deployment_parse` | deployment config fields + content_dist output | operator strings + agent bytes gate the mutating deploy step |
 | `fuzz_yaml_scan` | the in-tree YAML-subset scanner | only runtime consumer of `yaml_source`; authorization-load-bearing since #1215 |
 | `fuzz_guardian_rule_spec` | Guardian rule bodies + `dangerous_enforce_*` chokepoints | network-supplied specs gate enforce-mode promotion |
+| `fuzz_outbound_response` | the outbound REST engine's pack parser and its response evaluator (rules, conditions, extraction, the check request's list, and a job's start answer and poll answer) | a vendor's response body arrives from the network and decides whether a request is recorded as done, refused or uncertain; no body may throw, and an answer the rules could not decide must never read as `delivered` or `rejected` |
 | `fuzz_component_zip` | a Java archive's end-of-central-directory record and central directory | a planted jar's bytes decide what the agent reads and lists |
 | `fuzz_binary_header_pe` | a Windows executable's headers, section table, resource directory and version resource | any file under a searched root can be handed to the reader, so every offset and count is attacker-chosen |
 | `fuzz_binary_header_elf` | an ELF file's header, program headers, notes and dynamic section | same: a planted file decides what the agent reads |
 | `fuzz_binary_header_macho` | a Mach-O thin or universal file's headers and load commands | same: a planted file decides what the agent reads |
 | `fuzz_binary_version` | the version and product a PE, ELF or Mach-O file declares (the file search `version` and `product` filters), including a file that stops answering or changes mid-read | the agent reads the header of any name-matched file, so a planted file decides what the adapter reports |
 | `fuzz_component_native` | an ELF shared object's SONAME and a Mach-O (thin or fat) library's install name | a planted library's bytes decide what the agent reads and lists |
+| `fuzz_cert_openpgp` | the whole OpenPGP keyring read of a key file: de-armor, the secret check of every stream, the split into certificates and the decode of each | a planted keyring decides every packet length and count; no range a decode reports may leave the object, and a refusing budget must be said |
+| `fuzz_cert_ssh` | the whole SSH key file read (authorized_keys, known_hosts and bare public key grammars) and the decode of each blob | any account can write these files; a line, a base64 token and every length inside a blob are attacker-chosen |
+| `fuzz_cert_keybox` | the whole GnuPG keybox read: blob framing, secret check, keyblock split and the decode of each certificate | every blob offset and length comes from the file, and a secret blob must give no object at all |
+| `fuzz_cert_p11kit` | the whole p11-kit file read: stanzas, their trust attributes, certificate blocks and the decode of each | a planted trust file decides what the agent reports as trusted or distrusted |
+| `fuzz_cert_profiles` | the certificate payloads of configuration and provisioning profiles, through libxml2 | a planted profile reaches libxml2 and the walk over its tree; only certificate payloads may come out, inside every bound |
+| `fuzz_cert_pkcs12` | PKCS#12 (a fixed password and a small derivation budget) and DER and PEM PKCS#7, over OpenSSL, and the decode of each certificate | a planted keystore reaches OpenSSL and the safe walk; derivations stay inside the budget |
+| `fuzz_cert_nss` | the NSS `cert9.db` read over an in-memory SQLite image | a planted database supplies the schema, the pages and every value; only certificates and their trust may come out, inside the caps |
+| `fuzz_cert_protocols` | the nginx, Apache, java.security, swanctl, ipsec.conf, OpenVPN, NetworkManager, wpa_supplicant, ssh config, IIS, EAP profile, openssl.cnf, GnuTLS and crypto-policies parsers | the files can be written by a local account; every field must stay inside its bound and every partial answer must say why |
 
-Every target is deliberately **closure-light** (in-tree sources, the STL, and nlohmann where a target parses JSON) so this
-container needs no meson/vcpkg. The same sources build two ways:
+The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
+spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned
+source archives the Dockerfile fetches (SHA-256 checked), with the toolchain flags, so the libraries are instrumented
+like the targets. The same harness sources build two ways:
 
 - `build.sh` (here) — direct `$CXX` compile against `$LIB_FUZZING_ENGINE`.
 - `tests/fuzz/meson.build` — `-Dbuild_fuzzers=true` (clang only) for local
-  work, plus a deterministic seed-replay smoke in the `fuzz` meson suite.
+  work, plus a deterministic seed-replay smoke in the `fuzz` meson suite. It links the vcpkg builds of the libraries,
+  which carry no instrumentation: a smoke run of the seeds, not a fuzzing run of the libraries.
 
 **Adding a harness = edit both files** (each has a keep-in-sync banner),
 drop 2-3 seeds in `tests/fuzz/corpus/<target>/`, and add the new sources'
@@ -92,7 +104,10 @@ in `tests/fuzz/corpus/`.
   highest-value remaining parsers; both link RE2 (+abseil), which needs an
   instrumented from-source build in this container. Add via pinned clones in
   the Dockerfile once the harness set has soaked.
-- `certificates_profiles.hpp` (certificate payloads of configuration and provisioning profiles): it parses with libxml2, which is outside the closure above (in-tree sources, the STL, nlohmann). Its hostile-input cases run in the unit suite (`tests/unit/test_certificates_profiles.cpp`).
+- The certificates registry-fed parsers (`parse_schannel_protocol`,
+  `parse_schannel_algorithms`, `parse_schannel_suite_order`, `parse_httpsys`,
+  `parse_rdp`, `parse_sql_server`): their input is typed registry values, not
+  file bytes.
 - Dependabot watch on this Dockerfile's `base-builder` digest.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —

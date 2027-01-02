@@ -24,14 +24,21 @@
  * request, a response body and every string of an answer are zeroed before they are freed, so a
  * freed block that holds a needle is a copy that was not.
  *
+ * THE CA BUNDLE CASE. The reader of a custom CA bundle (outbound_tls.hpp) copies each block it
+ * reads into a buffer it wipes when it is done. A block that holds text that is not a certificate
+ * (a pasted key, for one) must leave no copy of that text in a freed block, so the case reads a
+ * block whose Base64 text is a marker and asks for a block that holds the marker anywhere.
+ *
  * WHAT IT DOES NOT OBSERVE. Bytes that sit in a string's small-string buffer (a credential or
  * a final value of 15 characters or fewer in libstdc++) are on the stack or inside the request,
  * not in a freed block; the header comment lists that residual as a known limit. The credentials
- * here are longer, so every copy of them is on the heap. Bytes inside httplib are out of reach
- * here. Linux only (malloc_usable_size from <malloc.h>): the meson entry is guarded the same way.
+ * here are longer, so every copy of them is on the heap. Bytes inside httplib, and the buffers
+ * OpenSSL allocates and frees itself while it reads a PEM block, are out of reach here. Linux only
+ * (malloc_usable_size from <malloc.h>): the meson entry is guarded the same way.
  */
 #include "outbound_credential_injection.hpp"
 #include "outbound_strict_json.hpp"
+#include "outbound_tls.hpp"
 #include "outbound_token.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -540,7 +547,7 @@ TEST_CASE("T-FREED a token call leaves no copy of the credential or of the answe
             try {
                 const TokenCall call = call_token_endpoint(
                     transport, oauth, "https", yuzu::server::DestinationPolicy::public_only(),
-                    credential, std::chrono::seconds{10});
+                    std::nullopt, credential, std::chrono::seconds{10});
                 (void)call;
             } catch (const std::runtime_error&) {
                 threw = true;
@@ -551,4 +558,53 @@ TEST_CASE("T-FREED a token call leaves no copy of the credential or of the answe
         CHECK(threw == c.throws);
         CHECK(with_needle == 0);
     }
+}
+
+// -- the CA bundle reader ------------------------------------------------------------------------
+
+namespace {
+
+// Valid Base64 text (a multiple of four characters) that decodes to bytes that are not a
+// certificate, longer than the inline buffer of a string.
+constexpr std::string_view kBlockMarker = "KEYBYTESmarkerKEYBYTESmarker0123456789ABCDEFGHIJ";
+static_assert(kBlockMarker.size() % 4 == 0 && kBlockMarker.size() > 15);
+
+std::string marked_block() {
+    std::string block{"-----BEGIN CERTIFICATE-----\n"};
+    block += kBlockMarker;
+    block += "\n-----END CERTIFICATE-----\n";
+    return block;
+}
+
+} // namespace
+
+TEST_CASE("T-FREED a refused CA block leaves no copy of its text in a freed block",
+          "[outbound_injection_freed]") {
+    const std::string input = marked_block();
+
+    // The control: the same scan finds the marker in an ordinary copy of the block that is not
+    // zeroed, so a zero count below is a result and not a blind scan.
+    std::size_t found = 0;
+    {
+        FreedBlockScan scan{kBlockMarker};
+        { const std::string leaky{input}; }
+        scan.stop();
+        found = scan.blocks_with_needle();
+    }
+    CHECK(found == 1);
+
+    std::expected<std::string, TlsFault> canonical;
+    std::vector<CaCertificateInfo> described;
+    std::size_t with_needle = 0;
+    {
+        FreedBlockScan scan{kBlockMarker};
+        canonical = canonical_ca_bundle(input);
+        described = describe_ca_bundle(input);
+        scan.stop();
+        with_needle = scan.blocks_with_needle();
+    }
+    REQUIRE_FALSE(canonical.has_value());
+    CHECK(canonical.error() == TlsFault::CaNotCertificates);
+    CHECK(described.empty());
+    CHECK(with_needle == 0);
 }

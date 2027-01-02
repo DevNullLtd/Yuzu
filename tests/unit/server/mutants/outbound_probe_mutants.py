@@ -324,8 +324,9 @@ MUTANTS = [
                                    "*count >= 1 ? ProbeFinding::One"))]),
     # 37 evaluate_response says Delivered for a read with `matches`
     ("37-evaluate-response-override-removed", T_O_OVERRIDE, [
-        (OUTCOME_CPP, replace_once("if (def.matches.has_value() && e.outcome == Out::Delivered) {",
-                                   "if (false) {"))]),
+        (OUTCOME_CPP, replace_once(
+            "if ((def.matches.has_value() || is_job_poll(def)) && e.outcome == Out::Delivered) {",
+            "if (is_job_poll(def) && e.outcome == Out::Delivered) {"))]),
     # 38 the wire key is not checked: a key that is no wire key still decides
     ("38-wire-key-check-removed", T_O_KEY, [
         (OUTCOME_CPP, replace_once("!is_wire_key(wire_key)) {", "false) {"))]),
@@ -335,9 +336,10 @@ MUTANTS = [
                                    "false || !def.matches"))]),
     # 40 an outcome that is not Delivered is not passed through: the body is read anyway
     ("40-non-delivered-outcome-not-passed-through", T_O_PASSED, [
-        (OUTCOME_CPP, replace_once("if (e.outcome != Out::Delivered)\n        return verdict;",
-                                   "if (e.outcome != Out::Delivered && false)\n"
-                                   "        return verdict;"))]),
+        (OUTCOME_CPP, in_region(PROBE_FN, FN_END,
+                                "if (e.outcome != Out::Delivered)\n        return verdict;",
+                                "if (e.outcome != Out::Delivered && false)\n"
+                                "        return verdict;"))]),
     # 41 Retry-After is not read for a probe answer
     ("41-retry-after-not-read", T_O_RETRY, [
         (OUTCOME_CPP, in_region(

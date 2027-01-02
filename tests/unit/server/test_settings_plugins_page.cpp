@@ -7,6 +7,7 @@
  */
 
 #include "app_shell.hpp"
+#include <yuzu/server/auth.hpp>
 #include "key_provider.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"

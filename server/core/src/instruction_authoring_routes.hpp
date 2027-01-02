@@ -49,7 +49,7 @@
 #include "instruction_referrers.hpp" // DefinitionReferrersFn
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

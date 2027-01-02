@@ -2,7 +2,7 @@
 
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "agent_registry.hpp" // #3687: DispatchDenial / DispatchDenialReason — AuthorizeDispatchFn's error type
 #include "api_token_model.hpp" // #2146 Batch B4: shared REST+MCP API-token JSON builders
@@ -128,7 +128,7 @@ class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population
 // Periodic Access Reviews (SOC 2 CC6.2) — the campaign store plus the
 // optional read-model enrichment dep. Forward-declared (pointer-only in
 // build_handler/register_routes); the .cpp includes access_review_store.hpp /
-// directory_sync.hpp. AuthDB is already forward-declared via <yuzu/server/auth.hpp>.
+// directory_sync.hpp. AuthDB is already forward-declared via <yuzu/server/auth_types.hpp>.
 class AccessReviewStore;
 class DirectorySync;
 // ADR-0031 operator surface (PR1.5c, p14) — backs the plugin config/secret/

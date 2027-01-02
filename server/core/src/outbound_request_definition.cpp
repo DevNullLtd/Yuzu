@@ -2,8 +2,9 @@
 /// Validation of a request definition (PR 1.1b). See outbound_request_definition.hpp for what it
 /// guarantees. Checks run in a fixed order, so the first fault is deterministic: identity and
 /// shape, variables, path, query, headers, body template, unused variables, outcome rules,
-/// extraction, probe match, guarantee. The one rule that needs the whole set (a class
-/// ProbeReconcile mutation names a probe read of the set) runs in validate_definitions.
+/// extraction, probe match, guarantee, job. The rules that need the whole set (a class
+/// ProbeReconcile mutation names a probe read of the set, a job names a poll read of the set) run
+/// in validate_definitions.
 
 #include "outbound_request_definition.hpp"
 
@@ -27,7 +28,7 @@ namespace {
 using Code = DefinitionFaultCode;
 using Json = nlohmann::json;
 
-static_assert(std::variant_size_v<TemplatePart> == 4,
+static_assert(std::variant_size_v<TemplatePart> == 5,
               "check_part, check_query and check_headers refuse a kind they do not accept: review "
               "them when a kind is added");
 
@@ -74,6 +75,8 @@ struct Ctx {
             else
                 key_in_body = std::holds_alternative<ProbeReconcileDecl>(*d.guarantee);
         }
+        job_poll_shape = d.effect == Effect::Read && d.method == HttpMethod::Get &&
+                         d.variables.empty() && !d.matches.has_value();
     }
 
     const RequestDefinition& def;
@@ -83,6 +86,9 @@ struct Ctx {
     /// whole path segment or at the declared body pointer. A header-carrier mutation may not
     /// (refused until a pack needs it).
     bool key_in_body = false;
+    /// A GET read with no variables and no `matches`: the only kind of definition that may hold a
+    /// job reference.
+    bool job_poll_shape = false;
     /// The variables a path, query, header or body placeholder names, noted as they are checked.
     mutable std::unordered_set<std::string_view> used;
 };
@@ -154,6 +160,11 @@ Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::s
                    ? std::nullopt
                    : fail(Code::KeyFilterFault, where);
     }
+    if (std::holds_alternative<JobRef>(part)) {
+        // Only a whole path segment or a whole query value of a job poll read, never a header.
+        return (pos != Pos::Header && ctx.job_poll_shape) ? std::nullopt
+                                                          : fail(Code::JobRefFault, where);
+    }
     return fail(Code::BadPlaceholder, where); // a variant with no value
 }
 
@@ -175,6 +186,8 @@ Check check_shape(const RequestDefinition& d) {
     // A probe read is a GET with no variables: nothing a submitter supplied can reach it.
     if (d.matches.has_value() && (d.method != HttpMethod::Get || !d.variables.empty()))
         return fail(Code::ProbeMatchFault, "matches");
+    if (d.job.has_value() && !mutation)
+        return fail(Code::JobFault, "job");
     if (!mutation) {
         if (d.guarantee.has_value())
             return fail(Code::ReadWithClass, "guarantee");
@@ -338,6 +351,21 @@ Check check_headers(const Ctx& ctx) {
     return std::nullopt;
 }
 
+/// A job reference stands once in a definition. A header part that holds one was refused by
+/// check_headers, which runs before this.
+Check check_job_ref_count(const RequestDefinition& d) {
+    std::size_t refs = 0;
+    for (std::size_t i = 0; i < d.path_segments.size(); ++i) {
+        if (std::holds_alternative<JobRef>(d.path_segments[i]) && ++refs > 1)
+            return fail(Code::JobRefFault, std::format("path_segments[{}]", i));
+    }
+    for (std::size_t i = 0; i < d.query.size(); ++i) {
+        if (std::holds_alternative<JobRef>(d.query[i].value) && ++refs > 1)
+            return fail(Code::JobRefFault, std::format("query[{}].value", i));
+    }
+    return std::nullopt;
+}
+
 // --- body template ---------------------------------------------------------------------------
 
 /// What walking the body template found.
@@ -450,6 +478,8 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
                 return fail(Code::BadPlaceholder, kWhere);
             return grow(it.key().size() + 3 + 4);
         }
+        if (it.key() == "$job_ref") // a job reference is never a body leaf
+            return fail(Code::JobRefFault, kWhere);
         return fail(Code::BadPlaceholder, kWhere);
     }
     for (const auto& kv : j.items()) {
@@ -493,19 +523,105 @@ Check check_variables_used(const Ctx& ctx) {
     return std::nullopt;
 }
 
+// --- response conditions ----------------------------------------------------------------------
+
+/// A string literal is at most kMaxConstantBytes of clean text; every other literal is as it is.
+bool literal_ok(const RuleLiteral& v) {
+    const auto* text = std::get_if<std::string>(&v);
+    return text == nullptr || (text->size() <= kMaxConstantBytes && is_clean_text(*text));
+}
+
+/// The list may be the root (a body that is an array); the field may not (an element is an object).
+bool element_match_ok(const ElementMatch& m) {
+    return pointer_ok(m.list) && pointer_ok(m.field) && !m.field.text.empty() &&
+           literal_ok(m.equals);
+}
+
+/// The literals `op` takes: one integer for an ordered comparison and for any count, one literal of
+/// any type for `eq` and `ne`, and 1 to kMaxConditionSetLiterals of one type, null excluded, for
+/// `in`, which a count does not take.
+bool literals_ok(ConditionOp op, bool count, const std::vector<RuleLiteral>& values) {
+    if (values.empty() || !std::ranges::all_of(values, literal_ok))
+        return false;
+    const auto& first = values.front();
+    switch (op) {
+    case ConditionOp::Equal:
+    case ConditionOp::NotEqual:
+        return values.size() == 1 && (!count || std::holds_alternative<std::int64_t>(first));
+    case ConditionOp::Less:
+    case ConditionOp::LessOrEqual:
+    case ConditionOp::Greater:
+    case ConditionOp::GreaterOrEqual:
+        return values.size() == 1 && std::holds_alternative<std::int64_t>(first);
+    case ConditionOp::InSet:
+        return !count && values.size() <= kMaxConditionSetLiterals &&
+               !std::holds_alternative<std::monostate>(first) &&
+               std::ranges::all_of(
+                   values, [&](const RuleLiteral& v) { return v.index() == first.index(); });
+    case ConditionOp::kCount:
+        break;
+    }
+    return false;
+}
+
+bool condition_ok(const Condition& c) {
+    if (c.pointer.has_value() == c.count.has_value())
+        return false;
+    if (c.pointer.has_value() ? !pointer_ok(*c.pointer) : !element_match_ok(*c.count))
+        return false;
+    return literals_ok(c.op, c.count.has_value(), c.values);
+}
+
+/// Does `c` name a value the vendor sent, as a rejection of a success status needs?
+bool pins_a_value(const Condition& c) noexcept {
+    return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);
+}
+
+/// Does `c` pin a value the vendor sent: a `when` on a pointer that is `eq` or `in` a value that is
+/// not null? A bare pointer, `ne`, an ordered comparison, a count and a null pin none.
+bool pins_a_sent_value(const Condition& c) noexcept {
+    return pins_a_value(c) && !c.values.empty() &&
+           !std::holds_alternative<std::monostate>(c.values.front());
+}
+
+/// Does `r` pin a value the vendor sent: a literal that is not null, or one condition that does?
+bool rule_pins_a_sent_value(const OutcomeRule& r) noexcept {
+    if (r.literal.has_value() && !std::holds_alternative<std::monostate>(*r.literal))
+        return true;
+    return std::ranges::any_of(r.when, pins_a_sent_value);
+}
+
+/// The lists the conditions and the extractions of `d` read, together: see
+/// kMaxConditionListsPerDefinition. The fault names the rules when they alone are over it.
+Check check_list_reads(const RequestDefinition& d) {
+    std::size_t lists = 0;
+    for (const auto& r : d.rules)
+        lists += static_cast<std::size_t>(
+            std::ranges::count_if(r.when, [](const Condition& c) { return c.count.has_value(); }));
+    const char* where = lists > kMaxConditionListsPerDefinition ? "rules" : "extraction";
+    lists += static_cast<std::size_t>(std::ranges::count_if(
+        d.extraction, [](const ExtractionSpec& e) { return e.first.has_value(); }));
+    return lists > kMaxConditionListsPerDefinition ? fail(Code::ConditionFault, where)
+                                                   : std::nullopt;
+}
+
 // --- outcome rules, not-processed statuses, extraction ---------------------------------------
 
-Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) {
+/// `has_job`: the definition declares a job, which is the only place `job_started` may stand.
+Check check_rule(const OutcomeRule& r, bool mutation, bool has_job, const std::string& where) {
     if (r.status_lo < 100 || r.status_hi > 599 || r.status_lo > r.status_hi)
         return fail(Code::RuleRange, where);
     if (r.literal.has_value() && !r.pointer.has_value())
         return fail(Code::LiteralWithoutPointer, where);
     if (r.pointer.has_value() && !pointer_ok(*r.pointer))
         return fail(Code::BadPointer, where + ".pointer");
-    if (r.literal.has_value()) {
-        const auto* text = std::get_if<std::string>(&*r.literal);
-        if (text != nullptr && (text->size() > kMaxConstantBytes || !is_clean_text(*text)))
-            return fail(Code::BadConstant, where + ".literal");
+    if (r.literal.has_value() && !literal_ok(*r.literal))
+        return fail(Code::BadConstant, where + ".literal");
+    if (r.when.size() > kMaxConditionsPerRule)
+        return fail(Code::ConditionFault, where + ".when");
+    for (std::size_t i = 0; i < r.when.size(); ++i) {
+        if (!condition_ok(r.when[i]))
+            return fail(Code::ConditionFault, std::format("{}.when[{}]", where, i));
     }
     if (r.outcome >= RuleOutcome::kCount)
         return fail(Code::RuleOutcomeNotAllowed, where);
@@ -517,7 +633,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         break;
     case RuleOutcome::Rejected:
         // The root pointer ("") with no literal matches every JSON body, so it justifies nothing.
-        if (meets_2xx &&
+        // So does a condition that only says what the value is not, or how many there are.
+        if (meets_2xx && std::ranges::none_of(r.when, pins_a_value) &&
             (!r.pointer.has_value() || (r.pointer->text.empty() && !r.literal.has_value())))
             return fail(Code::RejectedOn2xxNeedsPointer, where);
         break;
@@ -527,11 +644,17 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Ambiguous:
-        if (!mutation || meets_2xx)
+        // A success status alone is never unclear; what the body says under it can be.
+        if (!mutation || (meets_2xx && r.when.empty()))
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::EffectAssumed:
         if (!mutation)
+            return fail(Code::RuleOutcomeNotAllowed, where);
+        break;
+    case RuleOutcome::JobStarted:
+        // Only a job's start answer: 200 to 202 of a mutation that declares a job.
+        if (!mutation || !has_job || !within(r, 200, 202))
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::kCount:
@@ -556,8 +679,8 @@ Check check_rules(const RequestDefinition& d) {
     if (d.rules.size() > kMaxRulesPerDefinition)
         return fail(Code::TooManyRules, "rules");
     for (std::size_t i = 0; i < d.rules.size(); ++i) {
-        if (auto f =
-                check_rule(d.rules[i], d.effect == Effect::Mutation, std::format("rules[{}]", i)))
+        if (auto f = check_rule(d.rules[i], d.effect == Effect::Mutation, d.job.has_value(),
+                                std::format("rules[{}]", i)))
             return f;
     }
     if (d.not_processed.empty())
@@ -612,11 +735,16 @@ Check check_extraction(const Ctx& ctx) {
         case ExtractionSource::JsonPointer:
             // The empty root pointer would read the whole body.
             if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
-                !e.header.empty())
+                !e.header.empty() || e.first.has_value())
+                return fail(Code::ExtractionFault, where);
+            break;
+        case ExtractionSource::FirstElement:
+            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
+                !e.header.empty() || !e.first.has_value() || !element_match_ok(*e.first))
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::ResponseHeader:
-            if (e.pointer.has_value() || !is_token(e.header) ||
+            if (e.pointer.has_value() || e.first.has_value() || !is_token(e.header) ||
                 is_credential_response_header(e.header))
                 return fail(Code::ExtractionFault, where);
             break;
@@ -720,6 +848,82 @@ Check check_guarantee(const Ctx& ctx, const BodyFacts& facts) {
     return fail(Code::Unimplemented, "guarantee");
 }
 
+// --- job -------------------------------------------------------------------------------------
+
+/// One condition set of a job: at least `least` and at most kMaxConditionsPerRule conditions, each
+/// one the registry allows.
+Check check_job_set(const std::vector<Condition>& set, std::size_t least,
+                    const std::string& where) {
+    if (set.size() < least || set.size() > kMaxConditionsPerRule)
+        return fail(Code::ConditionFault, where);
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        if (!condition_ok(set[i]))
+            return fail(Code::ConditionFault, std::format("{}[{}]", where, i));
+    }
+    return std::nullopt;
+}
+
+/// In a definition with a job, a `delivered` rule whose statuses meet those of a `job_started` rule
+/// and a `rejected` rule whose statuses meet 200 to 299 must each pin a value the vendor sent: with
+/// none, the rule could read a started job as done, or as refused, and a refused request may be
+/// sent again, which starts a second job. The order of the rules does not matter.
+Check check_job_rules_pin_values(const RequestDefinition& d) {
+    for (std::size_t i = 0; i < d.rules.size(); ++i) {
+        const auto& r = d.rules[i];
+        bool reads_a_start = false;
+        if (r.outcome == RuleOutcome::Delivered) {
+            reads_a_start = std::ranges::any_of(d.rules, [&](const OutcomeRule& s) {
+                return s.outcome == RuleOutcome::JobStarted && meets(r, s.status_lo, s.status_hi);
+            });
+        } else if (r.outcome == RuleOutcome::Rejected) {
+            reads_a_start = meets(r, 200, 299);
+        }
+        if (reads_a_start && !rule_pins_a_sent_value(r))
+            return fail(Code::RuleOutcomeNotAllowed, std::format("rules[{}]", i));
+    }
+    return std::nullopt;
+}
+
+/// The `job` block of one definition. That its `poll` names a poll read of the set is checked by
+/// validate_definitions.
+Check check_job(const RequestDefinition& d) {
+    if (!d.job.has_value())
+        return std::nullopt;
+    const auto& j = *d.job;
+    // Only a mutation of class None or ReceiverDedup carries a job.
+    if (d.effect != Effect::Mutation || d.repeat_safe || !d.guarantee.has_value() ||
+        std::holds_alternative<ProbeReconcileDecl>(*d.guarantee))
+        return fail(Code::JobFault, "job");
+    if (!pointer_ok(j.reference) || j.reference.text.empty())
+        return fail(Code::JobFault, "job.reference");
+    if (!is_identifier(j.poll))
+        return fail(Code::JobFault, "job.poll");
+    if (j.interval < kMinJobInterval || j.interval > kMaxJobInterval)
+        return fail(Code::BoundOutOfRange, "job.interval_seconds");
+    if (j.max_wait < kMinJobMaxWait || j.max_wait > kMaxJobMaxWait)
+        return fail(Code::BoundOutOfRange, "job.max_wait_seconds");
+    if (j.interval > j.max_wait)
+        return fail(Code::BoundOutOfRange, "job.interval_seconds");
+    if (auto f = check_job_set(j.succeeded, 1, "job.succeeded"))
+        return f;
+    if (auto f = check_job_set(j.failed, 1, "job.failed"))
+        return f;
+    if (auto f = check_job_set(j.running, 1, "job.running"))
+        return f;
+    if (auto f = check_job_set(j.partial, 0, "job.partial"))
+        return f;
+    if (std::ranges::none_of(
+            d.rules, [](const OutcomeRule& r) { return r.outcome == RuleOutcome::JobStarted; }))
+        return fail(Code::JobFault, "rules");
+    return check_job_rules_pin_values(d);
+}
+
+/// How many lists the conditions of `set` read.
+std::size_t lists_read(const std::vector<Condition>& set) {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(set, [](const Condition& c) { return c.count.has_value(); }));
+}
+
 Check check_all(const RequestDefinition& d) {
     if (auto f = check_shape(d))
         return f;
@@ -733,6 +937,8 @@ Check check_all(const RequestDefinition& d) {
         return f;
     if (auto f = check_headers(ctx))
         return f;
+    if (auto f = check_job_ref_count(d))
+        return f;
     const auto facts = check_body(ctx);
     if (!facts)
         return facts.error();
@@ -742,9 +948,13 @@ Check check_all(const RequestDefinition& d) {
         return f;
     if (auto f = check_extraction(ctx))
         return f;
+    if (auto f = check_list_reads(d))
+        return f;
     if (auto f = check_matches(ctx))
         return f;
-    return check_guarantee(ctx, *facts);
+    if (auto f = check_guarantee(ctx, *facts))
+        return f;
+    return check_job(d);
 }
 
 } // namespace
@@ -754,6 +964,14 @@ bool is_identifier(std::string_view s) noexcept {
         return false;
     return std::ranges::all_of(
         s, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+}
+
+bool is_job_poll(const RequestDefinition& def) noexcept {
+    const auto is_ref = [](const TemplatePart& part) {
+        return std::holds_alternative<JobRef>(part);
+    };
+    return std::ranges::any_of(def.path_segments, is_ref) ||
+           std::ranges::any_of(def.query, [&](const QueryParam& q) { return is_ref(q.value); });
 }
 
 bool is_request_header_name(std::string_view name) noexcept {
@@ -799,19 +1017,37 @@ std::optional<DefinitionFault> validate_definitions(std::span<const RequestDefin
             return DefinitionFault{defs[i].id, Code::DuplicateId,
                                    std::format("definitions[{}].id", i), i};
     }
-    // Every member is valid on its own, so a class ProbeReconcile `probe` is a valid id: it must
-    // name a member that is a read with `matches`.
+    // Every member is valid on its own, so a class ProbeReconcile `probe` and a job's `poll` are
+    // valid ids: a `probe` must name a member that is a read with `matches`, and a `poll` a member
+    // that holds a job reference.
     std::set<std::string_view> probes;
+    std::unordered_map<std::string_view, const RequestDefinition*> polls;
     for (const auto& d : defs) {
         if (d.matches.has_value())
             probes.insert(d.id);
+        if (is_job_poll(d))
+            polls.emplace(d.id, &d);
     }
     for (std::size_t i = 0; i < defs.size(); ++i) {
-        if (!defs[i].guarantee.has_value())
+        const auto& d = defs[i];
+        if (d.guarantee.has_value()) {
+            const auto* decl = std::get_if<ProbeReconcileDecl>(&*d.guarantee);
+            if (decl != nullptr && !probes.contains(decl->probe))
+                return DefinitionFault{d.id, Code::ProbeReferenceFault, "guarantee.probe", i};
+        }
+        if (!d.job.has_value())
             continue;
-        const auto* decl = std::get_if<ProbeReconcileDecl>(&*defs[i].guarantee);
-        if (decl != nullptr && !probes.contains(decl->probe))
-            return DefinitionFault{defs[i].id, Code::ProbeReferenceFault, "guarantee.probe", i};
+        const auto poll = polls.find(d.job->poll);
+        if (poll == polls.end())
+            return DefinitionFault{d.id, Code::JobFault, "job.poll", i};
+        // One poll answer is read by the poll's own rules and by the four sets, so their lists
+        // count together.
+        std::size_t lists = lists_read(d.job->succeeded) + lists_read(d.job->failed) +
+                            lists_read(d.job->running) + lists_read(d.job->partial);
+        for (const auto& r : poll->second->rules)
+            lists += lists_read(r.when);
+        if (lists > kMaxConditionListsPerDefinition)
+            return DefinitionFault{d.id, Code::ConditionFault, "job", i};
     }
     return std::nullopt;
 }

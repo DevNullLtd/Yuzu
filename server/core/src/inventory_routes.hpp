@@ -19,7 +19,7 @@
 ///   * every call that serves data (or is refused on scope) is audited, continuation pages
 ///     included.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "authz_gates.hpp"             // authz::FleetReadGate (the Software fragments' SOLE gate)
 #include "inventory_types.hpp"       // InventoryDeviceRow / InventoryDevicesResult (store-free)

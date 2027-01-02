@@ -42,6 +42,7 @@ BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 
 DISCOVER_ID = "security.certificates.discover"
+LOGIN_ID = "security.certificates.login_keychain"
 PROTOCOLS_ID = "security.certificates.protocols"
 SCAN_ID = "security.certificates.scan"
 WALK_ID = "security.certificates.walk"
@@ -77,7 +78,8 @@ def _int_constant(path: Path, name: str) -> int:
 def _definitions() -> list:
     docs = [d for d in yaml.safe_load_all(_text(DEFINITION)) if d]
     assert [d["metadata"]["id"] for d in docs] == [
-        DELETE_ID, DISCOVER_ID, PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines delete, discover, protocols, scan, walk"
+        DELETE_ID, DISCOVER_ID, LOGIN_ID, PROTOCOLS_ID, SCAN_ID, WALK_ID], (
+        "certificates.yaml defines delete, discover, login_keychain, protocols, scan, walk")
     return docs
 
 
@@ -85,8 +87,12 @@ def _definition() -> dict:
     return _definitions()[1]
 
 
-def _protocols() -> dict:
+def _login_definition() -> dict:
     return _definitions()[2]
+
+
+def _protocols() -> dict:
+    return _definitions()[3]
 
 
 def _delete_definition() -> dict:
@@ -94,11 +100,11 @@ def _delete_definition() -> dict:
 
 
 def _scan_definition() -> dict:
-    return _definitions()[3]
+    return _definitions()[4]
 
 
 def _walk_definition() -> dict:
-    return _definitions()[4]
+    return _definitions()[5]
 
 
 def _row_shapes() -> dict:
@@ -295,10 +301,10 @@ class CertificatesDiscoverContract(unittest.TestCase):
         self.assertEqual(doc["status"]["phase"], "active")
         self.assertEqual(spec["permissions"]["executeRoles"], ["endpoint-admin", "endpoint-operator", "security-admin"])
 
-    def test_the_five_definitions_are_the_five_actions_in_order(self):
+    def test_the_six_definitions_are_the_six_actions_in_order(self):
         docs = _definitions()
         self.assertEqual([d["spec"]["execution"]["action"] for d in docs],
-                         ["delete", "discover", "protocols", "scan", "walk"])
+                         ["delete", "discover", "login_keychain", "protocols", "scan", "walk"])
         self.assertEqual(docs[0]["spec"]["approval"]["mode"], "role-gated")
 
     def test_approval_mode_matches_the_catalogue_gate(self):
@@ -660,6 +666,54 @@ def _root_specs(name: str) -> list:
 
 
 NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+
+class CertificatesLoginKeychainDefinition(unittest.TestCase):
+    """The login_keychain definition: discover's rows and filters over one source read in a user's session, so
+    macOS only, with the session parameter of a session action and the rows the agent writes around the plugin's."""
+
+    def test_it_is_discovers_rows_and_filters_read_in_a_users_session(self):
+        login, disc = _login_definition(), _definition()
+        self.assertEqual(login["spec"]["execution"],
+                         {"plugin": "certificates", "action": "login_keychain", "concurrency": "per-device"})
+        self.assertEqual(login["spec"]["platforms"], ["darwin"])
+        self.assertEqual(login["spec"]["type"], "question")
+        self.assertEqual(login["spec"]["approval"]["mode"], "auto")
+        self.assertEqual(login["spec"]["compatibility"]["requiredPlugins"], ["certificates"])
+        self.assertEqual(login["status"]["phase"], "active")
+        params = login["spec"]["parameters"]["properties"]
+        dparams = disc["spec"]["parameters"]["properties"]
+        self.assertEqual(sorted(params), sorted([*dparams, "session_user"]))
+        self.assertEqual(next(iter(params)), "source_kinds")
+        self.assertEqual(params["session_user"]["maxLength"], 256)
+        for name, prop in params.items():
+            if name not in ("source_kinds", "cursor", "session_user"):
+                self.assertEqual(prop, dparams[name], name)
+        self.assertEqual(params["cursor"]["validation"], dparams["cursor"]["validation"])
+
+    def test_the_row_kinds_add_the_agents_three_and_drop_gap(self):
+        columns = _login_definition()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], [c["name"] for c in _definition()["spec"]["result"]["columns"]])
+        self.assertEqual(sorted(columns[0]["values"]),
+                         sorted([k for k in _row_kinds() if k != "gap"] + ["user", "session", "status"]))
+        for column in columns:
+            self.assertEqual(column["platforms"], ["darwin"], column["name"])
+        for kind in ("user", "session", "status"):
+            self.assertIn(f"{kind}:", columns[1]["description"])
+
+    def test_the_bounds_it_states_are_the_ones_the_header_holds(self):
+        header = _text(PLUGIN_SRC / "certificates_login_keychain.hpp")
+        self.assertIn("kLoginSliceBytes = 896u * 1024;", header)
+        desc = _login_definition()["metadata"]["description"]
+        for phrase in ("896 KiB", "60 seconds", "status|not_reachable", "mac:login"):
+            self.assertIn(phrase, desc)
+
+    def test_approval_mode_matches_the_catalogue_gate(self):
+        row = re.search(r'\.action = "login_keychain",(.*?)\n    \},', _text(FRAGMENT), re.S)
+        self.assertTrue(row, "no login_keychain row in the certificates fragment")
+        self.assertIn("ExecuteGate::None", row.group(1))
+        self.assertIn("DispatchClass::ReadOnly", row.group(1))
+        self.assertIn("StoredRowTier::ForensicsRead", row.group(1))
 
 
 class CertificatesScanDefinition(unittest.TestCase):
@@ -1183,7 +1237,7 @@ class CertificatesShipOn(unittest.TestCase):
     enables it, which nothing else would notice.
     """
 
-    ACTIONS = ("delete", "discover", "protocols", "scan", "walk")
+    ACTIONS = ("delete", "discover", "login_keychain", "protocols", "scan", "walk")
 
     def test_no_default_off_seed_names_certificates(self):
         seeds = []
@@ -1196,7 +1250,7 @@ class CertificatesShipOn(unittest.TestCase):
         self.assertTrue(seeds, "no default-off seed call found: this tripwire's pattern is stale")
         self.assertEqual([s for s in seeds if s[1] == "certificates"], [])
 
-    def test_the_enablement_units_carry_all_five_certificates_actions(self):
+    def test_the_enablement_units_carry_all_six_certificates_actions(self):
         text = (REPO_ROOT / "server" / "core" / "src" / "enablement_units.hpp").read_text(encoding="utf-8")
         found = re.findall(r'\{"certificates",\s*"([a-z_]+)"', text)
         self.assertEqual(sorted(found), sorted(self.ACTIONS))

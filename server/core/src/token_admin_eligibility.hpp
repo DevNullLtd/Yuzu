@@ -51,6 +51,13 @@ struct TokenAdminPolicy {
     return {std::int64_t{max_lifetime_days} * 86400, false};
 }
 
+/// The policy the create and rotate rules judge a TARGET under. With the authority off the limit
+/// at switch-on is unknown, so a target of any lifetime counts as able to carry it. The bearer is
+/// judged under the configured policy as it stands, so with the authority off no bearer may.
+[[nodiscard]] constexpr TokenAdminPolicy target_class_policy(const TokenAdminPolicy& p) noexcept {
+    return p.off() ? TokenAdminPolicy{0, true} : p;
+}
+
 /// Why a token is or is not eligible; the first failing check, in this order.
 enum class TokenAdminEligibility {
     kEligible,

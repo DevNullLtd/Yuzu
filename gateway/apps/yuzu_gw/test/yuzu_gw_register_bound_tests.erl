@@ -358,7 +358,7 @@ agent_id_bound_matches_the_server() ->
             erlang:error({server_tree_found_but_drift_check_cannot_read_it, Why})
     end.
 
--define(SERVER_AUTH_HEADER, "server/core/include/yuzu/server/auth.hpp").
+-define(SERVER_AUTH_HEADER, "server/core/include/yuzu/server/auth_types.hpp").
 
 server_max_agent_id_length() ->
     Source = proplists:get_value(source, ?MODULE:module_info(compile), ?FILE),

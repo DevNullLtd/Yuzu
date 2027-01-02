@@ -14,7 +14,8 @@ metadata:
     Returns the full OS product name (e.g. "Windows 11 Pro",
     "Ubuntu 24.04.1 LTS", "macOS 26.6.2"). On Windows, reads the registry
     ProductName and corrects the Windows 10/11 naming for builds >= 22000.
-    On Linux, reads PRETTY_NAME from /etc/os-release. On macOS, reads
+    On Linux, reads PRETTY_NAME from /etc/os-release, else
+    /usr/lib/os-release. On macOS, reads
     ProductName and ProductVersion from SystemVersion.plist, falling back
     to the kern.osproductversion sysctl and then a literal if the plist
     is unreadable -- no subprocess is spawned.
@@ -38,7 +39,7 @@ spec:
       - name: os_name
         type: string
         description: >-
-          The OS product name as read by the platform-specific leg (registry ProductName on Windows, corrected for the Windows 11 naming quirk; PRETTY_NAME from /etc/os-release on Linux; ProductName + ProductVersion from SystemVersion.plist on macOS). Values: free text.
+          The OS product name as read by the platform-specific leg (registry ProductName on Windows, corrected for the Windows 11 naming quirk; PRETTY_NAME from /etc/os-release, else /usr/lib/os-release, on Linux; ProductName + ProductVersion from SystemVersion.plist on macOS). Values: free text.
         example: "Windows 11 Pro"
         platforms: [windows, linux, darwin]
 
@@ -316,7 +317,8 @@ metadata:
     Returns the release name the vendor shows for the operating system
     (e.g. "24.04", "14.5", "23H2"). On Windows, reads DisplayVersion, else
     ReleaseId, from the CurrentVersion registry key through the bounded
-    registry read. On Linux, reads VERSION_ID from /etc/os-release. On
+    registry read. On Linux, reads VERSION_ID from /etc/os-release, else
+    /usr/lib/os-release. On
     macOS, reads ProductVersion from SystemVersion.plist, falling back to
     the kern.osproductversion sysctl. A system that defines no such field
     answers "-". A value that could not be read answers "-" with a
@@ -522,6 +524,78 @@ spec:
         platforms: [windows, linux, darwin]
 
   readablePayload: "Get operating system install date"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.support_end
+  displayName: OS Declared Support End
+  version: 1.0.0
+  description: >
+    Returns the end-of-support date the operating system itself declares,
+    with the OS id and version id it applies to. On Linux, reads ID,
+    VERSION_ID and SUPPORT_END from /etc/os-release, else
+    /usr/lib/os-release; most distributions
+    declare no SUPPORT_END and answer "-", as does a host with neither
+    file. A SUPPORT_END that is not a
+    YYYY-MM-DD date, or a file that could not be read, answers "-" with a
+    constrained result status. Windows and macOS declare no such date and
+    answer unsupported.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [linux]
+
+  execution:
+    plugin: os_info
+    action: support_end
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: os_id
+        type: string
+        description: >-
+          ID from /etc/os-release, else /usr/lib/os-release. "-" when absent or unreadable. Values: free text, or "-".
+        example: "fedora"
+        platforms: [linux]
+      - name: os_version_id
+        type: string
+        description: >-
+          VERSION_ID from /etc/os-release, else /usr/lib/os-release. "-" when absent or unreadable. Values: free text, or "-".
+        example: "41"
+        platforms: [linux]
+      - name: support_end
+        type: string
+        description: >-
+          SUPPORT_END from /etc/os-release, else /usr/lib/os-release, as YYYY-MM-DD. "-" when the distribution declares none or the value could not be read. Values: a date, or "-".
+        example: "2026-12-15"
+        platforms: [linux]
+
+  readablePayload: "Get the operating system's declared support-end date"
 
   gather:
     ttlSeconds: 3600

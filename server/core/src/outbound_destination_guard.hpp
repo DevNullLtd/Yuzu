@@ -39,6 +39,19 @@
 /// LIMIT in oidc_egress_policy.hpp for a translator or proxy (DNS64, a NAT64 prefix, Teredo) the
 /// classifier cannot know about.
 ///
+/// ADDRESS RULES. A caller may also pass `AddressRules` (an outbound connection does; the webhook,
+/// offload and ClickHouse callers pass none). With rules, an IPv6 address is judged by its own
+/// class AND by the IPv4 address it holds under each prefix in `nat64_prefixes` (the prefixes
+/// declared with `--oidc-nat64-prefix`): a declared prefix can only refuse, never permit. A prefix
+/// nobody declared is not recognised. When every address passes by class, the address must also
+/// not be one of this server's own addresses (`own_addresses`, server_own_addresses.hpp), including
+/// the forms that embed one. The own-address set is read once per judgement, and only after every
+/// address passed by class. It does not know a translated public address, a load balancer, the
+/// container host, another replica, the database or the gateway. A set that cannot be read, or
+/// rules with no reader, refuse with `OwnAddressesUnknown`: nothing is sent, and the caller may
+/// retry. `resolve_timeout` bounds the name lookup only. The interface read is a local call
+/// outside that bound.
+///
 /// RESOLVE ONCE, CONNECT PINNED. The delivery path resolves a NAME exactly once, vets every
 /// answer, and connects to the vetted address (httplib `set_hostname_addr_map`, which keeps the
 /// Host header and TLS name verification on the name), so an answer that changes between check and
@@ -65,13 +78,17 @@
 #include "oidc_egress_policy.hpp"
 #include "outbound_url_policy.hpp"
 #include "refusal_throttle.hpp"
+#include "server_own_addresses.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -92,6 +109,9 @@ enum class DestinationVerdict : std::uint8_t {
     Unresolved, ///< the name did not resolve (or the lookup timed out): fail closed
     ResolverBusy, ///< the delivery resolver pool was full or a worker could not start: a transient
                   ///< condition of THIS server, not a statement about the destination
+    OwnAddressesUnknown, ///< the rules were passed but this server's own addresses could not be
+                         ///< read: a transient condition of THIS server. Only a caller that passes
+                         ///< `AddressRules` can get it.
 };
 
 struct VettedDestination {
@@ -103,6 +123,16 @@ struct VettedDestination {
     std::string host;
     /// Fixed class label of the refused address (egress::class_name), never the address itself.
     const char* refused_class{""};
+};
+
+/// Extra rules for an outbound connection (see ADDRESS RULES in the file banner). Passed by
+/// pointer: null means no extra rules.
+struct AddressRules {
+    /// Prefixes declared with `--oidc-nat64-prefix`. They only add refusals.
+    std::vector<oidc::egress::Nat64Prefix> nat64_prefixes;
+    /// Reads this server's own addresses. Empty = no reader, and nullopt = not determined: either
+    /// refuses with `OwnAddressesUnknown`.
+    net::OwnAddressesFn own_addresses;
 };
 
 /// The resolver pool webhook and offload-target delivery use (see the file banner). A leaked
@@ -227,13 +257,26 @@ struct AddressJudgement {
 };
 
 /// The ONE per-address rule: nullopt when `text` is not a canonical address literal (the caller
-/// resolves it or fails closed); otherwise the class and whether `policy` accepts it.
-[[nodiscard]] constexpr std::optional<AddressJudgement> judge_address(const DestinationPolicy& policy,
-                                                                      std::string_view text) {
+/// resolves it or fails closed); otherwise the class and whether `policy` accepts it. `prefixes`
+/// only add refusals: the address is judged by its own class, then by the class of the IPv4
+/// address it holds under each prefix, and the first refusal is the answer.
+[[nodiscard]] constexpr std::optional<AddressJudgement>
+judge_address(const DestinationPolicy& policy, std::string_view text,
+              std::span<const oidc::egress::Nat64Prefix> prefixes = {}) {
     const auto cls = oidc::egress::classify_literal(text);
     if (!cls)
         return std::nullopt;
-    return AddressJudgement{class_ruling(policy.tier(), *cls) == ClassRuling::Allow, *cls};
+    if (class_ruling(policy.tier(), *cls) != ClassRuling::Allow)
+        return AddressJudgement{false, *cls};
+    if (const auto v6 = text.find(':') == std::string_view::npos ? std::nullopt
+                                                                 : oidc::egress::parse_ipv6(text))
+        for (const auto& p : prefixes)
+            if (const auto v4 = oidc::egress::embedded_ipv4(*v6, p)) {
+                const auto embedded = oidc::egress::classify_ipv4(*v4);
+                if (class_ruling(policy.tier(), embedded) != ClassRuling::Allow)
+                    return AddressJudgement{false, embedded};
+            }
+    return AddressJudgement{true, *cls};
 }
 
 /// True when the OS resolver would read `host` as a NUMERIC address by itself (no DNS): dotted
@@ -260,6 +303,8 @@ struct AddressJudgement {
         return "destination_refused";
     case DestinationVerdict::ResolverBusy:
         return "destination_resolver_busy";
+    case DestinationVerdict::OwnAddressesUnknown:
+        return "destination_own_addresses_unknown";
     case DestinationVerdict::Allow: // not a declined delivery; never labelled
     case DestinationVerdict::Unresolved:
         break;
@@ -288,17 +333,22 @@ struct AddressJudgement {
     return detail::resolver_reads_as_numeric_host(host);
 }
 
-/// Judge every address of one resolver answer against `policy` (pure). Any refused address
-/// refuses the whole answer: the caller does not control which one a connect would pick.
-[[nodiscard]] inline VettedDestination vet_resolved_addresses(const std::string& host,
-                                                              const DestinationPolicy& policy,
-                                                              const std::vector<std::string>& addrs) {
+namespace detail {
+
+/// Judge `addrs` (see `vet_resolved_addresses`).
+[[nodiscard]] inline VettedDestination vet_answers(const std::string& host,
+                                                   const DestinationPolicy& policy,
+                                                   const std::vector<std::string>& addrs,
+                                                   const AddressRules* rules) {
     VettedDestination out;
     out.host = host;
     if (addrs.empty())
         return out; // Unresolved
+    const std::span<const oidc::egress::Nat64Prefix> prefixes =
+        rules != nullptr ? std::span<const oidc::egress::Nat64Prefix>(rules->nat64_prefixes)
+                         : std::span<const oidc::egress::Nat64Prefix>{};
     for (const auto& a : addrs) {
-        const auto judged = detail::judge_address(policy, a);
+        const auto judged = judge_address(policy, a, prefixes);
         if (!judged) { // the resolver returned text that is not a canonical address: fail closed
             out.verdict = DestinationVerdict::Unresolved;
             return out;
@@ -307,6 +357,27 @@ struct AddressJudgement {
             out.verdict = DestinationVerdict::Refused;
             out.refused_class = oidc::egress::class_name(judged->cls);
             return out;
+        }
+    }
+    if (rules != nullptr) {
+        // Every address passed by class: read the own-address set once and compare every address.
+        out.verdict = DestinationVerdict::OwnAddressesUnknown;
+        if (!rules->own_addresses)
+            return out;
+        const auto own = rules->own_addresses();
+        if (!own)
+            return out;
+        for (const auto& a : addrs) {
+            const auto parsed = net::parse_ip_addr(a);
+            if (!parsed) {
+                out.verdict = DestinationVerdict::Unresolved;
+                return out;
+            }
+            if (net::is_own_address(*parsed, *own, prefixes)) {
+                out.verdict = DestinationVerdict::Refused;
+                out.refused_class = "own-address";
+                return out;
+            }
         }
     }
     out.verdict = DestinationVerdict::Allow;
@@ -320,27 +391,36 @@ struct AddressJudgement {
     return out;
 }
 
+} // namespace detail
+
+/// Judge every address of one resolver answer against `policy`. Any refused address refuses the
+/// whole answer: the caller does not control which one a connect would pick. Pure when `rules` is
+/// null. With rules, see ADDRESS RULES in the file banner.
+[[nodiscard]] inline VettedDestination vet_resolved_addresses(const std::string& host,
+                                                              const DestinationPolicy& policy,
+                                                              const std::vector<std::string>& addrs,
+                                                              const AddressRules* rules = nullptr) {
+    return detail::vet_answers(host, policy, addrs, rules);
+}
+
 /// Delivery-time vetting of `url`'s destination under `policy`: a literal is judged directly; a
 /// name is resolved ONCE through the delivery pool of the bounded resolver (`lookup` and `pool`
 /// injectable for tests) and every answer judged. The caller connects to `pinned_ips` in order when
-/// non-empty.
+/// non-empty. With `rules`, a literal is judged by the same rules as a resolved answer.
+/// `resolve_timeout` bounds the name lookup only.
 [[nodiscard]] inline VettedDestination
 vet_delivery_destination(std::string_view url, const DestinationPolicy& policy,
                          std::chrono::milliseconds resolve_timeout = std::chrono::seconds(3),
-                         net::LookupFn lookup = {},
-                         std::shared_ptr<net::ResolverPool> pool = {}) {
+                         net::LookupFn lookup = {}, std::shared_ptr<net::ResolverPool> pool = {},
+                         const AddressRules* rules = nullptr) {
     const auto parts = url_delivery_parts(url);
     VettedDestination out;
     out.host = detail::bare_host(parts.host_port);
     if (out.host.empty())
         return out; // Unresolved: not a host we can judge
-    if (const auto judged = detail::judge_address(policy, out.host)) {
-        if (!judged->allowed) {
-            out.verdict = DestinationVerdict::Refused;
-            out.refused_class = oidc::egress::class_name(judged->cls);
-        } else {
-            out.verdict = DestinationVerdict::Allow; // literal: nothing to pin
-        }
+    if (oidc::egress::classify_literal(out.host)) {
+        out = detail::vet_answers(out.host, policy, {out.host}, rules);
+        out.pinned_ips.clear(); // literal: nothing to pin
         return out;
     }
     const auto resolved =
@@ -352,7 +432,7 @@ vet_delivery_destination(std::string_view url, const DestinationPolicy& policy,
     }
     if (resolved.status != net::ResolveStatus::kOk)
         return out; // Unresolved
-    return vet_resolved_addresses(out.host, policy, resolved.addresses);
+    return detail::vet_answers(out.host, policy, resolved.addresses, rules);
 }
 
 } // namespace yuzu::server

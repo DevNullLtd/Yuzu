@@ -1,4 +1,5 @@
 #include "command_routes.hpp"
+#include <yuzu/server/auth.hpp>
 
 #include "agent_registry.hpp"            // AgentRegistry, ClassifiedCommand, DispatchDenial(Reason)
 #include "authz_model.hpp"                // yuzu::server::authz::to_string(Operation)

@@ -45,6 +45,8 @@
 #include "app_usage_store.hpp"
 #include "protection_ingestion.hpp"
 #include "protection_store.hpp"
+#include "os_support_ingestion.hpp"
+#include "software_lifecycle_store.hpp"
 #include "certificate_inventory_ingestion.hpp"
 #include "certificate_inventory_store.hpp"
 #include "management_group_store.hpp"
@@ -66,6 +68,7 @@
 #include "nvd_db.hpp"
 
 #include <yuzu/log_token.hpp>
+#include <yuzu/server/auth.hpp>
 
 namespace yuzu::server::detail {
 
@@ -1450,6 +1453,23 @@ grpc::Status AgentServiceImpl::ReportInventory(grpc::ServerContext* context,
         } catch (...) {
             response->add_need_full("protection");
             spdlog::warn("ReportInventory: protection ingest threw unknown exception for agent {} "
+                         "— nacked",
+                         agent_id);
+        }
+    }
+    // The support-end date the device's OS declares (AM-48), stored under the authenticated
+    // agent_id. A throw nacks, so the agent sends it again.
+    if (software_lifecycle_store_ && software_lifecycle_store_->is_open()) {
+        try {
+            ingest_os_support_report(*software_lifecycle_store_, agent_id, *request, *response,
+                                     &metrics_);
+        } catch (const std::exception& ex) {
+            response->add_need_full("os_support");
+            spdlog::warn("ReportInventory: os_support ingest threw for agent {} — nacked: {}",
+                         agent_id, ex.what());
+        } catch (...) {
+            response->add_need_full("os_support");
+            spdlog::warn("ReportInventory: os_support ingest threw unknown exception for agent {} "
                          "— nacked",
                          agent_id);
         }
