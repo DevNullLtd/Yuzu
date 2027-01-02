@@ -1,0 +1,36 @@
+ 1/31 server+server-pg - yuzu:server pg unit tests shard A                OK             134.29s
+ 2/31 server+server-pg - yuzu:server pg unit tests shard F                OK             154.19s
+ 3/31 server+server-pg - yuzu:server pg unit tests shard E                OK              86.67s
+ 4/31 server+server-pg - yuzu:server pg unit tests shard I                OK             108.91s
+ 5/31 server+server-pg - yuzu:server pg unit tests shard G                OK              49.00s
+ 6/31 server+server-pg - yuzu:server pg unit tests shard O                OK              37.14s
+ 7/31 server+server-pg - yuzu:server pg unit tests shard D                OK              95.80s
+ 8/31 server+server-pg - yuzu:server pg unit tests shard L                OK              45.10s
+ 9/31 server+server-pg - yuzu:server pg unit tests shard H                OK              99.20s
+10/31 server+server-pg - yuzu:server pg unit tests shard B                OK              81.61s
+11/31 server+server-pg - yuzu:server pg unit tests shard M                OK              88.96s
+12/31 server+server-pg - yuzu:server pg unit tests shard N                OK              67.02s
+13/31 server+server-pg - yuzu:server pg unit tests shard K                OK              53.56s
+14/31 server+server-pg - yuzu:server pg unit tests shard C                OK             165.72s
+15/31 server+server-nonpg - yuzu:server unit tests shard B                OK             111.41s
+16/31 server+server-nonpg - yuzu:server unit tests shard C                OK              42.51s
+17/31 server+server-nonpg - yuzu:server unit tests shard D                OK              13.33s
+18/31 server+server-checks - yuzu:drogon build canary                     OK               0.02s
+19/31 server+server-nonpg - yuzu:server unit tests shard A                OK              86.20s
+20/31 server+server-pg-smoke - yuzu:server pg smoke                       OK               0.64s
+21/31 server+server-checks - yuzu:server pg shard partition invariant     OK               2.40s
+22/31 server+server-checks - yuzu:dex link no presentation symbols        OK               0.32s
+23/31 server+server-checks - yuzu:mcp bridge teardown allocation budget   OK               0.02s
+24/31 server+server-checks - yuzu:guardian cache allocation-failure sweep OK               0.01s
+25/31 server+docs - yuzu:shell bell script behaviour                      OK               0.05s
+26/31 server+docs - yuzu:tokens page rotate behaviour                     OK               0.04s
+27/31 server+docs - yuzu:echo timeline script behaviour                   OK               0.05s
+28/31 server+docs - yuzu:mcp http adapter behaviour                       OK              22.62s
+29/31 server+docs - yuzu:swagger page behaviour                           OK               0.73s
+30/31 server+platform - yuzu:healthcheck CLI contract (#5906)             OK               0.28s
+31/31 server - yuzu:reregistration audit budget allocation failure        OK              81.04s
+
+Ok:                31
+Fail:              0
+
+Full log written to /var/tmp/yuzu-p13-f28caafc46/build-linux/meson-logs/testlog.txt

@@ -1834,6 +1834,10 @@ public:
             metrics_.counter("yuzu_mcp_tool_args_too_large_total",
                              {{"tool", std::string(tool)}, {"reason", "arg_too_large"}});
         }
+        metrics_.describe("yuzu_server_result_set_ordering_refused_total",
+                          "Inventory queries refused because parent ordering or membership "
+                          "could not be verified", "counter");
+        metrics_.counter("yuzu_server_result_set_ordering_refused_total");
         // #2500 REST targeting refusals. Deliberately NOT the MCP counter above:
         // these are different surfaces with different gates, and folding them into
         // one series would make `yuzu_mcp_*` count calls that never touched MCP.
@@ -10396,8 +10400,8 @@ public:
         // Authoritative reference data, so construction and the seed load are fail-closed like the
         // product registry (ADR-0012 s1): the seed is build-embedded, so a parse failure is a
         // defective build and a load failure is a database fault; either refuses the boot, and a
-        // newer binary's seed replaces the stored shipped rules in one transaction. No reader
-        // exists yet (SAM-24); /readyz alone borrows it.
+        // newer binary's seed replaces the stored shipped rules in one transaction. Both ingest
+        // services borrow it too: they record the support-end date a device's OS declares (AM-48).
         if (pg_pool_ && !startup_failed_) {
             software_lifecycle_store_ = std::make_unique<SoftwareLifecycleStore>(*pg_pool_);
             if (!software_lifecycle_store_->is_open()) {
@@ -10407,6 +10411,9 @@ public:
                 startup_failed_ = true;
             } else {
                 software_lifecycle_store_->set_metrics(&metrics_);
+                agent_service_.set_software_lifecycle_store(software_lifecycle_store_.get());
+                if (gateway_service_)
+                    gateway_service_->set_software_lifecycle_store(software_lifecycle_store_.get());
                 auto seed = parse_lifecycle_rules_csv(kSoftwareLifecycleSeed,
                                                       LifecycleSource::shipped);
                 if (!seed) {
@@ -13444,6 +13451,7 @@ public:
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
             .protection = protection_store_.get(),
+            .software_lifecycle = software_lifecycle_store_.get(),
             .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
@@ -14292,9 +14300,12 @@ public:
         // SAM-34 collection settings store: its routes capture it and are served only until
         // web_server_->stop(); drop it ahead of the pool with the other born-on-PG stores.
         software_collection_settings_store_.reset();
-        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps) and McpServer holds a raw
-        // pointer for the SAM-29 lifecycle tools; both servers are stopped above; drop it ahead of
-        // the pool.
+        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps), McpServer holds a raw
+        // pointer for the SAM-29 lifecycle tools, and the two ingest services write declared dates
+        // to it; the servers are stopped above; drop it ahead of the pool.
+        agent_service_.set_software_lifecycle_store(nullptr);
+        if (gateway_service_)
+            gateway_service_->set_software_lifecycle_store(nullptr);
         software_lifecycle_store_.reset();
         // B2: roll-up (query owner) then the fleet store; both before the pool.
         app_perf_rollup_.reset();
@@ -30155,7 +30166,8 @@ private:
     std::unique_ptr<yuzu::server::collection_settings::CollectionSettingsPusher>
         inventory_settings_pusher_;
     // SAM-23 software lifecycle rules + host-declared facts. Declared after pg_pool_ so it
-    // destructs before the pool; no route or job reads it yet (only /readyz borrows it).
+    // destructs before the pool. Borrowed by /readyz, the lifecycle routes and MCP tools, the
+    // decommission cascade and the two ingest services (agent_service_, gateway_service_).
     std::unique_ptr<SoftwareLifecycleStore> software_lifecycle_store_;
     // SAM.4: declared AFTER the stores they borrow so they destruct first; stop() also
     // resets them explicitly before the stores and pool.

@@ -1,15 +1,15 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 · leg-hash dcc94fce5269
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 3f729fd29101
 == action=os_name
-os_name|macOS 27.2.1
+os_name|macOS 27.3.1
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_version
-os_version|27.2.0
-os_product_version|27.2.1
+os_version|27.3.0
+os_product_version|27.3.1
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_build
-os_build|26B131
+os_build|26C91
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_arch
@@ -17,23 +17,27 @@ os_arch|arm64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|1982096
-uptime_display|22d 22h 34m
+uptime_seconds|521500
+uptime_display|6d 0h 51m
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_display_version
-os_display_version|27.2.1
-[result_status] OK / FULL /
+os_display_version|27.3.1
+[result_status] OK / FULL / 
 
 == action=timezone
 timezone|Europe/London
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
 
 == action=last_boot
-last_boot_epoch|1795702700
-[result_status] OK / FULL /
+last_boot_epoch|1798107894
+[result_status] OK / FULL / 
 
 == action=install_date
 install_date_epoch|1787151343
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
+
+== action=support_end
+status|support_end|unsupported|macos:os_info:support_end:unsupported
+[result_status] UNAVAILABLE / PARTIAL / macos:os_info:support_end:unsupported
 

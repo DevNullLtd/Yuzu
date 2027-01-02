@@ -93,6 +93,68 @@ a single global `shared_mutex` serializing every writer.
   longer for a lease, but still bound the wait"). Construction and the one-time backfill use
   unbounded `acquire()`/`with_txn` per ADR-0012 §2(a) (boot is serial).
 
+### Member reads and keyset consistency (2026-11-22)
+
+The dashboard detail fragment and the REST and MCP member lists resolve ownership and current
+device visibility on each request. PostgreSQL applies the visibility predicate before sorting by
+`device_id ASC` and takes one extra row to detect another page. The continuation is the last
+returned device ID, exclusive on the next request, using the same database ordering. Each request
+reads its own snapshot. A cursor confers no authority and does not freeze visibility across
+requests. A failed continuation is a degraded read. As with other text indexes, a database
+collation change requires [index maintenance](../user-manual/server-admin.md#postgresql-collation-version)
+before relying on the index.
+
+The REST and MCP inventory-query producers check parent ownership and readiness and reject
+truncated inventory reads. They intersect the parent with a bounded set of caller-visible IDs
+in PostgreSQL. It includes matches, devices with uncomparable versions and the first 100
+devices excluded by inventory limits. Only matches become members. The other IDs support
+the unanswered count. If the exclusion list is cut, the full excluded count applies.
+The query reads up to 1,000 intersecting IDs per page in one read-only,
+repeatable-read transaction. Before reading the first page, check the database collation
+and the result-set schema indexes in that same transaction using the shared PostgreSQL
+collation check. Version mismatch, a recorded version without an actual version, and an
+invalid index with equal versions refuse the operation and audit `ordering_unavailable`.
+
+The same snapshot rechecks the parent header before paging, even for an empty
+candidate set. It must still belong to the caller, be materialized, and be pinned
+or live at the transaction timestamp. Both producers return the same audited
+not-found response for a missing, foreign or expired parent. If the parent is
+deleted after the snapshot and the child insert fails its parent foreign key,
+the producer uses the same refusal. A pending or failed parent retains the
+usual readiness error.
+
+Before creating a child, the producer checks that the indexed pages returned exactly the
+candidate IDs present in the parent. For each nonempty candidate set, one additional query
+compares both `result_set_id` and `device_id` bytewise using PostgreSQL's `"C"` collation
+in the same snapshot. The query returns at most one more ID than the pages returned.
+Each matching ID must occur exactly once in each result, so equal counts cannot hide a
+substituted ID. For an empty candidate set the producer still checks that it can read
+the membership table.
+
+The verification query may scan the entire membership table. It requires no new index
+and leaves public member cursors unchanged. Server memory holds the bounded candidates,
+their matches, one page and the verification data, independently of the parent size.
+
+Missing, repeated or unexpected IDs produce `ParentCoverageMismatch` in the store.
+REST and MCP report `RESULT_SET_ORDERING_UNAVAILABLE` without a timed retry.
+The audit reason is `ordering_unavailable` with `cause=coverage_mismatch`. The producer also rejects an empty candidate ID or one containing
+a NUL byte. If a page or the verification query fails, the store returns `DbError`.
+The producer audits these failures and catalog SQL errors as `store_degraded`.
+A catalog permission denial (SQLSTATE 42501) requires operator repair and supplies no retry hint. Both producers discard accumulated matches
+before returning an error.
+
+On 2026-11-23 Nathan approved the PostgreSQL maintenance precondition for these
+inventory-query producer reads (D71). After a locale change, rebuild affected indexes
+before refreshing the recorded version. A premature refresh or a change in sort rules
+with the same version can leave a stale index undetected. Agreement on one intersection
+establishes only that the pages returned the expected candidate IDs in that snapshot.
+It cannot establish index health or repair earlier results.
+
+Materialized membership is immutable. The child insert references the parent through a
+foreign key, so a parent removed before insertion cannot yield a parentless child. The
+general scope-expression evaluator still loads a complete owned membership for repeated
+lookups while evaluating devices.
+
 ### 2026-07-26 hardening round (post-review)
 
 A consolidated governance review of this migration surfaced four further findings, all
@@ -289,7 +351,8 @@ finding 2; full analysis and fix: `changelog.d/`, PR history for #4306).
 added (`std::expected<T, ResultSetError>`, `DbError` on a runtime failure, never
 empty/zero/truncated) and adopted at every call site where a degraded read could
 grant/target/dispatch/materialise: the REST/MCP async-producer quota pre-checks, the
-from-inventory-query parent-narrowing loop and its MCP twin, and the REST/MCP
+original from-inventory-query parent-narrowing loop and its MCP twin (superseded by
+`matching_parent_members` in the 2026-11-22 amendment), and the REST/MCP
 list/members/lineage read routes. The plain `list_by_owner`/`members`/`lineage`/
 `count_for_owner` wrappers remain for API continuity, but only two of the four still have a
 real production caller: `list_by_owner` and `lineage` back the render-only dashboard
@@ -337,33 +400,35 @@ from_result_set:<that id>`, an empty (but present, non-error) membership set inv
 "matches every agent", a concrete fleet-wide fail-open reachable with a perfectly healthy
 database and no operator action beyond ordinary TTL expiry or a concurrent delete.
 
-**The fix**: `member_set_owned` is now ONE statement, one Postgres snapshot:
+**The fix (#4981, extended by #8595).** `member_set_owned` reads the header and
+membership in one PostgreSQL statement. The owner predicate in the join preserves
+the header even when the caller cannot read the members.
 
 ```sql
-SELECT (r.owner_principal = $2) AS owned, m.device_id
+SELECT (r.owner_principal = $2) AS owned, m.device_id, r.status,
+       r.agents_failed, r.agents_unanswered, r.device_count
 FROM result_set_store.result_sets r
 LEFT JOIN result_set_store.result_set_members m
   ON m.result_set_id = r.id AND r.owner_principal = $2
 WHERE r.id = $1
 ```
 
-The `LEFT JOIN`'s `ON`-clause (not a `WHERE`-clause) carries the owner predicate, so a row for
-`id` is returned whenever `id` exists at all, regardless of who owns it — `owned` tells the
-caller which case it is, and `m.device_id` is `NULL` on every row exactly when the owner
-predicate didn't match OR when the set has zero members. Outcomes: zero rows →
-`std::unexpected(ResultSetError::NotFound)`; a row with `owned = false` →
-`std::unexpected(ResultSetError::NotOwner)`; `owned = true` with every `device_id` NULL → a
-REAL SUCCESS, an empty (but present) set — the case the pre-#4981 contract could not express
-at all; otherwise the collected `device_id` set. Because existence, ownership, and membership
-are now read together under one round trip against one snapshot, the TOCTOU window above is
-closed: a set deleted before this statement runs is simply absent from it (`NotFound`), never
-observed as "owned, zero members" by accident.
+A missing header returns `NotFound`, including after a concurrent deletion. A foreign
+header returns `NotOwner`. For an owned set, pending and failed fills return `NotReady`
+and `Failed` respectively. Only a materialized set reaches the count check.
+
+A stale index can hide every member while the join still returns a header with a
+NULL device ID. An empty read succeeds only when `device_count` is zero. Any mismatch
+between the number of distinct IDs and the stored count returns `DbError`.
+`evaluate_scope` then aborts with `StoreDegraded` for both positive and negated
+references. The count covers stored members even when agents failed or did not
+answer. It cannot detect a substitution that preserves the count.
 
 `AgentRegistry::evaluate_scope` collapses BOTH `NotFound` and `NotOwner` into one outward
 `ScopeEvalError::Kind::OwnerCheckFailed` (never exposing the distinction to a caller — the
 same "not-owned is indistinguishable from not-found" oracle-safety contract `rest_api_v1.cpp`'s
 `load_owned` already holds for the metadata read path) and now touches (extends the TTL of)
-ANY owned result, empty or not — previously only a non-empty owned result was touched, because
+each successfully loaded owned result, including an empty one — previously only a non-empty owned result was touched, because
 an owned-but-empty result was indistinguishable from not-owned; that limitation is gone.
 
 `gate_scope_dispatch`/`scope_refs_failing_owner_check` are UNCHANGED and remain a legitimate,

@@ -1,0 +1,9 @@
+# Packet 1.3 verification at f28caafc46
+
+PR #8595 is open with changes requested at d6ca11ad8f. The original review and subsequent independent local verdict are retained beside this record. The later review could not see the GitHub text, so its H1/M1/M2 section left those findings unassessed. At f28caafc46, the fresh-deployment requirement appears in the parent membership section of the upgrade guide. PostgreSQL catalog permission denial maps to a distinct REST and MCP error with a null retry hint. Ledger dispositions still require independent review.
+
+On macOS arm64, PostgreSQL 16.16 with ICU ran the result-set store suite with 993 successful assertions in 47 cases and zero skips. The XML contains five sections for the parent intersection, covering a repeatable-read snapshot, detectable collation drift, an invalid index, a catalog fault and an interrupted second page. The scoped member tests also check hidden devices at page boundaries. See [test environment](store-icu-f28caafc46.txt) and [Catch2 output](store-icu-f28caafc46.xml).
+
+The archived Big Tam Linux server suite passed all 31 Meson test shards using private PostgreSQL. The original suite log’s SHA-256 (before trimming trailing spaces for the checked-in copy) is `e8e9bde9b214f12805575a95c8cc9d2c9e06ebbf0d41e3f466630cd0c9c296e8`. The checked-in suite log has SHA-256 `39b2ed8a6c8cc7ef2661da8deb312abaad06e2345208f1d8dd8502ec6549e9ce`. On 4 December, all 22 changed paths in the archived source directory matched their blobs at f28caafc46. [Suite log](server-suite-f28caafc46.txt) · [Source manifest](linux-source-f28caafc46.sha256).
+
+The product owner’s D71 ruling establishes rebuild-before-refresh as a prerequisite for the index-backed producer read. The producer refuses detectable drift inside the paging transaction. D71 applies to producer reads under that prerequisite. The six reconciliation rows preserve the independent reviewers’ open dispositions.
