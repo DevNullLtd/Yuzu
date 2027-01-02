@@ -899,7 +899,7 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "SELECT (r.owner_principal = $2) AS owned, m.device_id, r.status, r.agents_failed, "
-        "r.agents_unanswered "
+        "r.agents_unanswered, r.device_count "
         "FROM result_set_store.result_sets r "
         "LEFT JOIN result_set_store.result_set_members m "
         "ON m.result_set_id = r.id AND r.owner_principal = $2 "
@@ -942,6 +942,13 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
         if (PQgetisnull(res.get(), i, 1))
             continue; // owned, zero members: every row's device_id is NULL
         out.insert(PQgetvalue(res.get(), i, 1));
+    }
+    // A stale membership index can return the header but omit some or all
+    // members. Under NOT, each omission becomes an unintended scope match.
+    // Compare distinct IDs against the header from this same statement.
+    if (to_i64(PQgetvalue(res.get(), 0, 5)) != static_cast<int64_t>(out.size())) {
+        spdlog::error("ResultSetStore::member_set_owned: membership count mismatch");
+        return std::unexpected(ResultSetError::DbError);
     }
     return out;
 }
