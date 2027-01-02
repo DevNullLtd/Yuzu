@@ -20,7 +20,7 @@
 #include "http_route_sink.hpp"
 #include "product_registry_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

@@ -6,8 +6,8 @@
 /// `ReportInventory` and the gateway `ProxyInventory`), so the two persist identically.
 ///
 /// The report is untrusted external input. Its wire form is the agent's
-/// (agents/core/src/sync_source_protection.hpp, row schema v1 in
-/// agents/shared/protection_row_schema.hpp): a `cfg` record, then three `st` status records in a
+/// (agents/core/src/sync_source_protection.hpp, row schema v2 in
+/// agents/shared/protection_row_schema.hpp): a `cfg` record, then four `st` status records in a
 /// fixed order, each followed by its rows at level `ok` only; 0x1F between fields and 0x1E after
 /// each record. The server does not include the agent's headers, so the caps, vocabularies and
 /// grammars below are mirrored from them and a test pins one byte literal on both sides.
@@ -17,6 +17,8 @@
 ///
 /// RAW-BYTE HASH: the stored content hash is the SHA-256 of the bytes received, taken here before
 /// parsing; the agent's claimed hash is only compared on the hash-only leg.
+
+#include "collection_settings_resolve.hpp" // service_name_ok and the watch-list caps
 
 #include <array>
 #include <cstddef>
@@ -39,9 +41,13 @@ namespace yuzu::server {
 
 class ProtectionStore;
 
-/// The report's three sections, in the order the blob carries them.
-inline constexpr std::array<std::string_view, 3> kProtectionSectionNames = {
-    "av_product", "av_status", "encryption"};
+/// The row schema version a report's `cfg` record must carry; MUST equal the agent's
+/// kProtectionSchemaVersion.
+inline constexpr int kProtectionSchemaVersion = 2;
+
+/// The report's four sections, in the order the blob carries them.
+inline constexpr std::array<std::string_view, 4> kProtectionSectionNames = {
+    "av_product", "av_status", "encryption", "service"};
 
 /// MUST equal the agent's kProtectionMaxBlobBytes. The same bound holds here: the worst case the
 /// row caps allow stays within 80 % of the cap, so a report the agent can build is never refused
@@ -53,15 +59,18 @@ inline constexpr std::size_t kProtectionMaxNameBytes = 128;
 inline constexpr std::size_t kProtectionMaxVolumeBytes = 64;
 inline constexpr std::size_t kProtectionMaxMethodBytes = 32;
 inline constexpr std::size_t kProtectionMaxReasonBytes = 64;
-/// cfg + three status records + every row at its cap.
-inline constexpr std::size_t kProtectionMaxRecords =
-    1 + 3 + kProtectionMaxAvProducts + 1 + kProtectionMaxVolumes;
+/// cfg + four status records + every row at its cap.
+inline constexpr std::size_t kProtectionMaxRecords = 1 + 4 + kProtectionMaxAvProducts + 1 +
+                                                     kProtectionMaxVolumes +
+                                                     collection_settings::kMaxWatchedServices;
 static_assert(((3 + 1 + 6 + 1 + 1 + 1) +
-               3 * (2 + 1 + 10 + 1 + 17 + 1 + kProtectionMaxReasonBytes + 1) +
+               4 * (2 + 1 + 10 + 1 + 17 + 1 + kProtectionMaxReasonBytes + 1) +
                kProtectionMaxAvProducts * (10 + 1 + kProtectionMaxNameBytes + 1 + 9 + 1) +
                (9 + 1 + 8 + 1 + 10 + 1) +
                kProtectionMaxVolumes * (10 + 1 + kProtectionMaxVolumeBytes + 1 + 13 + 1 +
-                                        kProtectionMaxMethodBytes + 1)) *
+                                        kProtectionMaxMethodBytes + 1) +
+               collection_settings::kMaxWatchedServices *
+                   (7 + 1 + collection_settings::kMaxServiceNameBytes + 1 + 9 + 1)) *
                       10 <=
                   kProtectionMaxBlobBytes * 8,
               "the schema's worst-case report must stay within 80 % of the blob cap");
@@ -84,12 +93,18 @@ struct ProtectionVolume {
     std::string method; ///< empty when the wire carried `-`
 };
 
+struct ProtectionService {
+    std::string name;  ///< as the admin's watch list wrote it
+    std::string state; ///< running, stopped or not_found
+};
+
 /// One parsed report. A section's rows are present only when its level is `ok`.
 struct ProtectionReport {
-    std::array<ProtectionSectionStatus, 3> sections;
+    std::array<ProtectionSectionStatus, 4> sections;
     std::vector<ProtectionAvProduct> av_products;
     std::optional<ProtectionAvStatus> av_status;
     std::vector<ProtectionVolume> volumes;
+    std::vector<ProtectionService> services;
 };
 
 /// Parse a received blob. The error is a closed refusal token (`blob_cap`, `record_cap`,

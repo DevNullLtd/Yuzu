@@ -28,7 +28,7 @@
 /// Every response is per-caller and `Cache-Control: no-store, private`. Errors are the A4
 /// envelope; a 409 names the existing source in its remediation.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "audited_write.hpp" // WriteGate (same-site gate on the mutations)
 #include "http_route_sink.hpp"

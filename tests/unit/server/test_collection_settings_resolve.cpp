@@ -415,6 +415,12 @@ TEST_CASE("collection settings resolve: carried component kill switches",
               with_lines(line("antivirus") + line("bitlocker") + line("components")));
         CHECK(text({{"antivirus", false}, {"bitlocker", false}}) == base);
     }
+    SECTION("a services kill adds exactly its own line, after the document keys") {
+        // "services" sorts after "runtimes" and before "windows_optional_features".
+        auto want = base;
+        want.insert(want.find("plugin.windows_optional_features"), line("services"));
+        CHECK(text({{"services", true}}) == want);
+    }
     SECTION("an mgmt_posture or virtualization kill adds exactly its own line, in name order") {
         const auto before = [&](std::string s, const std::string& next, const std::string& key) {
             s.insert(s.find("plugin." + next + "="), line(key));
@@ -435,6 +441,7 @@ TEST_CASE("collection settings resolve: carried component kill switches",
         CHECK(text({{"components", true}}) == with_lines(line("components")));
     }
     SECTION("every carried key is a legal agent name and the table is sorted") {
+        CHECK(cs::kKillCarried.size() == 11);
         std::string_view prev;
         for (const auto& c : cs::kKillCarried) {
             CHECK(c.key >= prev);
@@ -472,8 +479,8 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
     SECTION("nothing off: every plugin and carried key reads on") {
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        // 9: the distinct kKillCarried keys (components is listed twice).
-        CHECK(killed->size() == cs::kCollectionPlugins.size() + 9);
+        // 10: the distinct kKillCarried keys (components is listed twice).
+        CHECK(killed->size() == cs::kCollectionPlugins.size() + 10);
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }
     SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
@@ -575,6 +582,80 @@ TEST_CASE("collection settings version: golden vectors", "[collection_settings][
         CHECK(*cs::effective_version(s.effective()) ==
               "d4d101cd0ef844777e42f4f68597413c0492372b65b52dd2ac6bbeed581cf106");
     }
+}
+
+TEST_CASE("collection settings canonical text: watched services follow the plugin lines",
+          "[collection_settings][resolve]") {
+    // The same bytes and SHA-256 as the agent's parser test (test_collection_settings_agent.cpp).
+    auto s = make(86400, cs::Window{60, 300});
+    s.watched_services = {"Spooler", "sshd"};
+    CHECK(cs::canonical_text(s.effective()) ==
+          "v1\ninterval=86400\nwindow=60-300\ntz=\nplugin.installed_apps=1\n"
+          "plugin.middleware=1\nplugin.msi_packages=1\nplugin.pkg_inventory=1\n"
+          "plugin.runtimes=1\nplugin.windows_optional_features=1\n"
+          "watch.service=Spooler\nwatch.service=sshd\n");
+    CHECK(*cs::effective_version(s.effective()) ==
+          "9099002109a1102c1b1d87151eaa2a6598e4381909bdc0c0204dbd5b54448c29");
+    CHECK(cs::canonical_text(s, true).ends_with("watch.service=sshd\npriority=0\n"));
+    // An empty list adds no line, so the text and version are those of the fleet default.
+    s.watched_services.clear();
+    CHECK(cs::canonical_text(s, true) == cs::canonical_text(cs::kFleetDefault, true));
+}
+
+TEST_CASE("collection settings validate: the watch list", "[collection_settings][resolve]") {
+    auto s = make();
+    const auto with = [&s](std::vector<std::string> names) {
+        s.watched_services = std::move(names);
+        return invalid(s);
+    };
+    CHECK_FALSE(with({"Spooler", "getty@tty1", "sshd"}));
+    CHECK(with({"sshd", "Spooler"})); // out of order
+    CHECK(with({"sshd", "sshd"}));
+    // The agent's accept and refuse table (test_sync_source_protection.cpp).
+    for (const std::string& name :
+         {std::string("sshd"), std::string("sshd.service"), std::string("getty@tty1"),
+          std::string("com.example.agent"), std::string("SQL Server"),
+          std::string("MSSQL$SQLEXPRESS"), std::string("a:b_c-d"), std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK_FALSE(with({name}));
+    }
+    for (const std::string& name : {std::string{}, std::string(97, 'n'), std::string(" sshd"),
+                                    std::string("sshd "), std::string("a|b"), std::string("a=b"),
+                                    std::string("a\\b"), std::string("a/b"), std::string("a\nb"),
+                                    std::string("a\x1f"
+                                                "b"),
+                                    std::string("a\0b", 3), std::string("caf\xc3\xa9")}) {
+        CAPTURE(name);
+        CHECK(with({name}));
+    }
+    std::vector<std::string> full;
+    for (char c = 'a'; c < 'a' + 16; ++c)
+        full.emplace_back(1, c);
+    CHECK_FALSE(with(full));
+    full.emplace_back("z");
+    CHECK(with(full));
+}
+
+TEST_CASE("collection settings resolve: the winning document's watch list stands alone",
+          "[collection_settings][resolve]") {
+    const std::vector<cs::GroupNode> tree{node("t1", "", 1), node("t2", "", 2)};
+    auto loser = make(7200);
+    loser.watched_services = {"Spooler"};
+    auto winner = make(10800, std::nullopt, 5);
+    winner.watched_services = {"sshd"};
+    const auto resolved = [&] {
+        const auto r =
+            cs::resolve({"t1", "t2"}, tree, {doc("t1", loser), doc("t2", winner)}, kNoKills);
+        REQUIRE(r.has_value());
+        CHECK(r->source_group_id == "t2");
+        return *r;
+    };
+    const auto listed = resolved();
+    CHECK(listed.effective.watched_services == std::vector<std::string>{"sshd"});
+
+    loser.watched_services.clear();
+    winner.watched_services.clear();
+    CHECK(resolved().version != listed.version);
 }
 
 TEST_CASE("collection settings version: priority is in the document hash only",

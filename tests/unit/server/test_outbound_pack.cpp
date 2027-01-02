@@ -109,6 +109,51 @@ const char* const kProbe = R"json({
   ]
 })json";
 
+/// A mutation that only starts a job and the read that asks about it, in the spelling the format
+/// documents. The reference sits at /job/id of the start answer and goes into one path segment.
+const char* const kJob = R"json({
+  "pack_format": 1, "registry_version": 8, "name": "job_api", "version": 3,
+  "definitions": [
+   {"id": "start_job", "effect": "mutation", "method": "post",
+    "path_segments": ["jobs"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 64}],
+    "body_template": {"title": {"$var": "title"}},
+    "rules": [{"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 422, "status_hi": 422, "outcome": "rejected"}],
+    "guarantee": {"class": "none"},
+    "job": {"reference": "/job/id", "poll": "read_job", "interval_seconds": 30,
+            "max_wait_seconds": 3600, "failed_has_no_effect": true,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "partial": [{"pointer": "/state", "op": "eq", "value": "done_with_errors"}],
+            "failed": [{"pointer": "/state", "op": "in", "values": ["failed", "cancelled"]}],
+            "running": [{"pointer": "/state", "op": "in", "values": ["queued", "running"]}]}},
+   {"id": "read_job", "effect": "read", "method": "get",
+    "path_segments": ["jobs", {"$job_ref": true}, "state"]}
+  ]
+})json";
+
+/// A copy of the job example on the pack format page, word for word: the page and this copy are
+/// kept the same by hand, as no test reads the page.
+const char* const kDocJob = R"json({
+  "pack_format": 1, "registry_version": 8, "name": "example_job_api", "version": 1,
+  "definitions": [{
+    "id": "start_export", "effect": "mutation", "method": "post",
+    "path_segments": ["exports"],
+    "rules": [{"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 400, "status_hi": 401, "outcome": "rejected"}],
+    "guarantee": {"class": "none"},
+    "job": {"reference": "/job/id", "poll": "check_export",
+            "interval_seconds": 30, "max_wait_seconds": 3600,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "partial": [{"pointer": "/state", "op": "eq", "value": "done_with_errors"}],
+            "failed": [{"pointer": "/state", "op": "eq", "value": "failed"}],
+            "running": [{"pointer": "/state", "op": "in", "values": ["queued", "running"]}]}
+  }, {
+    "id": "check_export", "effect": "read", "method": "get",
+    "path_segments": ["exports", {"$job_ref": true}]
+  }]
+})json";
+
 const char* const kMinimal =
     R"json({"pack_format":1,"registry_version":6,"name":"tiny","version":1,
   "definitions":[{"id":"ping","effect":"read","method":"get"}]})json";
@@ -124,6 +169,12 @@ json minimal() {
 }
 json probe() {
     return json::parse(kProbe);
+}
+json job_pack() {
+    return json::parse(kJob);
+}
+json doc_job_pack() {
+    return json::parse(kDocJob);
 }
 
 /// The first definition of a pack.
@@ -585,10 +636,12 @@ TEST_CASE("T-PACK enumerator spellings", "[outbound_pack]") {
     const std::pair<RuleOutcome, int> outcomes[] = {
         {RuleOutcome::Delivered, 200},  {RuleOutcome::Rejected, 400},
         {RuleOutcome::AuthFailed, 401}, {RuleOutcome::Throttled, 429},
-        {RuleOutcome::Ambiguous, 500},  {RuleOutcome::EffectAssumed, 302}};
+        {RuleOutcome::Ambiguous, 500},  {RuleOutcome::EffectAssumed, 302},
+        {RuleOutcome::JobStarted, 202}};
     static_assert(std::size(outcomes) == static_cast<std::size_t>(RuleOutcome::kCount));
     for (const auto& [o, status] : outcomes) {
-        auto j = full();
+        // `job_started` stands only in a definition that has a `job` block.
+        auto j = o == RuleOutcome::JobStarted ? job_pack() : full();
         def0(j)["rules"] =
             json::array({json{{"status_lo", status}, {"status_hi", status}, {"outcome", name(o)}}});
         INFO(name(o));
@@ -793,12 +846,20 @@ TEST_CASE("T-PACK body template depth: 29 accepted, 30 refused", "[outbound_pack
     CHECK(f.json == JsonFault::TooDeep);
 }
 
-TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer and missing "
-          "refused; a future format with unknown keys reports the version",
+TEST_CASE("T-PACK pack_format and registry_version: the accepted range; below, above and "
+          "missing refused; a future format with unknown keys reports the version",
           "[outbound_pack]") {
     static_assert(kPackFormatVersion == 1);
-    static_assert(kOutboundRegistryVersion == 6);
+    static_assert(kOutboundRegistryVersion == 8);
+    static_assert(kMinOutboundRegistryVersion == 6);
     expect_ok(minimal());
+    for (const int version : {6, 7, 8}) {
+        auto j = minimal();
+        j["registry_version"] = version;
+        INFO(version);
+        expect_ok(j);
+        CHECK(parse(j)->registry_version() == static_cast<std::uint32_t>(version));
+    }
     const auto with = [](const char* key, json v) {
         auto j = minimal();
         j[key] = std::move(v);
@@ -813,7 +874,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     CHECK(with("registry_version", 3) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", 0) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", -4) == Fault::RegistryVersionTooOld);
-    CHECK(with("registry_version", 7) == Fault::RegistryVersionTooNew);
+    CHECK(with("registry_version", 9) == Fault::RegistryVersionTooNew);
     CHECK(with("registry_version", UINT64_MAX) == Fault::RegistryVersionTooNew);
     for (const char* key : {"pack_format", "registry_version"}) {
         auto j = minimal();
@@ -827,12 +888,780 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     def0(j)["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::PackFormatVersion);
     j = minimal();
-    j["registry_version"] = 7;
+    j["registry_version"] = 9;
     j["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::RegistryVersionTooNew);
     // pack_format is judged first.
     j["pack_format"] = 2;
     CHECK(fault_of(j).code == Fault::PackFormatVersion);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response conditions (registry version 7)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A version 7 pack: every operator, a count, a set, and a first-element reference.
+json conditional() {
+    auto j = example();
+    j["registry_version"] = 7;
+    def0(j)["rules"] = json::parse(R"json([
+      {"status_lo": 200, "status_hi": 200, "outcome": "rejected",
+       "when": [{"pointer": "/state", "op": "in", "values": ["failed", "void"]}]},
+      {"status_lo": 200, "status_hi": 200, "pointer": "/ok", "literal": true, "outcome": "delivered",
+       "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                 "op": "eq", "value": 0},
+                {"pointer": "/state", "op": "ne", "value": null},
+                {"pointer": "/n", "op": "ge", "value": -2},
+                {"pointer": "/n", "op": "lt", "value": 9}]},
+      {"status_lo": 400, "status_hi": 401, "outcome": "rejected"}])json");
+    def0(j)["extraction"] = json::parse(R"json([
+      {"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
+       "equals": "new", "pointer": "/id", "is_reference": true}])json");
+    return j;
+}
+json& when0(json& j) {
+    return def0(j)["rules"][0]["when"][0];
+}
+json& count1(json& j) {
+    return def0(j)["rules"][1]["when"][0];
+}
+json& first0(json& j) {
+    return def0(j)["extraction"][0];
+}
+
+} // namespace
+
+TEST_CASE("T-PACK conditions: every key is read into the model", "[outbound_pack]") {
+    const auto pack = parse(conditional());
+    if (!pack.has_value())
+        FAIL(pack_fault_name(pack.error().code) << " at " << pack.error().where);
+    CHECK(pack->registry_version() == 7);
+    const auto& d = pack->definitions()[0];
+    REQUIRE(d.rules.size() == 3);
+
+    REQUIRE(d.rules[0].when.size() == 1);
+    const auto& in = d.rules[0].when[0];
+    CHECK_FALSE(d.rules[0].pointer.has_value());
+    REQUIRE(in.pointer.has_value());
+    CHECK(in.pointer->text == "/state");
+    CHECK_FALSE(in.count.has_value());
+    CHECK(in.op == ConditionOp::InSet);
+    CHECK(in.values == std::vector<RuleLiteral>{"failed"s, "void"s});
+
+    const auto& all = d.rules[1].when;
+    REQUIRE(all.size() == 4);
+    CHECK(d.rules[1].pointer->text == "/ok");
+    REQUIRE(all[0].count.has_value());
+    CHECK_FALSE(all[0].pointer.has_value());
+    CHECK(all[0].count->list.text == "/items");
+    CHECK(all[0].count->field.text == "/state");
+    CHECK(all[0].count->equals == RuleLiteral{"failed"s});
+    CHECK(all[0].op == ConditionOp::Equal);
+    CHECK(all[0].values == std::vector<RuleLiteral>{std::int64_t{0}});
+    CHECK(all[1].op == ConditionOp::NotEqual);
+    CHECK(all[1].values == std::vector<RuleLiteral>{std::monostate{}});
+    CHECK(all[2].op == ConditionOp::GreaterOrEqual);
+    CHECK(all[2].values == std::vector<RuleLiteral>{std::int64_t{-2}});
+    CHECK(all[3].op == ConditionOp::Less);
+    CHECK(d.rules[2].when.empty());
+
+    REQUIRE(d.extraction.size() == 1);
+    const auto& e = d.extraction[0];
+    CHECK(e.source == ExtractionSource::FirstElement);
+    CHECK(e.is_reference);
+    CHECK(e.pointer->text == "/id");
+    REQUIRE(e.first.has_value());
+    CHECK(e.first->list.text == "/items");
+    CHECK(e.first->field.text == "/state");
+    CHECK(e.first->equals == RuleLiteral{"new"s});
+}
+
+TEST_CASE("T-PACK conditions: a pack that states version 6 may use none", "[outbound_pack]") {
+    auto j = conditional();
+    j["registry_version"] = 6;
+    auto f = fault_of(j);
+    CHECK(f.code == Fault::UnknownKey);
+    CHECK(f.where == "definitions[0].rules[0]");
+    for (auto& rule : def0(j)["rules"])
+        rule.erase("when");
+    def0(j)["rules"].erase(0);
+    f = fault_of(j);
+    CHECK(f.code == Fault::UnknownName);
+    CHECK(f.where == "definitions[0].extraction[0].source");
+    first0(j) = {{"name", "ref"}, {"source", "json_pointer"}, {"pointer", "/id"}};
+    expect_ok(j);
+    // The same pack under version 7 is accepted, and keeps the number it states.
+    j["registry_version"] = 7;
+    expect_ok(j);
+    CHECK(parse(j)->registry_version() == 7);
+    CHECK(parse(minimal())->registry_version() == 6);
+}
+
+TEST_CASE("T-PACK conditions: strict keys, types and names", "[outbound_pack]") {
+    const char* const kWhen = "definitions[0].rules[0].when[0]";
+    const char* const kCount = "definitions[0].rules[1].when[0].count";
+    const char* const kFirst = "definitions[0].extraction[0]";
+    run(
+        {
+            {"when not an array", [](json& j) { def0(j)["rules"][0]["when"] = when0(j); },
+             Fault::WrongType},
+            {"when null", [](json& j) { def0(j)["rules"][0]["when"] = nullptr; }, Fault::WrongType},
+            {"when empty", [](json& j) { def0(j)["rules"][0]["when"] = json::array(); },
+             Fault::MissingKey, "definitions[0].rules[0].when"},
+            {"condition not an object", [](json& j) { when0(j) = "x"; }, Fault::WrongType, kWhen},
+            {"unknown key", [](json& j) { when0(j)["not"] = true; }, Fault::UnknownKey, kWhen},
+            {"no op", [](json& j) { when0(j).erase("op"); }, Fault::MissingKey},
+            {"unknown op", [](json& j) { when0(j)["op"] = "contains"; }, Fault::UnknownName},
+            {"op spelled as a symbol", [](json& j) { when0(j)["op"] = "=="; }, Fault::UnknownName},
+            {"no subject", [](json& j) { when0(j).erase("pointer"); }, Fault::MissingKey},
+            {"two subjects",
+             [](json& j) { when0(j)["count"] = def0(j)["rules"][1]["when"][0]["count"]; },
+             Fault::UnknownKey, kWhen},
+            {"in with value", [](json& j) { when0(j)["value"] = "failed"; }, Fault::UnknownKey,
+             kWhen},
+            {"in without values", [](json& j) { when0(j).erase("values"); }, Fault::MissingKey},
+            {"eq with values", [](json& j) { when0(j)["op"] = "eq"; }, Fault::UnknownKey, kWhen},
+            {"eq without value", [](json& j) { count1(j).erase("value"); }, Fault::MissingKey},
+            {"values not an array", [](json& j) { when0(j)["values"] = "failed"; },
+             Fault::WrongType},
+            {"a float value", [](json& j) { count1(j)["value"] = 0.5; }, Fault::WrongType},
+            {"an object in a set", [](json& j) { when0(j)["values"][1] = json::object(); },
+             Fault::WrongType},
+            {"bad pointer", [](json& j) { when0(j)["pointer"] = "state"; }, Fault::BadPointer},
+            {"count not an object", [](json& j) { count1(j)["count"] = "/items"; },
+             Fault::WrongType, kCount},
+            {"count with an unknown key", [](json& j) { count1(j)["count"]["op"] = "eq"; },
+             Fault::UnknownKey, kCount},
+            {"count without a list", [](json& j) { count1(j)["count"].erase("list"); },
+             Fault::MissingKey},
+            {"count without a field", [](json& j) { count1(j)["count"].erase("field"); },
+             Fault::MissingKey},
+            {"count without equals", [](json& j) { count1(j)["count"].erase("equals"); },
+             Fault::MissingKey},
+            {"first element without a list", [](json& j) { first0(j).erase("list"); },
+             Fault::MissingKey},
+            {"first element without a field", [](json& j) { first0(j).erase("field"); },
+             Fault::MissingKey},
+            {"first element without equals", [](json& j) { first0(j).erase("equals"); },
+             Fault::MissingKey},
+            {"first element without a pointer", [](json& j) { first0(j).erase("pointer"); },
+             Fault::MissingKey},
+            {"first element with a header", [](json& j) { first0(j)["header"] = "Location"; },
+             Fault::UnknownKey, kFirst},
+            {"a list on another source", [](json& j) { first0(j)["source"] = "json_pointer"; },
+             Fault::UnknownKey, kFirst},
+            {"a list on a header source",
+             [](json& j) {
+                 first0(j) = {{"name", "ref"},
+                              {"source", "response_header"},
+                              {"header", "Location"},
+                              {"list", "/items"}};
+             },
+             Fault::UnknownKey, kFirst},
+        },
+        conditional);
+}
+
+TEST_CASE("T-PACK conditions: the validator's fault keeps its code and place", "[outbound_pack]") {
+    auto j = conditional();
+    when0(j)["values"] = {"failed", 1};
+    const auto f = fault_of(j);
+    CHECK(f.code == Fault::Definition);
+    CHECK(f.definition == Def::ConditionFault);
+    CHECK(f.where == "definitions[0].rules[0].when[0]");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs (registry version 8)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+json& job0(json& j) {
+    return def0(j)["job"];
+}
+/// The read that asks about the job.
+json& poll1(json& j) {
+    return def1(j);
+}
+
+/// A refusal of the validator: the pack fault code is always Definition.
+struct DefRow {
+    const char* label;
+    std::function<void(json&)> edit;
+    Def code;
+    const char* where = nullptr; ///< nullptr: not checked
+};
+
+/// Each edit gives a pack the validator refuses, with the code (and place) written out. `base`
+/// builds the pack an edit is applied to.
+void run_def(const std::vector<DefRow>& rows, const std::function<json()>& base = job_pack) {
+    for (const auto& row : rows) {
+        json j = base();
+        row.edit(j);
+        INFO(row.label);
+        const auto f = fault_of(j);
+        CHECK(pack_fault_name(f.code) == pack_fault_name(Fault::Definition));
+        REQUIRE(f.definition.has_value());
+        CHECK(definition_fault_name(*f.definition) == definition_fault_name(row.code));
+        if (row.where != nullptr)
+            CHECK(f.where == row.where);
+    }
+}
+
+json started_rule(int lo, int hi) {
+    return json{{"status_lo", lo}, {"status_hi", hi}, {"outcome", "job_started"}};
+}
+
+/// `n` conditions that each compare one value.
+json plain_conditions(int n) {
+    json out = json::array();
+    for (int i = 0; i < n; ++i)
+        out.push_back(json{{"pointer", "/state"}, {"op", "eq"}, {"value", "done"}});
+    return out;
+}
+
+/// `n` conditions that each count a list: the validator counts them as lists read.
+json count_conditions(int n) {
+    json out = json::array();
+    for (int i = 0; i < n; ++i)
+        out.push_back(json{{"count", json{{"list", "/items"}, {"field", "/s"}, {"equals", "x"}}},
+                           {"op", "eq"},
+                           {"value", 0}});
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("T-PACK jobs: every key is read into the model", "[outbound_pack]") {
+    const auto pack = parse(job_pack());
+    if (!pack.has_value())
+        FAIL(pack_fault_name(pack.error().code) << " at " << pack.error().where);
+    CHECK(pack->registry_version() == 8);
+    const auto& start = pack->definitions()[0];
+    REQUIRE(start.rules.size() == 2);
+    CHECK(start.rules[0].outcome == RuleOutcome::JobStarted);
+    CHECK(start.rules[0].status_lo == 202);
+    REQUIRE(start.job.has_value());
+    const auto& job = *start.job;
+    CHECK(job.reference.text == "/job/id");
+    CHECK(job.poll == "read_job");
+    CHECK(job.interval == std::chrono::seconds{30});
+    CHECK(job.max_wait == std::chrono::seconds{3600});
+    CHECK(job.failed_has_no_effect);
+    REQUIRE(job.succeeded.size() == 1);
+    CHECK(job.succeeded[0].pointer->text == "/state");
+    CHECK(job.succeeded[0].op == ConditionOp::Equal);
+    CHECK(job.succeeded[0].values == std::vector<RuleLiteral>{"done"s});
+    REQUIRE(job.partial.size() == 1);
+    CHECK(job.partial[0].values == std::vector<RuleLiteral>{"done_with_errors"s});
+    REQUIRE(job.failed.size() == 1);
+    CHECK(job.failed[0].op == ConditionOp::InSet);
+    CHECK(job.failed[0].values == std::vector<RuleLiteral>{"failed"s, "cancelled"s});
+    REQUIRE(job.running.size() == 1);
+    CHECK(job.running[0].values == std::vector<RuleLiteral>{"queued"s, "running"s});
+
+    const auto& poll = pack->definitions()[1];
+    REQUIRE(poll.path_segments.size() == 3);
+    CHECK(std::holds_alternative<JobRef>(poll.path_segments[1]));
+    CHECK(is_job_poll(poll));
+    CHECK_FALSE(is_job_poll(start));
+    CHECK_FALSE(poll.job.has_value());
+}
+
+TEST_CASE("T-PACK jobs: the optional keys may be absent, and a job reference may be a query value",
+          "[outbound_pack]") {
+    auto j = job_pack();
+    job0(j).erase("partial");
+    job0(j).erase("failed_has_no_effect");
+    auto pack = parse(j);
+    REQUIRE(pack.has_value());
+    CHECK(pack->definitions()[0].job->partial.empty());
+    CHECK_FALSE(pack->definitions()[0].job->failed_has_no_effect);
+
+    job0(j)["failed_has_no_effect"] = false;
+    pack = parse(j);
+    REQUIRE(pack.has_value());
+    CHECK_FALSE(pack->definitions()[0].job->failed_has_no_effect);
+
+    j = job_pack();
+    poll1(j)["path_segments"] = json::array({"jobs", "state"});
+    poll1(j)["query"] = json::array({json{{"name", "id"}, {"value", json{{"$job_ref", true}}}}});
+    pack = parse(j);
+    REQUIRE(pack.has_value());
+    CHECK(is_job_poll(pack->definitions()[1]));
+    CHECK(std::holds_alternative<JobRef>(pack->definitions()[1].query[0].value));
+}
+
+TEST_CASE("T-PACK jobs: a class ReceiverDedup mutation may carry a job", "[outbound_pack]") {
+    auto j = job_pack();
+    j["evidence"] = json::parse(R"json({"receiver_dedup": {"source": "recorded_test",
+        "reference": "run 2", "note": "Replayed twice, one record."}})json");
+    def0(j)["guarantee"] = json::parse(R"json({"class": "receiver_dedup", "carrier": "header",
+        "header": "Idempotency-Key", "scope": "account", "same_key_diff": "refused",
+        "window_seconds": 3600})json");
+    expect_ok(j);
+}
+
+TEST_CASE("T-PACK jobs: a pack that states version 6 or 7 may use none", "[outbound_pack]") {
+    for (const int version : {6, 7}) {
+        INFO(version);
+        // `job`: an unknown key of the definition.
+        auto j = job_pack();
+        j["registry_version"] = version;
+        auto f = fault_of(j);
+        CHECK(f.code == Fault::UnknownKey);
+        CHECK(f.where == "definitions[0]");
+
+        // `job_started`: an enumerator the version does not have.
+        j = job_pack();
+        j["registry_version"] = version;
+        def0(j).erase("job");
+        f = fault_of(j);
+        CHECK(f.code == Fault::UnknownName);
+        CHECK(f.where == "definitions[0].rules[0].outcome");
+
+        // `$job_ref`: a part the version does not have, in a path segment, a query value and a
+        // header value.
+        def0(j)["rules"][0]["outcome"] = "delivered";
+        def0(j)["rules"][0]["status_lo"] = 201;
+        def0(j)["rules"][0]["status_hi"] = 201;
+        f = fault_of(j);
+        CHECK(f.code == Fault::BadPart);
+        CHECK(f.where == "definitions[1].path_segments[1]");
+        poll1(j)["path_segments"] = json::array({"jobs", "state"});
+        poll1(j)["query"] =
+            json::array({json{{"name", "id"}, {"value", json{{"$job_ref", true}}}}});
+        f = fault_of(j);
+        CHECK(f.code == Fault::BadPart);
+        CHECK(f.where == "definitions[1].query[0].value");
+        poll1(j).erase("query");
+        poll1(j)["headers"] = json::array(
+            {json{{"name", "X-Job"}, {"value", json::array({json{{"$job_ref", true}}})}}});
+        f = fault_of(j);
+        CHECK(f.code == Fault::BadPart);
+        CHECK(f.where == "definitions[1].headers[0].value[0]");
+
+        // With none of the three the same pack is accepted, and keeps the number it states.
+        poll1(j).erase("headers");
+        expect_ok(j);
+        CHECK(parse(j)->registry_version() == static_cast<std::uint32_t>(version));
+    }
+    // At 8 the same words parse.
+    expect_ok(job_pack());
+}
+
+TEST_CASE("T-PACK jobs: strict keys, types and names", "[outbound_pack]") {
+    const char* const kJobAt = "definitions[0].job";
+    run(
+        {
+            {"job not an object", [](json& j) { def0(j)["job"] = "x"; }, Fault::WrongType, kJobAt},
+            {"job null", [](json& j) { def0(j)["job"] = nullptr; }, Fault::WrongType, kJobAt},
+            {"job an array", [](json& j) { def0(j)["job"] = json::array(); }, Fault::WrongType,
+             kJobAt},
+            {"unknown key", [](json& j) { job0(j)["retries"] = 3; }, Fault::UnknownKey, kJobAt},
+            {"no reference", [](json& j) { job0(j).erase("reference"); }, Fault::MissingKey,
+             "definitions[0].job.reference"},
+            {"no poll", [](json& j) { job0(j).erase("poll"); }, Fault::MissingKey,
+             "definitions[0].job.poll"},
+            {"no interval", [](json& j) { job0(j).erase("interval_seconds"); }, Fault::MissingKey,
+             "definitions[0].job.interval_seconds"},
+            {"no max wait", [](json& j) { job0(j).erase("max_wait_seconds"); }, Fault::MissingKey,
+             "definitions[0].job.max_wait_seconds"},
+            {"no succeeded", [](json& j) { job0(j).erase("succeeded"); }, Fault::MissingKey,
+             "definitions[0].job.succeeded"},
+            {"no failed", [](json& j) { job0(j).erase("failed"); }, Fault::MissingKey,
+             "definitions[0].job.failed"},
+            {"no running", [](json& j) { job0(j).erase("running"); }, Fault::MissingKey,
+             "definitions[0].job.running"},
+            {"reference not a string", [](json& j) { job0(j)["reference"] = 5; }, Fault::WrongType,
+             "definitions[0].job.reference"},
+            {"reference not a pointer", [](json& j) { job0(j)["reference"] = "job/id"; },
+             Fault::BadPointer, "definitions[0].job.reference"},
+            {"poll not a string", [](json& j) { job0(j)["poll"] = 5; }, Fault::WrongType,
+             "definitions[0].job.poll"},
+            {"interval a string", [](json& j) { job0(j)["interval_seconds"] = "30"; },
+             Fault::WrongType, "definitions[0].job.interval_seconds"},
+            {"interval a float", [](json& j) { job0(j)["interval_seconds"] = 30.5; },
+             Fault::WrongType},
+            {"interval past int64",
+             [](json& j) { job0(j)["interval_seconds"] = 9223372036854775808ULL; },
+             Fault::BadNumber, "definitions[0].job.interval_seconds"},
+            {"max wait a string", [](json& j) { job0(j)["max_wait_seconds"] = "3600"; },
+             Fault::WrongType, "definitions[0].job.max_wait_seconds"},
+            {"max wait a float", [](json& j) { job0(j)["max_wait_seconds"] = 60.5; },
+             Fault::WrongType},
+            {"max wait past int64",
+             [](json& j) { job0(j)["max_wait_seconds"] = 9223372036854775808ULL; },
+             Fault::BadNumber, "definitions[0].job.max_wait_seconds"},
+            {"failed_has_no_effect a string",
+             [](json& j) { job0(j)["failed_has_no_effect"] = "yes"; }, Fault::WrongType,
+             "definitions[0].job.failed_has_no_effect"},
+            {"succeeded not an array", [](json& j) { job0(j)["succeeded"] = "done"; },
+             Fault::WrongType, "definitions[0].job.succeeded"},
+            {"succeeded empty", [](json& j) { job0(j)["succeeded"] = json::array(); },
+             Fault::MissingKey, "definitions[0].job.succeeded"},
+            {"failed empty", [](json& j) { job0(j)["failed"] = json::array(); }, Fault::MissingKey,
+             "definitions[0].job.failed"},
+            {"running empty", [](json& j) { job0(j)["running"] = json::array(); },
+             Fault::MissingKey, "definitions[0].job.running"},
+            {"partial empty", [](json& j) { job0(j)["partial"] = json::array(); },
+             Fault::MissingKey, "definitions[0].job.partial"},
+            {"partial null", [](json& j) { job0(j)["partial"] = nullptr; }, Fault::WrongType,
+             "definitions[0].job.partial"},
+            {"a condition not an object", [](json& j) { job0(j)["succeeded"][0] = "x"; },
+             Fault::WrongType, "definitions[0].job.succeeded[0]"},
+            {"a condition with an unknown key", [](json& j) { job0(j)["failed"][0]["not"] = true; },
+             Fault::UnknownKey, "definitions[0].job.failed[0]"},
+            {"a condition with no op", [](json& j) { job0(j)["running"][0].erase("op"); },
+             Fault::MissingKey},
+            {"a condition with an unknown op",
+             [](json& j) { job0(j)["partial"][0]["op"] = "contains"; }, Fault::UnknownName,
+             "definitions[0].job.partial[0].op"},
+            {"in with value", [](json& j) { job0(j)["failed"][0]["value"] = "failed"; },
+             Fault::UnknownKey, "definitions[0].job.failed[0]"},
+            {"eq with values",
+             [](json& j) { job0(j)["succeeded"][0]["values"] = json::array({"x"}); },
+             Fault::UnknownKey, "definitions[0].job.succeeded[0]"},
+            {"a bad pointer in a condition",
+             [](json& j) { job0(j)["succeeded"][0]["pointer"] = "state"; }, Fault::BadPointer,
+             "definitions[0].job.succeeded[0].pointer"},
+            {"job_ref false",
+             [](json& j) {
+                 poll1(j)["path_segments"][1] = json{{"$job_ref", false}};
+             },
+             Fault::BadPart, "definitions[1].path_segments[1]"},
+            {"job_ref a string",
+             [](json& j) {
+                 poll1(j)["path_segments"][1] = json{{"$job_ref", "true"}};
+             },
+             Fault::BadPart},
+            {"job_ref a number",
+             [](json& j) {
+                 poll1(j)["path_segments"][1] = json{{"$job_ref", 1}};
+             },
+             Fault::BadPart},
+            {"job_ref beside another key",
+             [](json& j) {
+                 poll1(j)["path_segments"][1] = json{{"$job_ref", true}, {"b", 1}};
+             },
+             Fault::BadPart},
+            {"another spelling",
+             [](json& j) {
+                 poll1(j)["path_segments"][1] = json{{"$jobref", true}};
+             },
+             Fault::BadPart},
+        },
+        job_pack);
+}
+
+TEST_CASE("T-PACK jobs: the example on the pack format page loads", "[outbound_pack]") {
+    const auto pack = parse(doc_job_pack());
+    REQUIRE(pack.has_value());
+    CHECK(pack->registry_version() == 8U);
+    REQUIRE(pack->definitions().size() == 2);
+    const auto& start = pack->definitions()[0];
+    REQUIRE(start.job.has_value());
+    CHECK(start.job->poll == "check_export");
+    CHECK(start.job->reference.text == "/job/id");
+    CHECK(start.job->interval == std::chrono::seconds{30});
+    CHECK(start.job->max_wait == std::chrono::seconds{3600});
+    CHECK(start.job->succeeded.size() == 1);
+    CHECK(start.job->partial.size() == 1);
+    CHECK(start.job->failed.size() == 1);
+    CHECK(start.job->running.size() == 1);
+    CHECK(is_job_poll(pack->definitions()[1]));
+}
+
+namespace {
+
+json rule_json(int lo, int hi, const char* outcome) {
+    return json{{"status_lo", lo}, {"status_hi", hi}, {"outcome", outcome}};
+}
+/// `rule` with the conditions `when`.
+json with_when(json rule, json when) {
+    rule["when"] = std::move(when);
+    return rule;
+}
+/// A pack whose start definition holds `extra` after its own two rules (a job_started on 202 and a
+/// rejected on 422).
+json job_pack_with(json extra) {
+    auto j = job_pack();
+    def0(j)["rules"].push_back(std::move(extra));
+    return j;
+}
+
+} // namespace
+
+TEST_CASE("T-PACK jobs: a delivered rule on a status that starts a job must pin a value",
+          "[outbound_pack]") {
+    const auto pins = json::array({json{{"pointer", "/state"}, {"op", "eq"}, {"value", "done"}}});
+    const auto in_set =
+        json::array({json{{"pointer", "/state"}, {"op", "in"}, {"values", json::array({"done"})}}});
+    const auto ne = json::array({json{{"pointer", "/state"}, {"op", "ne"}, {"value", "x"}}});
+    const auto counts = count_conditions(1);
+    run_def({
+        {"unconditional, over the started status",
+         [&](json& j) { def0(j)["rules"].push_back(rule_json(200, 202, "delivered")); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"unconditional, on the started status alone",
+         [&](json& j) { def0(j)["rules"].push_back(rule_json(202, 202, "delivered")); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else",
+         [&](json& j) {
+             auto r = rule_json(202, 202, "delivered");
+             r["pointer"] = "/state";
+             def0(j)["rules"].push_back(r);
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"conditions that pin nothing: ne",
+         [&](json& j) {
+             def0(j)["rules"].push_back(with_when(rule_json(202, 202, "delivered"), ne));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"conditions that pin nothing: a count",
+         [&](json& j) {
+             def0(j)["rules"].push_back(with_when(rule_json(202, 202, "delivered"), counts));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"before the rule that starts the job",
+         [&](json& j) {
+             def0(j)["rules"].insert(def0(j)["rules"].begin(), rule_json(200, 202, "delivered"));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+    });
+    // The twins: a value pinned by a literal or by a condition, a status the job does not start
+    // on, and a definition with no job.
+    auto literal = rule_json(202, 202, "delivered");
+    literal["pointer"] = "/state";
+    literal["literal"] = "done";
+    expect_ok(job_pack_with(literal));
+    expect_ok(job_pack_with(with_when(rule_json(202, 202, "delivered"), pins)));
+    expect_ok(job_pack_with(with_when(rule_json(200, 202, "delivered"), in_set)));
+    expect_ok(job_pack_with(rule_json(200, 200, "delivered")));
+    auto no_job = job_pack();
+    def0(no_job).erase("job");
+    def0(no_job)["rules"][0] = rule_json(200, 202, "delivered");
+    expect_ok(no_job);
+}
+
+TEST_CASE("T-PACK jobs: a rejected rule that covers a success status must pin a value",
+          "[outbound_pack]") {
+    const auto pins = json::array({json{{"pointer", "/error"}, {"op", "eq"}, {"value", "yes"}}});
+    const auto ne = json::array({json{{"pointer", "/error"}, {"op", "ne"}, {"value", "no"}}});
+    // A pointer alone is enough for a definition with no job, and not for one with a job: the
+    // answer that started the job could carry it.
+    const auto pointer_only = [](int lo, int hi) {
+        auto r = rule_json(lo, hi, "rejected");
+        r["pointer"] = "/error";
+        return r;
+    };
+    run_def({
+        {"a pointer and nothing else, over every success",
+         [&](json& j) { def0(j)["rules"].push_back(pointer_only(200, 299)); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else, on one success",
+         [&](json& j) { def0(j)["rules"].push_back(pointer_only(200, 200)); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else, before the rule that starts the job",
+         [&](json& j) {
+             def0(j)["rules"].insert(def0(j)["rules"].begin(), pointer_only(200, 299));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"a pointer and a condition that pins nothing: ne",
+         [&](json& j) {
+             auto r = with_when(rule_json(200, 299, "rejected"), ne);
+             r["pointer"] = "/error";
+             def0(j)["rules"].push_back(r);
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+    });
+    // The twins: pinned by a literal or by a condition, a status that is not a success (the
+    // pack's own 422), and a definition with no job.
+    auto literal = pointer_only(200, 299);
+    literal["literal"] = "yes";
+    expect_ok(job_pack_with(literal));
+    expect_ok(job_pack_with(with_when(rule_json(200, 299, "rejected"), pins)));
+    expect_ok(job_pack_with(pointer_only(400, 400)));
+    expect_ok(job_pack());
+    auto no_job = job_pack();
+    def0(no_job).erase("job");
+    def0(no_job)["rules"][0] = rule_json(200, 202, "delivered");
+    def0(no_job)["rules"].push_back(pointer_only(203, 299));
+    expect_ok(no_job);
+}
+
+TEST_CASE("T-PACK jobs: the validator's refusals keep their code and place", "[outbound_pack]") {
+    run_def({
+        // Where a job may stand.
+        {"on a mutation that is repeat_safe",
+         [](json& j) {
+             def0(j).erase("guarantee");
+             def0(j)["repeat_safe"] = true;
+         },
+         Def::JobFault, "definitions[0].job"},
+        {"on a read", [](json& j) { poll1(j)["job"] = job0(j); }, Def::JobFault,
+         "definitions[1].job"},
+        {"no job_started rule", [](json& j) { def0(j)["rules"][0]["outcome"] = "delivered"; },
+         Def::JobFault, "definitions[0].rules"},
+        {"reference at the root", [](json& j) { job0(j)["reference"] = ""; }, Def::JobFault,
+         "definitions[0].job.reference"},
+        // The poll.
+        {"poll names nothing", [](json& j) { job0(j)["poll"] = "nope"; }, Def::JobFault,
+         "definitions[0].job.poll"},
+        {"poll is not an identifier", [](json& j) { job0(j)["poll"] = "Bad-Id"; }, Def::JobFault,
+         "definitions[0].job.poll"},
+        {"poll names the mutation", [](json& j) { job0(j)["poll"] = "start_job"; }, Def::JobFault,
+         "definitions[0].job.poll"},
+        {"poll holds no job reference",
+         [](json& j) {
+             poll1(j)["path_segments"] = json::array({"jobs", "state"});
+         },
+         Def::JobFault, "definitions[0].job.poll"},
+        // The bounds.
+        {"interval 9 seconds", [](json& j) { job0(j)["interval_seconds"] = 9; },
+         Def::BoundOutOfRange, "definitions[0].job.interval_seconds"},
+        {"interval 3601 seconds", [](json& j) { job0(j)["interval_seconds"] = 3601; },
+         Def::BoundOutOfRange, "definitions[0].job.interval_seconds"},
+        {"interval negative", [](json& j) { job0(j)["interval_seconds"] = -1; },
+         Def::BoundOutOfRange, "definitions[0].job.interval_seconds"},
+        {"max wait 59 seconds", [](json& j) { job0(j)["max_wait_seconds"] = 59; },
+         Def::BoundOutOfRange, "definitions[0].job.max_wait_seconds"},
+        {"max wait 7 days and a second", [](json& j) { job0(j)["max_wait_seconds"] = 604801; },
+         Def::BoundOutOfRange, "definitions[0].job.max_wait_seconds"},
+        {"interval above max wait",
+         [](json& j) {
+             job0(j)["interval_seconds"] = 120;
+             job0(j)["max_wait_seconds"] = 60;
+         },
+         Def::BoundOutOfRange, "definitions[0].job.interval_seconds"},
+        // The condition sets.
+        {"five conditions in succeeded",
+         [](json& j) { job0(j)["succeeded"] = plain_conditions(5); }, Def::ConditionFault,
+         "definitions[0].job.succeeded"},
+        {"five conditions in partial", [](json& j) { job0(j)["partial"] = plain_conditions(5); },
+         Def::ConditionFault, "definitions[0].job.partial"},
+        {"a bad condition in failed",
+         [](json& j) {
+             job0(j)["failed"].push_back(
+                 json{{"pointer", "/state"}, {"op", "in"}, {"values", json::array({"a", 1})}});
+         },
+         Def::ConditionFault, "definitions[0].job.failed[1]"},
+        {"a bad condition in partial",
+         [](json& j) {
+             job0(j)["partial"] =
+                 json::array({json{{"pointer", "/state"}, {"op", "lt"}, {"value", "text"}}});
+         },
+         Def::ConditionFault, "definitions[0].job.partial[0]"},
+        {"more lists than the budget allows",
+         [](json& j) {
+             job0(j)["succeeded"] = count_conditions(3);
+             job0(j)["failed"] = count_conditions(3);
+             job0(j)["running"] = count_conditions(3);
+             job0(j)["partial"] = count_conditions(2);
+         },
+         Def::ConditionFault, "definitions[0].job"},
+        // Job_started.
+        {"job_started without a job", [](json& j) { def0(j).erase("job"); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"job_started below 200", [](json& j) { def0(j)["rules"][0] = started_rule(199, 202); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"job_started above 202", [](json& j) { def0(j)["rules"][0] = started_rule(200, 203); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"job_started on a redirect", [](json& j) { def0(j)["rules"][0] = started_rule(302, 302); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"job_started on a read",
+         [](json& j) { poll1(j)["rules"] = json::array({started_rule(200, 200)}); },
+         Def::RuleOutcomeNotAllowed, "definitions[1].rules[0]"},
+        // Where a job reference may stand.
+        {"a second job reference in the poll",
+         [](json& j) {
+             poll1(j)["path_segments"].push_back(json{{"$job_ref", true}});
+         },
+         Def::JobRefFault},
+        {"a job reference in the path and in the query of the poll",
+         [](json& j) {
+             poll1(j)["query"] =
+                 json::array({json{{"name", "id"}, {"value", json{{"$job_ref", true}}}}});
+         },
+         Def::JobRefFault},
+        {"a job reference in a header value",
+         [](json& j) {
+             poll1(j)["headers"] = json::array(
+                 {json{{"name", "X-Job"}, {"value", json::array({json{{"$job_ref", true}}})}}});
+         },
+         Def::JobRefFault},
+        {"a job reference in a path segment of the mutation",
+         [](json& j) {
+             def0(j)["path_segments"].push_back(json{{"$job_ref", true}});
+         },
+         Def::JobRefFault},
+        {"a job reference in a query value of the mutation",
+         [](json& j) {
+             def0(j)["query"] =
+                 json::array({json{{"name", "id"}, {"value", json{{"$job_ref", true}}}}});
+         },
+         Def::JobRefFault},
+        {"a job reference in the body",
+         [](json& j) {
+             def0(j)["body_template"] =
+                 json{{"title", json{{"$var", "title"}}}, {"id", json{{"$job_ref", true}}}};
+         },
+         Def::JobRefFault},
+        {"a job reference in a read that is not a GET",
+         [](json& j) { poll1(j)["method"] = "head"; }, Def::JobRefFault},
+        {"a job reference in a read with a variable",
+         [](json& j) {
+             poll1(j)["variables"] = json::array(
+                 {json{{"name", "x"}, {"type", "boolean"}, {"data_class", "operational"}}});
+             poll1(j)["query"] = json::array({json{{"name", "x"}, {"value", json{{"$var", "x"}}}}});
+         },
+         Def::JobRefFault},
+    });
+}
+
+TEST_CASE("T-PACK jobs: a class ProbeReconcile mutation may not carry a job", "[outbound_pack]") {
+    auto j = probe();
+    j["registry_version"] = 8;
+    def0(j)["rules"] = json::array({started_rule(202, 202)});
+    const auto source = job_pack();
+    def0(j)["job"] = source["definitions"][0]["job"];
+    j["definitions"].push_back(source["definitions"][1]);
+    const auto f = fault_of(j);
+    CHECK(f.code == Fault::Definition);
+    CHECK(f.definition == Def::JobFault);
+    CHECK(f.where == "definitions[0].job");
+}
+
+TEST_CASE("T-PACK jobs: the bounds hold at both edges", "[outbound_pack]") {
+    for (const auto& [interval, max_wait] : std::vector<std::pair<int, int>>{
+             {10, 60}, {3600, 3600}, {60, 60}, {10, 604800}, {3600, 604800}}) {
+        auto j = job_pack();
+        job0(j)["interval_seconds"] = interval;
+        job0(j)["max_wait_seconds"] = max_wait;
+        INFO(interval << " " << max_wait);
+        expect_ok(j);
+    }
+    for (const int status_lo : {200, 201, 202}) {
+        auto j = job_pack();
+        def0(j)["rules"][0] = started_rule(status_lo, status_lo == 200 ? 202 : status_lo);
+        INFO(status_lo);
+        expect_ok(j);
+    }
+    // Ten lists is the most a poll answer may read; the eleventh is refused (see the refusals).
+    auto j = job_pack();
+    job0(j)["succeeded"] = count_conditions(3);
+    job0(j)["failed"] = count_conditions(3);
+    job0(j)["running"] = count_conditions(3);
+    job0(j)["partial"] = count_conditions(1);
+    expect_ok(j);
+    // Four conditions in a set is the most.
+    j = job_pack();
+    for (const char* set : {"succeeded", "failed", "running", "partial"})
+        job0(j)[set] = plain_conditions(4);
+    expect_ok(j);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1343,28 +2172,6 @@ TEST_CASE("T-PACK load_packs: order, first fault names the file, duplicate pack 
 
 namespace {
 
-/// A refusal of the validator: the pack fault code is always Definition.
-struct DefRow {
-    const char* label;
-    std::function<void(json&)> edit;
-    Def code;
-    const char* where = nullptr; ///< nullptr: not checked
-};
-
-void run_def(const std::vector<DefRow>& rows, const std::function<json()>& base) {
-    for (const auto& row : rows) {
-        json j = base();
-        row.edit(j);
-        INFO(row.label);
-        const auto f = fault_of(j);
-        CHECK(pack_fault_name(f.code) == pack_fault_name(Fault::Definition));
-        REQUIRE(f.definition.has_value());
-        CHECK(definition_fault_name(*f.definition) == definition_fault_name(row.code));
-        if (row.where != nullptr)
-            CHECK(f.where == row.where);
-    }
-}
-
 auto set_at(const char* at, json v) {
     return [at, v = std::move(v)](json& j) {
         j[json::json_pointer{at}] = v;
@@ -1813,6 +2620,39 @@ TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
                             << r.error().fault.where);
     REQUIRE(r.has_value());
     CHECK(r->size() == yuzu::server::kBundledOutboundPacks.size());
+}
+
+TEST_CASE("pack: registry_version is the number the document declares", "[outbound_pack]") {
+    // The accessor returns the number in the document, which is not the pack's version or its
+    // definition count, and not a constant: the parser accepts 6, 7 and 8, and each reads back as
+    // itself.
+    for (const char* text : {kExample, kFull, kMinimal, kProbe}) {
+        const auto r = parse_pack(text);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == 6);
+        CHECK(r->registry_version() == json::parse(text)["registry_version"].get<std::uint32_t>());
+
+        auto newer = json::parse(text);
+        newer["registry_version"] = 7;
+        const auto r7 = parse_pack(newer.dump());
+        REQUIRE(r7.has_value());
+        CHECK(r7->registry_version() == 7);
+        newer["registry_version"] = 8;
+        const auto r8 = parse_pack(newer.dump());
+        REQUIRE(r8.has_value());
+        CHECK(r8->registry_version() == 8);
+    }
+    {
+        const auto r = parse_pack(kJob);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == 8);
+    }
+    for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
+        INFO(file);
+        const auto r = parse_pack(bytes);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == json::parse(bytes)["registry_version"].get<std::uint32_t>());
+    }
 }
 
 TEST_CASE("catalogue: a definition is found by pack name and id", "[outbound_pack]") {

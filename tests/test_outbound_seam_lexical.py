@@ -30,6 +30,23 @@ Live from PR 1.2:
  12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
  13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
      `startup_failed_`. A source scan only; it does not prove behaviour.
+Live from the pack store PR:
+ 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
+     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
+     reset in `stop()` after the web listener's join and before the pool. Its two reads: the
+     `outbound_pack_reads` value made once with a `list` and a `get` closure, each of which answers
+     `PackReadError::StoreUnavailable` for a null `outbound_pack_store_` before it calls the
+     store; `OutboundPackRoutes` registered once with `.auth_fn = auth_fn`, `.perm_fn = perm_fn` and
+     `.reads = outbound_pack_reads`; and
+     `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. A source scan; it does
+     not prove behaviour.
+ 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
+     from it.
+21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+     snapshot, so another server's commit is seen by both or by neither.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -46,6 +63,19 @@ Live from PR 1.7:
  17. `outbound_sender.cpp` starts a thread only inside `WorkerGroup`, whose destructor and
      `join_all` join every thread; it never detaches one. So the one join of the sender thread in
      `server.cpp` covers every worker `run()` started. A source scan; it does not prove behaviour.
+Live from the stricter address check:
+ 22. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
+     before the connection store from the `--oidc-nat64-prefix` parse (a failed parse sets
+     `startup_failed_` in the else branch), held in `outbound_address_rules_`, and handed to the
+     sender's transport, the credential test's transport and the connection routes, and nowhere
+     else: every `.address_rules` assignment is that member, none is null. The rules and the CRL
+     source environment take the SAME own-address reader: one `make_own_addresses_fn` call, made
+     before the rules, with exactly the four listen options (`listen_address`,
+     `management_address`, `web_address`, `gateway_upstream_address`); `.own_addresses` is that
+     reader and `make_system_egress_env` takes it as its first argument. Neither
+     `server_own_addresses.hpp` nor `server_own_addresses.cpp` holds a name lookup in code
+     (`bounded_resolve`, `bounded_resolver.hpp`, `getaddrinfo`, `gethostbyname`). A source scan;
+     it does not prove behaviour.
 Live from PR 1.10:
  15 (extended), 16 (extended). the retention instance (`outbound_request_retention_`) is declared
      and made after the request store, and reset after the preflight thread is joined and before
@@ -59,6 +89,21 @@ Live from PR 3.5:
  16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
+Live from the TLS trust settings (3.3a):
+ 18. every outbound send path carries the connection's TLS settings: the sender's one
+     `to_prepared_request(` call is followed by `.request.tls = snapshot.spec.tls`, and each of its
+     sends is of `prepared_->request`; `call_token_endpoint` sets `request->tls = tls` before its
+     one send, and both of its callers (the token source and the credential test) pass
+     `token_endpoint_tls(<the connection's spec>)`; the files that send, that construct a
+     `PreparedRequest` and that call `to_prepared_request(` are the known ones, so a new send path
+     fails here until it is classified; the replay preview prepares a request for display only and
+     has no transport.
+ 19. the batch wiring in `server.cpp`: the runner `outbound_batch_fn` is handed to the REST route
+     (`.batch_fn = outbound_batch_fn`) and to the MCP ports (`submit_batch = outbound_batch_fn`)
+     once each; the MCP ports also get `batch_room`; and the runner's own ports and the MCP ports
+     each get a `stopping` lambda whose whole body is one `return stop_requested_.load(<one plain
+     argument>);`, once each, so a batch and its approval gate both stop when the server does. A
+     source scan; it does not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -164,6 +209,9 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_retry_after.cpp",
     "server/core/src/outbound_outcome_rules.hpp",
     "server/core/src/outbound_outcome_rules.cpp",
+    "server/core/src/outbound_conditions.hpp",
+    "server/core/src/outbound_conditions.cpp",
+    "tests/unit/server/test_outbound_conditions.cpp",
     "server/core/src/outbound_prepare.hpp",
     "server/core/src/outbound_credential_injection.hpp",
     "tests/unit/server/test_outbound_outcome_rules.cpp",
@@ -307,6 +355,147 @@ def check6(transport_text, registry_text):
         for n in names
         if n.lower() not in lowered and not n.lower().startswith("proxy-")
     ]
+
+
+# --- the address rules of an outbound connection (check 22) -----------------------------------
+_RULES_MAKE_RE = re.compile(r"\bmake_(?:shared|unique)\s*<\s*(?:const\s+)?(?:\w+\s*::\s*)*AddressRules\s*>")
+_RULES_NEW_RE = re.compile(r"\bnew\s+(?:\w+\s*::\s*)*AddressRules\b")
+_RULES_ASSIGN_RE = re.compile(r"\.\s*address_rules\s*=\s*([^,}\n]*)")
+_RULES_MEMBER = "outbound_address_rules_"
+_RULES_IF_RE = re.compile(
+    r"\bif\s*\(\s*auto\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*parse_nat64_prefix_list\s*\(\s*"
+    r"cfg_\s*\.\s*oidc_nat64_prefixes\s*\)\s*\)\s*\{")
+_TRANSPORT_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::HttplibOutboundTransport\s*>\s*\(")
+_OWN_READER = "own_addresses"
+_OWN_MAKE_RE = re.compile(r"\bmake_own_addresses_fn\s*\(")
+_OWN_DECL_RE = re.compile(r"\bconst\s+auto\s+" + _OWN_READER
+                          + r"\s*=\s*(?:\w+\s*::\s*)*make_own_addresses_fn\s*\(")
+_OWN_ASSIGN_RE = re.compile(r"\.\s*own_addresses\s*=\s*([^,}\n]*)")
+_EGRESS_ENV_RE = re.compile(r"\bmake_system_egress_env\s*\(")
+_LISTEN_OPTIONS = ["gateway_upstream_address", "listen_address", "management_address", "web_address"]
+
+
+def check22(server_text):
+    """Problems with the address rules of an outbound connection in server.cpp: not one object made
+    once, not made before the connection store, not built from the `--oidc-nat64-prefix` parse
+    with a failed parse refusing the start, not held in `outbound_address_rules_`, not handed to
+    each of the two transports and to the connection routes, a third transport, an
+    `.address_rules` set to anything but that member (null included), or an own-address reader that
+    is not ONE `make_own_addresses_fn` call over exactly the four listen options, made before the
+    rules, given to both the rules and `make_system_egress_env`. A source scan: it says nothing
+    about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    makes = list(_RULES_MAKE_RE.finditer(code))
+    if len(makes) != 1 or _RULES_NEW_RE.search(code):
+        problems.append("the address rules are not made exactly once, with make_shared")
+    made = makes[0] if makes else None
+    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
+    if made is None or store is None or made.start() > store:
+        problems.append("the address rules are not made before the connection store")
+    parsed = False
+    if made is not None:
+        ifs = list(_RULES_IF_RE.finditer(code, 0, made.start()))
+        if ifs:
+            found = ifs[-1]
+            close = _closing(code, found.end() - 1)
+            body = code[found.end():close] if close >= 0 else ""
+            tail = code[close + 1:] if close >= 0 else ""
+            other = re.match(r"\s*else\s*\{", tail)
+            refused = False
+            if other:
+                end = _closing(tail, other.end() - 1)
+                refused = bool(re.search(r"\bstartup_failed_\s*=\s*true\s*;",
+                                         tail[other.end():end if end >= 0 else len(tail)]))
+            uses = re.search(r"\bnat64_prefixes\s*=\s*std::move\s*\(\s*\*\s*" + found.group(1)
+                             + r"\s*\)", body)
+            parsed = close > made.start() and refused and bool(uses)
+    if not parsed:
+        problems.append("the address rules are not built from the --oidc-nat64-prefix parse, or a "
+                        "failed parse does not refuse the start")
+    if first(r"\bshared_ptr\s*<\s*const\s+(?:\w+\s*::\s*)*AddressRules\s*>\s*" + _RULES_MEMBER
+             + r"\s*;") is None:
+        problems.append("outbound_address_rules_ is not declared as a shared_ptr<const AddressRules>")
+    assigns = [m.group(1).strip() for m in _RULES_ASSIGN_RE.finditer(code)]
+    if assigns != [_RULES_MEMBER] * 3:
+        problems.append("the address rules are not given three times, each as outbound_address_rules_")
+    transports = list(_TRANSPORT_MAKE_RE.finditer(code))
+    if len(transports) != 2:
+        problems.append("server.cpp does not make exactly two outbound transports")
+    for m in transports:
+        close = _closing(code, m.end() - 1)
+        args = code[m.end():close if close >= 0 else len(code)]
+        if not re.search(r"TransportConfig\s*\{\s*\.\s*address_rules\s*=\s*" + _RULES_MEMBER
+                         + r"\s*\}", args):
+            problems.append("an outbound transport is not made with the address rules")
+    routes = re.search(r"\bOutboundConnectionRoutes::Deps\s*\{", code)
+    if routes is None:
+        problems.append("the connection routes are not wired")
+    else:
+        end = _closing(code, routes.end() - 1)
+        if not re.search(r"\.\s*address_rules\s*=\s*" + _RULES_MEMBER + r"\s*,",
+                         code[routes.end():end if end >= 0 else len(code)]):
+            problems.append("the connection routes do not get the address rules")
+    problems += _own_reader_problems(code, made.start() if made else None)
+    return problems
+
+
+def _own_reader_problems(code, rules_at):
+    """The part of check 22 about the own-address reader: made once over the four listen options,
+    before the rules, and the one reader given to the rules and to the CRL source environment."""
+    problems = []
+    makes = list(_OWN_MAKE_RE.finditer(code))
+    decl = _OWN_DECL_RE.search(code)
+    if len(makes) != 1 or decl is None or decl.end() != makes[0].end():
+        problems.append("the own-address reader is not made exactly once, as `const auto "
+                        + _OWN_READER + " = make_own_addresses_fn(...)`")
+    else:
+        close = _closing(code, makes[0].end() - 1)
+        args = code[makes[0].end():close if close >= 0 else len(code)]
+        named = sorted(re.findall(r"\bcfg_\s*\.\s*(\w+)", args))
+        rest = re.sub(r"\bcfg_\s*\.\s*\w+", "", args)
+        if close < 0 or named != _LISTEN_OPTIONS or not re.fullmatch(r"[\s{},]*", rest):
+            problems.append("the own-address reader does not take exactly the four listen options "
+                            "(listen_address, management_address, web_address, "
+                            "gateway_upstream_address), each once")
+        if rules_at is None or makes[0].start() > rules_at:
+            problems.append("the own-address reader is not made before the address rules")
+    assigns = [m.group(1).strip() for m in _OWN_ASSIGN_RE.finditer(code)]
+    if assigns != [_OWN_READER]:
+        problems.append("the address rules do not take the one own-address reader as `.own_addresses`")
+    envs = list(_EGRESS_ENV_RE.finditer(code))
+    if len(envs) != 1:
+        problems.append("make_system_egress_env is not called exactly once")
+    else:
+        close = _closing(code, envs[0].end() - 1)
+        args = _top_level_args(code[envs[0].end():close if close >= 0 else len(code)])
+        if close < 0 or not args or args[0] != _OWN_READER:
+            problems.append("make_system_egress_env does not take the one own-address reader first")
+    return problems
+
+
+OWN_ADDRESSES_HPP = "server/core/src/server_own_addresses.hpp"
+OWN_ADDRESSES_CPP = "server/core/src/server_own_addresses.cpp"
+_NAME_LOOKUP_RE = re.compile(
+    r"\bbounded_resolve\b|\bbounded_resolver\.hpp\b|\bgetaddrinfo\b|\bgethostbyname2?\b")
+
+
+def check22_no_lookup(hpp_text, cpp_text):
+    """Problems with the own-address files: either one holds a name lookup in code (comments
+    stripped): `bounded_resolve`, `bounded_resolver.hpp`, `getaddrinfo`, `gethostbyname`. The rule
+    is that no name is looked up. A source scan, best effort: a lookup reached through another
+    name or an alias is not seen, and it says nothing about what runs."""
+    problems = []
+    for name, text in ((OWN_ADDRESSES_HPP, hpp_text), (OWN_ADDRESSES_CPP, cpp_text)):
+        found = _NAME_LOOKUP_RE.search(_strip_comments(text))
+        if found:
+            problems.append(name + ": names a name lookup, " + found.group(0))
+    return problems
 
 
 # --- contract rows (check 9) -----------------------------------------------------------------
@@ -487,6 +676,164 @@ def check15(server_text):
     if retention_reset is None or resets[2] is None or retention_reset > resets[2]:
         problems.append("the retention is not reset before the request store")
     return problems
+
+
+# --- the pack store's wiring (check 20) -------------------------------------------------------
+_PACK_STORE_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::OutboundPackStore\s*>")
+_PACK_STORE_DECL_RE = re.compile(
+    r"std::unique_ptr\s*<\s*outbound::OutboundPackStore\s*>\s*outbound_pack_store_\s*;")
+_PACK_STORE_RESET_RE = re.compile(r"\boutbound_pack_store_\s*\.\s*reset\s*\(\s*\)")
+_PACK_STORE_OPEN_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*->\s*is_open\s*\(\s*\)\s*\)\s*\{(.*?)\n\s*\}",
+    re.DOTALL)
+_RECORD_CALL_RE = re.compile(r"\brecord_shipped_packs\s*\(")
+_RECORD_BRANCH_RE = re.compile(
+    r"if\s*\(\s*!\s*(?:outbound\s*::\s*)?record_shipped_packs\s*\(\s*\*\s*outbound_pack_store_"
+    r"\s*,\s*kBundledOutboundPacks\s*,\s*yuzu\s*::\s*kFullVersionString\s*,\s*metrics_\s*\)"
+    r"\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+_STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
+_PACK_READS_RE = re.compile(r"\boutbound::PackReads\s+outbound_pack_reads\s*\{")
+_PACK_ROUTES_CALL_RE = re.compile(r"\boutbound_pack_routes_\s*->\s*register_routes\s*\(")
+_PACK_READS_TO_ROUTES_RE = re.compile(r"\.\s*reads\s*=\s*outbound_pack_reads\s*[,}]")
+_PACK_ROUTES_AUTH_RE = re.compile(r"\.\s*auth_fn\s*=\s*auth_fn\s*[,}]")
+_PACK_ROUTES_PERM_RE = re.compile(r"\.\s*perm_fn\s*=\s*perm_fn\s*[,}]")
+_PACK_READS_TO_TOOLS_RE = re.compile(
+    r"\btool_deps\s*\.\s*outbound_pack_reads\s*=\s*outbound_pack_reads\s*;")
+_PACK_READ_REFUSES_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*"
+    r"outbound\s*::\s*PackReadError\s*::\s*StoreUnavailable\s*\)\s*;")
+
+
+def _closure_body(code, start):
+    """The body of the lambda whose capture list opens at `code[start]`, or None."""
+    if start >= len(code) or code[start] != "[":
+        return None
+    cap_end = _closing(code, start)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace]:
+        return None
+    end = _closing(code, brace)
+    return code[brace + 1:end] if end >= 0 else None
+
+
+def _pack_reads_problems(code):
+    """Problems with the pack reads: not made once as `outbound_pack_reads`, a `list` or `get`
+    closure that does not refuse a null store with StoreUnavailable before it calls the store, the
+    routes not registered once with the reads, or the tools not handed them once."""
+    problems = []
+    made = list(_PACK_READS_RE.finditer(code))
+    end = _closing(code, made[0].end() - 1) if len(made) == 1 else -1
+    if end < 0:
+        problems.append("the pack reads are not made exactly once, as outbound_pack_reads")
+    else:
+        body = code[made[0].end():end]
+        for member in ("list", "get"):
+            starts = [m.end() for m in re.finditer(r"\.\s*" + member + r"\s*=\s*(?=\[)", body)]
+            closure = _closure_body(body, starts[0]) if len(starts) == 1 else None
+            refuses = _PACK_READ_REFUSES_RE.search(closure) if closure is not None else None
+            call = (re.search(r"\boutbound_pack_store_\s*->\s*" + member + r"\s*\(", closure)
+                    if closure is not None else None)
+            if refuses is None or call is None or refuses.start() > call.start():
+                problems.append("the pack reads' " + member + " closure does not refuse a null "
+                                "outbound_pack_store_ with StoreUnavailable before it calls the "
+                                "store")
+    routes = list(_PACK_ROUTES_CALL_RE.finditer(code))
+    routes_end = _closing(code, routes[0].end() - 1) if len(routes) == 1 else -1
+    if routes_end < 0 or len(_PACK_READS_TO_ROUTES_RE.findall(
+            code[routes[0].end():routes_end])) != 1:
+        problems.append("OutboundPackRoutes is not registered exactly once with "
+                        ".reads = outbound_pack_reads")
+    for gate_re, gate in ((_PACK_ROUTES_AUTH_RE, ".auth_fn = auth_fn"),
+                          (_PACK_ROUTES_PERM_RE, ".perm_fn = perm_fn")):
+        if routes_end < 0 or len(gate_re.findall(code[routes[0].end():routes_end])) != 1:
+            problems.append("OutboundPackRoutes is not registered exactly once with " + gate)
+    if len(_PACK_READS_TO_TOOLS_RE.findall(code)) != 1:
+        problems.append("tool_deps.outbound_pack_reads is not assigned outbound_pack_reads exactly "
+                        "once")
+    return problems
+
+
+def check20(server_text):
+    """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
+    the packs are loaded and before the connection store, the start not refused when the store is
+    not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+    yuzu::kFullVersionString, metrics_)` returns false, that call not made exactly once, the member
+    not declared, or the store not reset exactly once, in the function that resets it, after the
+    web listener's join and before the pool. A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    makes = list(_PACK_STORE_MAKE_RE.finditer(code))
+    loaded = _BOOT_CALL_RE.search(code)
+    connection = re.search(r"\bmake_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    if len(makes) != 1:
+        problems.append("the pack store is not made exactly once, with make_unique")
+    elif loaded is None or connection is None or not (
+            loaded.start() < makes[0].start() < connection.start()):
+        problems.append("the pack store is not made after the packs are loaded and before the "
+                        "connection store")
+    opened = list(_PACK_STORE_OPEN_RE.finditer(code))
+    if len(opened) != 1 or not _STARTUP_FAILED_RE.search(opened[0].group(1)):
+        problems.append("the start is not refused when the pack store is not open")
+    calls = list(_RECORD_CALL_RE.finditer(code))
+    branches = list(_RECORD_BRANCH_RE.finditer(code))
+    if len(calls) != 1:
+        problems.append("record_shipped_packs is not called exactly once")
+    if len(branches) != 1 or not _STARTUP_FAILED_RE.search(branches[0].group(1)):
+        problems.append("the start is not refused when record_shipped_packs returns false, with "
+                        "the shipped packs, the build version and the metrics registry")
+    if len(_PACK_STORE_DECL_RE.findall(code)) != 1:
+        problems.append("the member outbound_pack_store_ is not declared")
+    resets = [m.start() for m in _PACK_STORE_RESET_RE.finditer(code)]
+    fn = _enclosing_function(code, resets[0]) if len(resets) == 1 else None
+    order = []
+    if fn is not None:
+        region = code[fn[0]:fn[1]]
+        for pattern in (r"\bweb_thread_\s*\.\s*join\s*\(\s*\)",
+                        _PACK_STORE_RESET_RE.pattern,
+                        r"\bpg_pool_\s*\.\s*reset\s*\(\s*\)"):
+            found = re.search(pattern, region)
+            order.append(None if found is None else found.start())
+    if fn is None or None in order or order != sorted(order):
+        problems.append("the pack store is not reset exactly once, after the web listener's join "
+                        "and before the pool")
+    return problems + _pack_reads_problems(code)
+
+
+# --- who includes the pack store (check 21) ---------------------------------------------------
+PACK_STORE_HEADER = "outbound_pack_store.hpp"
+PACK_STORE_INCLUDERS = frozenset({
+    "server/core/src/server.cpp",
+    "server/core/src/health_routes.cpp",
+    "server/core/src/health_routes.hpp",
+    "server/core/src/outbound_pack_store.hpp",
+    "server/core/src/outbound_pack_store.cpp",
+})
+
+
+def check21(files):
+    """Production files that include outbound_pack_store.hpp and are not one of
+    PACK_STORE_INCLUDERS. `files` maps relative paths to text (production sources only)."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel not in PACK_STORE_INCLUDERS
+        and any(i.rpartition("/")[2] == PACK_STORE_HEADER for i in _INCLUDE_RE.findall(text))
+    )
+
+
+_LOOK_UP_RE = re.compile(r"\blook_up\s*\(\s*PGconn\b[^;{}]*\)\s*\{(.*?)\n\}", re.DOTALL)
+_DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
+
+
+def check21b(store_text):
+    """Problems with the pack store's look-up: not defined exactly once, or its body does not make
+    exactly one database call. A source scan: it does not read the SQL, and
+    it does not see a read moved to another function or a call that a loop makes twice."""
+    bodies = _LOOK_UP_RE.findall(_strip_comments(store_text))
+    if len(bodies) != 1:
+        return ["look_up is not defined exactly once"]
+    calls = len(_DB_CALL_RE.findall(bodies[0]))
+    return [] if calls == 1 else [f"look_up makes {calls} database calls, not one"]
 
 
 # --- the credential test's wiring and teardown order (check 16b) -------------------------------
@@ -827,6 +1174,247 @@ def check17(sender_text):
     return problems
 
 
+# --- every send path carries the TLS settings (check 18) -------------------------------------
+TOKEN_CPP = "server/core/src/outbound_token.cpp"
+PREVIEW_CPP = "server/core/src/outbound_replay_preview.cpp"
+PREPARE_HPP = "server/core/src/outbound_prepare.hpp"
+_SEND_RE = re.compile(r"(?:\.|->)\s*send\s*\(")
+_MAKE_PREPARED_RE = re.compile(r"\bto_prepared_request\s*\(")
+_CONSTRUCT_PREPARED_RE = re.compile(r"\bPreparedRequest\s*(?:\w+\s*)?\{")
+# The transport's own files and the httplib helper are not send paths of a request the engine
+# prepares.
+CHECK18_SKIP = ("outbound_transport.hpp", "outbound_transport.cpp", "outbound_http_client.hpp")
+CHECK18_SENDING = {SENDER_CPP, TOKEN_CPP}
+CHECK18_CONSTRUCTING = {PREPARE_HPP, TOKEN_CPP}
+CHECK18_PREPARING = {SENDER_CPP, PREVIEW_CPP, PREPARE_HPP}
+
+
+def check18(files):
+    """Problems with the send paths of `files` ({repo-relative path: text} of every
+    `server/core/src/outbound_*` source): a file that sends, constructs a `PreparedRequest` or
+    calls `to_prepared_request(` and is not one of the known ones; a `to_prepared_request(` call in
+    the sender not followed by `.request.tls = snapshot.spec.tls`; a send in the sender that is not
+    of `prepared_->request`; `call_token_endpoint` not setting `request->tls = tls` before its send;
+    the token source or the credential test not passing `token_endpoint_tls(` of the connection's
+    spec; the replay preview naming a transport. A source scan, best effort: a send reached through
+    an alias or another name is not seen, and it says nothing about what runs."""
+    problems = []
+    code = {rel: _strip_comments(text) for rel, text in files.items()
+            if rel.rsplit("/", 1)[-1] not in CHECK18_SKIP}
+    for rel, c in sorted(code.items()):
+        if _SEND_RE.search(c) and rel not in CHECK18_SENDING:
+            problems.append(rel + ": sends and is not a classified send path")
+        if _CONSTRUCT_PREPARED_RE.search(c) and rel not in CHECK18_CONSTRUCTING:
+            problems.append(rel + ": constructs a PreparedRequest and is not classified")
+        if _MAKE_PREPARED_RE.search(c) and rel not in CHECK18_PREPARING:
+            problems.append(rel + ": calls to_prepared_request( and is not classified")
+    for rel in sorted(CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP}):
+        if rel not in code:
+            problems.append(rel + ": not found")
+
+    sender = code.get(SENDER_CPP, "")
+    calls = list(_MAKE_PREPARED_RE.finditer(sender))
+    if not calls:
+        problems.append(SENDER_CPP + ": no to_prepared_request( call")
+    for m in calls:
+        after = sender[m.end():m.end() + 800]
+        if not re.search(r"\b\w+\s*->\s*request\s*\.\s*tls\s*=\s*snapshot\s*\.\s*spec\s*\.\s*tls\s*;",
+                         after):
+            problems.append(SENDER_CPP + ": a to_prepared_request( call is not followed by "
+                            "request.tls = snapshot.spec.tls")
+    sends = list(_SEND_RE.finditer(sender))
+    if len(sends) != 2:
+        problems.append(SENDER_CPP + ": expected two sends, found " + str(len(sends)))
+    for m in sends:
+        if not re.match(r"\s*prepared_\s*->\s*request\s*,", sender[m.end():]):
+            problems.append(SENDER_CPP + ": a send is not of prepared_->request")
+
+    token = code.get(TOKEN_CPP, "")
+    at = re.search(r"\bTokenCall\s+call_token_endpoint\s*\(", token)
+    body = token[at.start():] if at else ""
+    set_at = re.search(r"\brequest\s*->\s*tls\s*=\s*tls\s*;", body)
+    send_at = _SEND_RE.search(body)
+    if at is None or set_at is None or send_at is None or set_at.start() > send_at.start():
+        problems.append(TOKEN_CPP + ": call_token_endpoint does not set request->tls = tls "
+                        "before its send")
+    fetch_at = token.find("OAuthTokenSource::fetch(")
+    if fetch_at < 0 or not re.search(
+            r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*snapshot\s*\.\s*spec\s*\)",
+            token[fetch_at:]):
+        problems.append(TOKEN_CPP + ": the token source does not pass "
+                        "token_endpoint_tls(snapshot.spec)")
+    trial = code.get(TRIAL_CPP, "")
+    if not re.search(r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*"
+                     r"next\s*->\s*connection\s*\.\s*spec\s*\)", trial):
+        problems.append(TRIAL_CPP + ": the credential test does not pass "
+                        "token_endpoint_tls(next->connection.spec)")
+    preview = code.get(PREVIEW_CPP, "")
+    if re.search(r"\btransport\b|\bOutboundTransport\b", preview):
+        problems.append(PREVIEW_CPP + ": names a transport")
+    return problems
+
+
+def read_outbound_sources(root=ROOT):
+    base = pathlib.Path(root) / "server/core/src"
+    return {
+        "server/core/src/" + e.name: e.read_text(encoding="utf-8", errors="replace")
+        for e in sorted(base.iterdir(), key=lambda x: x.name)
+        if e.is_file() and e.name.startswith("outbound_") and e.suffix in (".cpp", ".hpp")
+    }
+
+
+class Check18(unittest.TestCase):
+    """Every send path of the engine carries the connection's TLS settings."""
+
+    def setUp(self):
+        self.real = read_outbound_sources()
+
+    def bad(self, rel, old, new, count=1):
+        self.assertIn(old, self.real[rel], rel + ": anchor " + repr(old))
+        files = dict(self.real)
+        files[rel] = files[rel].replace(old, new, count)
+        return check18(files)
+
+    def test_the_real_send_paths_are_classified(self):
+        self.assertEqual([], check18(self.real))
+
+    def test_the_gate_is_not_vacuous(self):
+        sender = _strip_comments(self.real[SENDER_CPP])
+        self.assertEqual(1, len(_MAKE_PREPARED_RE.findall(sender)))
+        self.assertEqual(2, len(_SEND_RE.findall(sender)))
+        self.assertEqual(1, len(_SEND_RE.findall(_strip_comments(self.real[TOKEN_CPP]))))
+        for rel in CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP, PREPARE_HPP}:
+            self.assertIn(rel, self.real)
+
+    def test_a_comment_satisfies_nothing(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "// made->request.tls = snapshot.spec.tls;"))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "// request->tls = tls;"))
+        self.assertEqual([], self.bad(TOKEN_CPP, "TokenCall call_token_endpoint(",
+                                      "// transport.send(*x, d); PreparedRequest r{};\n"
+                                      "TokenCall call_token_endpoint("))
+
+    def test_the_sender_must_set_the_settings_where_it_prepares(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;", ""))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = std::nullopt;"))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = rec_.tls;"))
+        # a second preparation with no assignment of its own
+        self.assertTrue(self.bad(
+            SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+            "made->request.tls = snapshot.spec.tls;\n}\nvoid g() {\n"
+            "auto other = to_prepared_request(std::move(*rendered), \"https\", hp, policy);\n"
+            "other.reset();\nvoid h() {"))
+
+    def test_the_sender_must_send_what_it_prepared(self):
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(other_request,"))
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(PreparedRequest{},"))
+        self.assertTrue(self.bad(SENDER_CPP, "wipe_.arm(&prepared_->request);",
+                                 "wipe_.arm(&prepared_->request);\n"
+                                 "deps_.transport.send(prepared_->request, d);"))
+
+    def test_the_token_call_must_set_the_settings_before_it_sends(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", ""))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "request->tls = std::nullopt;"))
+        self.assertTrue(self.bad(
+            TOKEN_CPP, "    request->tls = tls;\n    SendResult sent = transport.send(*request, "
+            "Deadline{SteadyClock::now() + deadline});",
+            "    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + "
+            "deadline});\n    request->tls = tls;"))
+
+    def test_both_callers_must_pass_the_endpoint_settings(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)",
+                                 "snapshot.spec.tls"))
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)", "std::nullopt"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "next->connection.spec.tls"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "std::nullopt"))
+
+    def test_a_new_send_path_is_refused_until_it_is_classified(self):
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { transport.send(r, d); }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { PreparedRequest r{}; }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { to_prepared_request(a, b); }\n"
+        self.assertTrue(check18(files))
+        # the transport's own files and the httplib helper are not send paths of this kind
+        files = dict(self.real)
+        files["server/core/src/outbound_transport.cpp"] = "void f() { client.send(r); }\n"
+        files["server/core/src/outbound_http_client.hpp"] = "void f() { client.send(r); }\n"
+        self.assertEqual([], check18(files))
+
+    def test_the_preview_prepares_for_display_and_has_no_transport(self):
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "transport.send(), to_prepared_request("))
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "OutboundTransport* t; to_prepared_request("))
+
+    def test_a_missing_file_is_a_problem(self):
+        files = dict(self.real)
+        del files[PREVIEW_CPP]
+        self.assertTrue(check18(files))
+        self.assertTrue(check18({}))
+
+
+# --- the batch wiring in server.cpp (check 19) ---------------------------------------------------
+_BATCH_FN_DEF_RE = re.compile(r"\bBatchFn\s+outbound_batch_fn\s*=")
+
+
+def _stop_lambda_at(code, at):
+    """True when `code[at:]` starts a lambda `[...] { return stop_requested_.load(<plain>); }`
+    whose whole body is that one statement."""
+    if at >= len(code) or code[at] != "[":
+        return False
+    cap_end = _closing(code, at)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace] or "{" in code[cap_end + 1:brace]:
+        return False
+    end = _closing(code, brace)
+    return end >= 0 and bool(_STOP_LAMBDA_RE.fullmatch(code[brace + 1:end]))
+
+
+def check19(server_text):
+    """Problems with the batch wiring in server.cpp: the runner not handed once to the REST route
+    and once to the MCP ports, no `batch_room` on the MCP ports, or a `stopping` port (the runner's
+    own `ports.stopping`, inside `outbound_batch_fn`, and the MCP ports' `stopping`) missing, made
+    twice, or reading anything but the stop flag as the whole body of its lambda. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def count(pattern):
+        return len(re.findall(pattern, code))
+
+    if count(r"\.\s*batch_fn\s*=\s*outbound_batch_fn\s*[,}]") != 1:
+        problems.append("the REST route is not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*submit_batch\s*=\s*outbound_batch_fn\s*;") != 1:
+        problems.append("the MCP ports are not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*batch_room\s*=") != 1:
+        problems.append("the MCP ports do not get batch_room exactly once")
+    defs = list(_BATCH_FN_DEF_RE.finditer(code))
+    runs = [m.start() for m in re.finditer(r"\brun_batch\s*\(", code)]
+    ports = list(re.finditer(r"(?<![\w])ports\s*\.\s*stopping\s*=\s*", code))
+    inside = False
+    if len(defs) == 1 and len(ports) == 1:
+        after = [r for r in runs if r > defs[0].end()]
+        inside = bool(after) and defs[0].end() < ports[0].start() < after[0]
+    if not inside or not _stop_lambda_at(code, ports[0].end()):
+        problems.append("the batch runner's ports do not read the stop flag in their own "
+                        "stopping lambda, once, inside outbound_batch_fn")
+    mcp = list(re.finditer(r"\boutbound_request_ports\s*\.\s*stopping\s*=\s*", code))
+    if len(mcp) != 1 or not _stop_lambda_at(code, mcp[0].end()):
+        problems.append("the MCP ports do not read the stop flag in their own stopping lambda, "
+                        "once")
+    return problems
+
+
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -1074,6 +1662,217 @@ class Check16(unittest.TestCase):
                                      "preflight_runner_thread_.join();")))
         self.assertTrue(check16(self.GOOD.replace("    preflight_runner_thread_.join();\n", "")))
         self.assertTrue(check16(""))
+
+
+class Check20(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;
+    auto packs = outbound::load_packs(kBundledOutboundPacks);
+    if (pg_pool_ && !startup_failed_) {
+        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+        if (!outbound_pack_store_->is_open()) {
+            spdlog::error("x");
+            startup_failed_ = true;
+        } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                   yuzu::kFullVersionString, metrics_)) {
+            spdlog::error("y");
+            startup_failed_ = true;
+        }
+    }
+    c = std::make_unique<outbound::OutboundConnectionStore>(*p);
+    const outbound::PackReads outbound_pack_reads{
+        .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->list();
+        },
+        .get = [this](std::int64_t id)
+            -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->get(id);
+        }};
+    outbound_pack_routes_->register_routes(
+        *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                               .perm_fn = perm_fn,
+                                               .reads = outbound_pack_reads});
+    tool_deps.outbound_pack_reads = outbound_pack_reads;
+    void ServerImpl::stop() {
+        web_thread_.join();
+        outbound_connection_store_.reset();
+        outbound_pack_store_.reset();
+        pg_pool_.reset();
+    }
+"""
+
+    def test_the_pack_store_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check20(text))
+
+    def test_check20_mutants(self):
+        self.assertEqual([], check20(self.GOOD))
+        g = self.GOOD
+        swap = lambda a, b: g.replace(a, "@@").replace(b, a).replace("@@", b)
+        for old, new in (
+                # not made, made twice, made before the packs load, made after the connection store
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 ""),
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+                 "\n        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>"
+                 "(*pg_pool_);"),
+                # an open failure that does not refuse
+                ("            spdlog::error(\"x\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"x\");\n"),
+                # a record failure that does not refuse
+                ("            spdlog::error(\"y\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"y\");\n"),
+                # the open test gone
+                ("if (!outbound_pack_store_->is_open())", "if (false)"),
+                # the record call with other arguments, negation dropped, or made twice
+                ("kBundledOutboundPacks,\n                                                   "
+                 "yuzu::kFullVersionString", "kBundledOutboundPacks,\n"
+                 "                                                   \"\""),
+                ("else if (!outbound::record_shipped_packs", "else if (outbound::record_shipped_packs"),
+                ("yuzu::kFullVersionString, metrics_)", "yuzu::kFullVersionString, other_)"),
+                ("    c = std::make_unique", "    record_shipped_packs(a);\n    c = std::make_unique"),
+                # no member, no reset, reset twice
+                ("    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;\n", ""),
+                ("        outbound_pack_store_.reset();\n", ""),
+                ("        outbound_pack_store_.reset();\n",
+                 "        outbound_pack_store_.reset();\n        outbound_pack_store_.reset();\n"),
+                # no join, no pool reset
+                ("        web_thread_.join();\n", ""),
+                ("        pg_pool_.reset();\n", "")):
+            self.assertIn(old, g)
+            self.assertTrue(check20(g.replace(old, new)), old)
+        # order: before the join, after the pool, made before the packs load, after the connection
+        self.assertTrue(check20(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
+        self.assertTrue(check20(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
+        load = "    auto packs = outbound::load_packs(kBundledOutboundPacks);\n"
+        self.assertIn(load, g)
+        self.assertTrue(check20(g.replace(load, "").replace(
+            "    void ServerImpl::stop()", load + "    void ServerImpl::stop()")))
+        self.assertTrue(check20(g.replace(load, "")))
+        made = "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+        late = g.replace(made, "").replace(
+            "    void ServerImpl::stop()",
+            "    " + made + "\n    void ServerImpl::stop()")
+        self.assertTrue(check20(late))
+        # a comment is not code
+        self.assertTrue(check20(g.replace("        outbound_pack_store_.reset();\n",
+                                          "        // outbound_pack_store_.reset();\n")))
+        self.assertTrue(check20(""))
+
+    def test_check20_pack_reads_mutants(self):
+        g = self.GOOD
+        refusal = ("            if (!outbound_pack_store_)\n"
+                   "                return std::unexpected(outbound::PackReadError::"
+                   "StoreUnavailable);\n")
+        self.assertEqual(2, g.count(refusal))
+        first = g.index(refusal)
+        second = g.index(refusal, first + 1)
+        without_list = g[:first] + g[first + len(refusal):]
+        without_get = g[:second] + g[second + len(refusal):]
+        reads_start = g.index("    const outbound::PackReads outbound_pack_reads{")
+        reads_end = g.index("    outbound_pack_routes_->register_routes(")
+        block = g[reads_start:reads_end]
+        routes = "    outbound_pack_routes_->register_routes("
+        routes_start = g.index(routes)
+        routes_end = g.index("    tool_deps.outbound_pack_reads")
+        routes_call = g[routes_start:routes_end]
+        tools = "    tool_deps.outbound_pack_reads = outbound_pack_reads;\n"
+        other = "std::unexpected(outbound::PackReadError::NotFound)"
+        late_call = refusal.replace("if (!outbound_pack_store_)\n", "if (false)\n")
+        for what, text in (
+                # the reads not made, made twice, or named differently
+                ("no reads", g.replace(block, "")),
+                ("reads twice", g.replace(block, block + block)),
+                ("reads renamed", g.replace("outbound::PackReads outbound_pack_reads{",
+                                            "outbound::PackReads pack_reads{")),
+                # a closure that does not refuse a null store, or refuses with another answer
+                ("list unguarded", without_list),
+                ("get unguarded", without_get),
+                ("list refuses otherwise", g.replace(refusal, refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other), 1)),
+                ("get refuses otherwise", g[:second] + refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other) +
+                    g[second + len(refusal):]),
+                ("list guard that never holds", g[:first] + late_call + g[first + len(refusal):]),
+                ("list guard after the call", g[:first] + g[first + len(refusal):].replace(
+                    "            return outbound_pack_store_->list();\n",
+                    "            return outbound_pack_store_->list();\n" + refusal, 1)),
+                ("get guard after the call", without_get.replace(
+                    "            return outbound_pack_store_->get(id);\n",
+                    "            return outbound_pack_store_->get(id);\n" + refusal, 1)),
+                # the routes not registered, registered twice, or not given the reads
+                ("no routes", g.replace(routes_call, "")),
+                ("routes twice", g.replace(routes_call, routes_call + routes_call)),
+                ("routes without the reads", g.replace(".reads = outbound_pack_reads", ".reads = {}")),
+                ("routes another reads", g.replace(".reads = outbound_pack_reads",
+                                                   ".reads = other_reads")),
+                # the routes not given the session gate or the permission gate of the server
+                ("routes without the session gate", g.replace(".auth_fn = auth_fn",
+                                                              ".auth_fn = {}")),
+                ("routes another session gate", g.replace(".auth_fn = auth_fn",
+                                                          ".auth_fn = other_auth_fn")),
+                ("routes without the permission gate", g.replace(".perm_fn = perm_fn",
+                                                                 ".perm_fn = {}")),
+                ("routes another permission gate", g.replace(".perm_fn = perm_fn",
+                                                             ".perm_fn = draw_perm_fn")),
+                # the tools not handed the reads, handed them twice, or handed something else
+                ("no tools", g.replace(tools, "")),
+                ("tools twice", g.replace(tools, tools + tools)),
+                ("tools another reads", g.replace(
+                    "tool_deps.outbound_pack_reads = outbound_pack_reads;",
+                    "tool_deps.outbound_pack_reads = {};")),
+        ):
+            self.assertNotEqual(g, text, what)
+            self.assertTrue(check20(text), what)
+            # the fault is found by the pack reads' own check, not by another one
+            self.assertTrue(_pack_reads_problems(_strip_comments(text)), what)
+        # a comment is not code
+        self.assertTrue(check20(g.replace(tools, "    // " + tools)))
+
+
+class Check21(unittest.TestCase):
+    INC = '#include "outbound_pack_store.hpp"\n'
+
+    def test_the_real_includers(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        self.assertEqual([], check21(files))
+        # not vacuous: the server's own wiring file includes it
+        self.assertIn(self.INC.strip(), files[SERVER_CPP])
+
+    def test_check21_mutants(self):
+        self.assertEqual([], check21({"server/core/src/server.cpp": self.INC,
+                                      "server/core/src/health_routes.cpp": self.INC}))
+        for rel in ("server/core/src/outbound_sender.cpp",
+                    "server/core/src/outbound_request_store.cpp",
+                    "server/core/src/webhook_store.cpp",
+                    "server/core/src/mcp_server.cpp",
+                    "server/core/src/outbound_pack_store_extra.cpp",
+                    "agents/core/src/agent.cpp"):
+            self.assertEqual([rel], check21({rel: self.INC}), rel)
+        # a path prefix does not hide it; a commented include is not one
+        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check21(
+            {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
+        self.assertEqual([], check21({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
+
+    def test_the_look_up_is_one_statement(self):
+        text = (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], check21b(text))
+        call = "    const pg::PgResult res = pg::exec_params("
+        head = "std::optional<Look> look_up("
+        at = text.index(call, text.index(head))
+        self.assertTrue(check21b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
+        self.assertTrue(check21b(""))
 
 
 class Check16b(unittest.TestCase):
@@ -1329,6 +2128,114 @@ class Check17(unittest.TestCase):
         self.assertTrue(check17(self.GOOD + "\nvoid f() { std::thread t([] {}); }\n"))
         self.assertTrue(check17(self.GOOD.replace("class WorkerGroup", "class Other")))
         self.assertTrue(check17(""))
+
+
+class Check19(unittest.TestCase):
+    GOOD = """
+void start() {
+    const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+        [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+               const outbound::BatchCaller& caller) {
+            outbound::BatchPorts ports;
+            if (auto* service = outbound_enqueue_service_.get()) {
+                ports.submit = [service](const outbound::SubmitRequest& r) { return service->submit(r); };
+                ports.now = [] { return std::chrono::steady_clock::now(); };
+                // stop() waits a bounded time for the web workers.
+                ports.stopping = [this] {
+                    return stop_requested_.load(std::memory_order_acquire);
+                };
+            }
+            return outbound::run_batch(batch, ttl, caller, ports);
+        };
+    routes->register_routes(Deps{
+        .perm_fn = perm_fn,
+        .batch_fn = outbound_batch_fn,
+        .service = s});
+}
+void wire_mcp() {
+    tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+    tool_deps.outbound_request_ports.stopping = [this] {
+        return stop_requested_.load(std::memory_order_acquire);
+    };
+    tool_deps.outbound_request_ports.batch_room =
+        [this](std::string_view s, std::int64_t b, std::int64_t r) { return room(s, b, r); };
+}
+"""
+    FLAG = "return stop_requested_.load(std::memory_order_acquire);"
+
+    def test_the_batch_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check19(text))
+
+    def test_the_gate_is_not_vacuous_in_the_real_tree(self):
+        code = _strip_comments((ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace"))
+        for needle, times in ((".batch_fn = outbound_batch_fn", 1),
+                              ("submit_batch = outbound_batch_fn", 1),
+                              ("outbound_request_ports.batch_room", 1),
+                              ("outbound_request_ports.stopping = [this]", 1),
+                              # the runner's own ports and the MCP ports both end in it
+                              ("ports.stopping = [this]", 2)):
+            self.assertEqual(times, code.count(needle), needle)
+
+    def test_check19_good_input_has_no_problems(self):
+        self.assertEqual([], check19(self.GOOD))
+
+    def test_check19_mutants(self):
+        for old, new in (
+                (".batch_fn = outbound_batch_fn,", ".batch_fn = nullptr,"),
+                (".batch_fn = outbound_batch_fn,",
+                 ".batch_fn = outbound_batch_fn, .batch_fn = outbound_batch_fn,"),
+                ("submit_batch = outbound_batch_fn;", "submit_batch = nullptr;"),
+                ("tool_deps.outbound_request_ports.batch_room =",
+                 "tool_deps.outbound_request_ports.batch_rooms ="),
+                ("ports.stopping = [this] {", "ports.stopped = [this] {"),
+                ("                ports.stopping = [this] {\n"
+                 "                    " + self.FLAG + "\n                };\n", ""),
+                ("tool_deps.outbound_request_ports.stopping = [this] {",
+                 "tool_deps.outbound_request_ports.stopped = [this] {"),
+                ("    tool_deps.outbound_request_ports.stopping = [this] {\n"
+                 "        " + self.FLAG + "\n    };\n", ""),
+        ):
+            self.assertIn(old, self.GOOD, old)
+            self.assertTrue(check19(self.GOOD.replace(old, new)), old)
+        self.assertTrue(check19(""))
+
+    def test_check19_both_stop_lambdas_are_the_whole_body(self):
+        for body in ("return false;",
+                     "return stop_requested_.load(std::memory_order_acquire) && false;",
+                     "return stop_requested_.load(std::memory_order_acquire) || true;",
+                     "return stop_requested_.load(std::memory_order_acquire); return false;",
+                     "return !stop_requested_.load(std::memory_order_acquire);",
+                     "return other_flag_.load(std::memory_order_acquire);"):
+            bad = self.GOOD.replace(self.FLAG, body)
+            self.assertEqual(2, len(check19(bad)), body)
+            one = self.GOOD.replace(self.FLAG, body, 1)
+            self.assertEqual(1, len(check19(one)), body)
+
+    def test_check19_a_second_stopping_port_of_either_kind_counts(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "ports.now = [] {",
+            "ports.stopping = [this] { " + self.FLAG + " };\n ports.now = [] {")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.batch_room =",
+            "    tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n"
+            "    tool_deps.outbound_request_ports.batch_room =")))
+
+    def test_check19_the_runner_ports_must_sit_inside_the_runner(self):
+        outside = self.GOOD.replace(
+            "                ports.stopping = [this] {\n"
+            "                    " + self.FLAG + "\n                };\n", "").replace(
+            "void wire_mcp() {",
+            "void wire_mcp() {\n    ports.stopping = [this] { " + self.FLAG + " };")
+        self.assertTrue(check19(outside))
+
+    def test_check19_comments_satisfy_nothing(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "submit_batch = outbound_batch_fn;", "// submit_batch = outbound_batch_fn;")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.stopping = [this] {\n        " + self.FLAG
+            + "\n    };\n",
+            "    // tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n")))
 
 
 class Check6RealTree(unittest.TestCase):
@@ -1607,6 +2514,195 @@ inline constexpr std::array<std::string_view, 4> kReservedHeaders{"Host", "Expec
         # a name only in a comment of the registry is not reserved
         self.assertTrue(check6(self.TRANSPORT, self.REGISTRY.replace(
             '"Host", ', '/* "Host" */ ')))
+
+
+class Check22(unittest.TestCase):
+    GOOD = """
+struct Impl {
+    std::shared_ptr<const AddressRules> outbound_address_rules_;
+    void start() {
+        const auto own_addresses = net::make_own_addresses_fn(
+            {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
+             cfg_.gateway_upstream_address});
+        if (!startup_failed_) {
+            if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
+                outbound_address_rules_ = std::make_shared<const AddressRules>(AddressRules{
+                    .nat64_prefixes = std::move(*prefixes), .own_addresses = own_addresses});
+            } else {
+                spdlog::error("no");
+                startup_failed_ = true;
+            }
+        }
+        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);
+        b = std::make_unique<outbound::CredentialTrial>(outbound::CredentialTrial::Config{
+            .transport = std::make_unique<outbound::HttplibOutboundTransport>(
+                outbound::TransportConfig{.address_rules = outbound_address_rules_},
+                net::LookupFn{}, {}, nullptr)});
+        t = std::make_unique<outbound::HttplibOutboundTransport>(
+            outbound::TransportConfig{.address_rules = outbound_address_rules_}, net::LookupFn{},
+            {}, &metrics_);
+        r->register_routes(*w, OutboundConnectionRoutes::Deps{
+                                   .store = s,
+                                   .address_rules = outbound_address_rules_,
+                                   .health_fn = h});
+        auto egress_env =
+            revocation_source::make_system_egress_env(own_addresses, std::move(nat64));
+    }
+};
+"""
+
+    def test_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check22(text))
+
+    def test_good_input_passes(self):
+        self.assertEqual([], check22(self.GOOD))
+
+    def test_mutants(self):
+        """Each broken text raises the problem named for it, not just some problem."""
+        rules_if = "if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {"
+        transport = "outbound::TransportConfig{.address_rules = outbound_address_rules_}"
+        store = "        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n"
+        reader = ("        const auto own_addresses = net::make_own_addresses_fn(\n"
+                  "            {cfg_.listen_address, cfg_.management_address, cfg_.web_address,\n"
+                  "             cfg_.gateway_upstream_address});\n")
+        routes = ".address_rules = outbound_address_rules_,\n                                   .health_fn"
+        once = "not made exactly once, with make_shared"
+        before_store = "not made before the connection store"
+        parse = "not built from the --oidc-nat64-prefix parse"
+        sent = "an outbound transport is not made with the address rules"
+        three = "not given three times"
+        not_routes = "the connection routes do not get the address rules"
+        two = "does not make exactly two outbound transports"
+        member = "outbound_address_rules_ is not declared"
+        one_reader = "the own-address reader is not made exactly once"
+        four = "does not take exactly the four listen options"
+        before_rules = "the own-address reader is not made before the address rules"
+        takes = "the address rules do not take the one own-address reader"
+        env_once = "make_system_egress_env is not called exactly once"
+        env_first = "make_system_egress_env does not take the one own-address reader first"
+        for old, new, problem in (
+                # a second object, or none
+                (store, "        o = std::make_shared<const AddressRules>(AddressRules{});\n" + store,
+                 once),
+                ("std::make_shared<const AddressRules>(AddressRules{", "AddressRules{", once),
+                # made after the connection store
+                (store, "", before_store),
+                # a failed parse does not refuse the start
+                ("                startup_failed_ = true;\n", "                (void)0;\n", parse),
+                ("            } else {\n                spdlog::error(\"no\");\n"
+                 "                startup_failed_ = true;\n            }\n", "            }\n", parse),
+                # not built from the declared prefixes
+                (".nat64_prefixes = std::move(*prefixes)", ".nat64_prefixes = {}", parse),
+                (rules_if, "if (auto prefixes = parse_other(cfg_.oidc_nat64_prefixes)) {", parse),
+                # a place that does not receive it, or gets null
+                (transport, "outbound::TransportConfig{}", sent),
+                ("outbound::TransportConfig{.address_rules = outbound_address_rules_},\n"
+                 "                net::LookupFn", "outbound::TransportConfig{.address_rules = nullptr},\n"
+                 "                net::LookupFn", sent),
+                ("outbound::TransportConfig{.address_rules = outbound_address_rules_},\n"
+                 "                net::LookupFn", "outbound::TransportConfig{.address_rules = nullptr},\n"
+                 "                net::LookupFn", three),
+                (routes, ".health_fn", not_routes),
+                (routes, ".address_rules = nullptr,\n                                   .health_fn", three),
+                (routes, ".address_rules = {},\n                                   .health_fn", three),
+                # a third transport
+                ("        r->register_routes",
+                 "        u = std::make_unique<outbound::HttplibOutboundTransport>(\n"
+                 "            outbound::TransportConfig{.address_rules = outbound_address_rules_});\n"
+                 "        r->register_routes", two),
+                # not held in the member
+                ("    std::shared_ptr<const AddressRules> outbound_address_rules_;\n", "", member),
+                # the own-address reader: a second one, none, or one with another list of options
+                (reader, reader + reader.replace("auto own_addresses", "auto other_addresses"), one_reader),
+                (reader, "", one_reader),
+                (reader, reader.replace("const auto own_addresses = ", "auto own = "), one_reader),
+                ("cfg_.listen_address, cfg_.management_address", "cfg_.management_address", four),
+                ("             cfg_.gateway_upstream_address});", "             cfg_.web_address});", four),
+                ("cfg_.listen_address, cfg_.management_address",
+                 "cfg_.listen_address, cfg_.management_address, cfg_.https_port", four),
+                ("cfg_.listen_address, cfg_.management_address", "cfg_.listen_address, \"0.0.0.0\"", four),
+                ("cfg_.listen_address, cfg_.management_address", "cfg_.listen_address, cfg_.web_port", four),
+                # the rules take something else
+                (".own_addresses = own_addresses", ".own_addresses = {}", takes),
+                (".own_addresses = own_addresses",
+                 ".own_addresses = net::make_own_addresses_fn({cfg_.listen_address})", takes),
+                # the CRL source environment takes something else, or is made twice
+                ("make_system_egress_env(own_addresses, std::move(nat64))",
+                 "make_system_egress_env({cfg_.listen_address}, std::move(nat64))", env_first),
+                ("make_system_egress_env(own_addresses, std::move(nat64))",
+                 "make_system_egress_env(net::OwnAddressesFn{}, std::move(nat64))", env_first),
+                ("        auto egress_env =\n            revocation_source::make_system_egress_env"
+                 "(own_addresses, std::move(nat64));\n", "", env_once),
+                ("        auto egress_env =",
+                 "        auto second = revocation_source::make_system_egress_env(own_addresses);\n"
+                 "        auto egress_env =", env_once),
+        ):
+            self.assertIn(old, self.GOOD, old)
+            found = check22(self.GOOD.replace(old, new, 1))
+            self.assertTrue(any(problem in f for f in found), (old, problem, found))
+        # the reader made after the rules
+        late = self.GOOD.replace(reader, "").replace(store, reader + store)
+        self.assertTrue(any(before_rules in f for f in check22(late)), check22(late))
+        # the rules made after the connection store
+        early = self.GOOD.replace(store, "").replace("        if (!startup_failed_) {",
+                                                      store + "        if (!startup_failed_) {")
+        self.assertTrue(any(before_store in f for f in check22(early)))
+        self.assertTrue(check22(""))
+
+    def test_a_good_text_raises_nothing_for_either_order_of_options(self):
+        text = self.GOOD.replace(
+            "{cfg_.listen_address, cfg_.management_address, cfg_.web_address,\n"
+            "             cfg_.gateway_upstream_address}",
+            "{cfg_.gateway_upstream_address, cfg_.web_address, cfg_.management_address,\n"
+            "             cfg_.listen_address}")
+        self.assertEqual([], check22(text))
+
+    def test_a_comment_is_not_wiring(self):
+        text = self.GOOD.replace("startup_failed_ = true;", "// startup_failed_ = true;")
+        self.assertTrue(any("not built from the --oidc-nat64-prefix parse" in f for f in check22(text)))
+        text = self.GOOD.replace(
+            "        const auto own_addresses", "        // const auto own_addresses = net::make_own_addresses_fn(x);\n"
+            "        const auto own_addresses")
+        self.assertEqual([], check22(text))
+        text = self.GOOD.replace("make_system_egress_env(own_addresses, std::move(nat64))",
+                                 "make_system_egress_env({cfg_.listen_address})"
+                                 " /* make_system_egress_env(own_addresses) */")
+        self.assertTrue(any("does not take the one own-address reader first" in f
+                            for f in check22(text)))
+
+
+class Check22NoLookup(unittest.TestCase):
+    TOKENS = ("bounded_resolve", "bounded_resolver.hpp", "getaddrinfo", "gethostbyname")
+
+    def setUp(self):
+        self.hpp = (ROOT / OWN_ADDRESSES_HPP).read_text(encoding="utf-8", errors="replace")
+        self.cpp = (ROOT / OWN_ADDRESSES_CPP).read_text(encoding="utf-8", errors="replace")
+
+    def test_the_real_tree(self):
+        self.assertEqual([], check22_no_lookup(self.hpp, self.cpp))
+
+    def test_each_token_in_code_is_caught_in_either_file(self):
+        for token in self.TOKENS:
+            planted = "void f() { " + token + "(); }\n"
+            got = check22_no_lookup(self.hpp + planted, self.cpp)
+            self.assertEqual(1, len(got), (token, got))
+            self.assertIn(OWN_ADDRESSES_HPP, got[0])
+            self.assertIn(token, got[0])
+            got = check22_no_lookup(self.hpp, self.cpp + planted)
+            self.assertEqual(1, len(got), (token, got))
+            self.assertIn(OWN_ADDRESSES_CPP, got[0])
+
+    def test_an_include_of_the_resolver_header_is_caught(self):
+        got = check22_no_lookup('#include "bounded_resolver.hpp"\n' + self.hpp, self.cpp)
+        self.assertEqual(1, len(got), got)
+
+    def test_a_token_in_a_comment_is_not_caught(self):
+        for token in self.TOKENS:
+            line = "// " + token + " is never called here\n"
+            block = "/* " + token + " */\n"
+            self.assertEqual([], check22_no_lookup(self.hpp + line + block, self.cpp + line + block),
+                             token)
 
 
 class TargetlessMutants(unittest.TestCase):

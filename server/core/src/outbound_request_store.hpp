@@ -265,10 +265,11 @@ public:
     [[nodiscard]] Result<std::optional<KeyHit>> find_by_key(const Sha256Digest& namespace_key,
                                                             std::string_view caller_key) const;
 
-    /// Read-only: would a new request of `body_bytes` rendered bytes from `submitter` fit under
-    /// the global and per-submitter caps now? QueueFull when not. Advisory (no lock): `enqueue`
-    /// decides.
-    [[nodiscard]] Result<bool> has_room(std::string_view submitter, std::int32_t body_bytes) const;
+    /// Read-only: would `requests` new requests from `submitter`, `body_bytes` rendered bytes in
+    /// all, fit under the global and per-submitter caps now? QueueFull when not. Advisory (no
+    /// lock): `enqueue` decides.
+    [[nodiscard]] Result<bool> has_room(std::string_view submitter, std::int64_t body_bytes,
+                                        std::int64_t requests = 1) const;
 
     /// Sets `submit_audit_owed` of a request, in any state, so the reconciler writes its submit
     /// success row. `enqueue` already sets it in the insert of a new request, so this is only

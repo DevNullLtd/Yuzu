@@ -28,7 +28,7 @@
 /// `already_consumed` (an in-progress token-leak attack) without
 /// scanning audit logs.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/enrollment_token_shape.hpp>
 
 #include <grpcpp/support/status.h>

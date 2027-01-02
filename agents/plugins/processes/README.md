@@ -129,6 +129,8 @@ connection.
 
 `open_files` also does not use that enumerator. It makes one call into agent-core's bounded descriptor read (`read_open_descriptors`, ADR-3012), for the one process named by `pid` or for every process, and then one call into its bounded descriptor hash (`hash_open_descriptor`) for each row of a regular file that passed the filters judged before hashing (ADR-3008). The plugin itself opens no process, descriptor or file. On Windows it first reads the volume names (`read_volume_names`, which opens no volume) so that a path that the OS names under `\Device\HarddiskVolumeN` is shown under its drive letter. One time budget, the one the image hashes of `list_hashed` share, covers the listing, the volume names and every hash. A hash has no deadline of its own: it asks for the largest file the time left covers, by the rule agent-core's constants set, and passes the deadline that rule gives that limit, so no hash starts once the time left is no more than that rule's base. The plugin writes one `descriptor` row per match and one closing `summary` row (see *The `open_files` answer*). One digest cache, scoped to this action by a token that agent-core allocates, serves the files that several descriptors name.
 
+With `kind=mapped` the same action answers with the files processes have mapped as code (the executable and the libraries loaded into it) instead of their descriptors. It makes one call into agent-core's bounded mapped-file read (`read_mapped_files`) in place of the descriptor read, and hashes each row through `hash_mapped_file`, which takes the listed path and identity and no process. The rows come from `/proc/<pid>/maps` on Linux, from libproc's region records on macOS and from `VirtualQueryEx` with `GetMappedFileNameW` on Windows; the memory of the process is not read. There is one row per distinct file per process and no address. A call without `kind=mapped` returns no mapped row.
+
 ```mermaid
 flowchart LR
   OP[Operator / workflow] --> SRV[Server<br/>authz: Inventory.Read]
@@ -137,7 +139,7 @@ flowchart LR
   EX --> MAC[macOS leg<br/>sysctl KERN_PROC_ALL<br/>+ proc_pidpath]
   EX --> LIN[Linux leg<br/>/proc enumeration<br/>+ readlink /proc/pid/exe]
   EX --> DET[detail, every OS<br/>agent-core bounded listing<br/>+ bounded name lookup]
-  EX --> OPN[open_files, every OS<br/>agent-core bounded descriptor listing<br/>+ bounded descriptor hash]
+  EX --> OPN[open_files, every OS<br/>agent-core bounded descriptor or<br/>mapped-file listing + bounded hash]
   WIN & MAC & LIN & DET & OPN --> ROWS[rows, typed status where an answer is partial] --> RS[(ResponseStore)] --> API[REST /api/responses · /api/v1/dex/devices/id/live]
 ```
 
@@ -153,7 +155,7 @@ flowchart LR
 | `list` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 | `list_hashed` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
 | `list_tree` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
-| `open_files` | ✅ supported · rung 1 · the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash | ✅ supported · rung 1 · libproc through agent core's bounded descriptor read + the bounded descriptor hash | ✅ supported · rung 1 · /proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the bounded descriptor hash |
+| `open_files` | ✅ supported · rung 1 · the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash; kind=mapped opens each process with PROCESS_QUERY_LIMITED_INFORMATION, names its image mappings (VirtualQueryEx, GetMappedFileNameW) and opens each file by that name for its attributes | ✅ supported · rung 1 · libproc through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped walks each process's regions with proc_pidinfo(PROC_PIDREGIONPATHINFO) | ✅ supported · rung 1 · /proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped reads /proc/<pid>/maps and hashes each file by its path while it is still that file |
 | `query` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
@@ -205,6 +207,12 @@ In short: an unprivileged agent's unfiltered `detail` answer is `CONSTRAINED` on
 
 The hash opens the file behind a descriptor again, for reading, through a new open of its own: the target's file position and flags are untouched. It takes the file only from a filesystem whose stamp every write moves, and answers `hash_unavailable:unverifiable_filesystem` on any other.
 
+`kind=mapped` adds no grant either; what it asks of another process differs on one OS:
+
+- **Linux.** `/proc/<pid>/maps` needs the same ptrace access check as `fd`.
+- **macOS.** libproc only, as for the descriptors. No task port is taken.
+- **Windows.** Each process is opened with `PROCESS_QUERY_LIMITED_INFORMATION` and nothing else. EDR products can log the open. No memory is read, no handle is duplicated and no privilege is enabled. A process the account may not open is `process_refused`. Each mapped file on a local disk is opened by its kernel name for its attributes only.
+
 Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSidW`), which on a directory-joined host can ask the directory service. Otherwise: no external binaries, no subprocesses, no network access — every leg is an in-process OS call.
 
 ## Data contract
@@ -231,9 +239,9 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 | `crossplatform.process.list_tree` | `path` | string | no | - | maxLength 4096 | Only processes whose image path contains this text, compared without regard to ASCII case, e.g. "/usr/sbin". A process whose image path cannot be read is left out and makes the answer partial. |
 | `crossplatform.process.list_tree` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only processes whose image has this SHA-256, 64 hexadecimal digits in either case. A process whose image could not be hashed is left out and makes the answer partial. |
 | `crossplatform.process.open_files` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the descriptors of the process with this numeric identifier, e.g. 1936. Unset covers every process. |
-| `crossplatform.process.open_files` | `path` | string | no | - | maxLength 4096 | Only descriptors whose path contains this text, compared without regard to ASCII case, e.g. "/var/log". On Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path. The text is matched against the path before and after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`). A descriptor whose path could not be read is left out and makes the answer partial. |
-| `crossplatform.process.open_files` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only regular files whose content has this SHA-256, 64 hexadecimal digits in either case. Anonymous memory and objects that are not regular files never match. A file whose content could not be hashed is left out and makes the answer partial. |
-| `crossplatform.process.open_files` | `kind` | string | no | - | enum: file, directory, pipe, socket, device, other | Only descriptors of this kind: file, directory, pipe, socket, device or other. Any other value is refused. |
+| `crossplatform.process.open_files` | `path` | string | no | - | maxLength 4096 | Only descriptors whose path contains this text, compared without regard to ASCII case, e.g. "/var/log". On Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path. The text is matched against the path before and after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`). On Windows a file on a share also matches its `\\server\share` spelling. A descriptor whose path could not be read is left out and makes the answer partial. A mapped file that was deleted reads on Linux with " (deleted)" after its path. |
+| `crossplatform.process.open_files` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only regular files whose content has this SHA-256, 64 hexadecimal digits in either case. Anonymous memory and objects that are not regular files never match. A file whose content could not be hashed is left out and makes the answer partial. Mapped files are searched only with kind mapped. |
+| `crossplatform.process.open_files` | `kind` | string | no | - | enum: file, directory, pipe, socket, device, other, mapped | Only descriptors of this kind: file, directory, pipe, socket, device or other. mapped lists, in place of descriptors, the files a process has mapped as code; no mapped row appears without it. Any other value is refused. |
 | `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, cannot be judged: beside a match the answer is partial, and with no match it is the one row error\|filter_unevaluated\|name; beside a match on Linux, when the image path of another user's process was refused, the provenance reads processes:exe_unreadable,filter_unevaluated. A Linux kernel thread has no image: it cannot be judged only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. |
 <!-- END GENERATED -->
 
@@ -245,13 +253,13 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 |---|---|---|
 | `pid` | `list`, `list_hashed`, `list_tree`, `detail`, `open_files`, `connections` | its pid equals the value |
 | `name` | `list`, `list_hashed`, `list_tree`, `detail` (and `query`, where it is required) | its name contains the value, ignoring ASCII case |
-| `path` | `list_hashed`, `list_tree`, `open_files` | `list_hashed`, `list_tree`: its resolved image path contains the value, ignoring ASCII case. `open_files`: the path of the descriptor, before or after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`), contains the value, ignoring ASCII case; on Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path |
+| `path` | `list_hashed`, `list_tree`, `open_files` | `list_hashed`, `list_tree`: its resolved image path contains the value, ignoring ASCII case. `open_files`: the path of the descriptor, before or after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`), contains the value, ignoring ASCII case; on Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path; a file on a share also matches a value in its `\\server\share` form |
 | `sha256` | `list_hashed`, `list_tree`, `open_files` | the digest equals the 64 hex digits, in either case: of the process's image for `list_hashed` and `list_tree`, of the file behind the descriptor for `open_files` |
 | `user` | `detail` | a value that is an id equals its owner id, compared by value: a decimal uid (Linux and macOS) or a SID (Windows). Any other value is an account name, resolved once, through the OS's bounded lookup, to the id of the account it names; the owners are then compared by that id, so an owner that no account has is judged. When the lookup does not answer (no such account, an error or a timeout) the name comparison stands: Linux and macOS compare the owner's account name exactly, Windows compares its `DOMAIN\name`, or the part after the backslash, with the OS's own case-insensitive comparison, and an owner with no name is counted as unevaluated. On Windows a bare name that resolves selects the one account it names, not a second domain's account of the same name. A value over 512 bytes is refused |
-| `kind` | `open_files` | the descriptor's kind is the value, spelled in lowercase: `file`, `directory`, `pipe`, `socket`, `device` or `other`; any other spelling is refused |
+| `kind` | `open_files` | the descriptor's kind is the value, spelled in lowercase: `file`, `directory`, `pipe`, `socket`, `device`, `other` or `mapped`; any other spelling is refused. `mapped` selects the mapped-file listing; the other six filter the descriptor listing |
 | `min_age` | `detail` | it started at least this many whole seconds ago |
 
-- A filter the action does not take is answered with the one row `error|filter_not_supported|<key>`, and a value that does not parse (`pid`, `min_age`, `sha256`, `kind`, `user`) with `error|filter_invalid|<key>`. Nothing is enumerated and the action returns 1. The filters are the seven parameters in the table. `open_files` takes `pid`, `path`, `sha256` and `kind`; its rows carry no owner, name or age column, so it refuses `name`, `user` and `min_age` the same way. A parameter name the plugin does not know is ignored; only a known filter that the action does not take is refused.
+- A filter the action does not take is answered with the one row `error|filter_not_supported|<key>`, and a value that does not parse (`pid`, `min_age`, `sha256`, `kind`, `user`), a `name` over 256 bytes or a `path` over 4,096 bytes with `error|filter_invalid|<key>`. Nothing is enumerated and the action returns 1. The filters are the seven parameters in the table. `open_files` takes `pid`, `path`, `sha256` and `kind`; its rows carry no owner, name or age column, so it refuses `name`, `user` and `min_age` the same way. A parameter name the plugin does not know is ignored; only a known filter that the action does not take is refused.
 - A process a set filter cannot be checked against is left out, never counted as a match or as a miss. `list`, `list_hashed` and `list_tree` then set `processes:filter_unevaluated`; `detail` counts it in the summary row's `filter_unevaluated`; `query` sets `processes:filter_unevaluated` beside a match, and with no match answers the one row `error|filter_unevaluated|name` and returns 1 instead of `found|false`. That is a process whose path, digest, owner or start time was not read, and also:
   - under `name`, on Linux and macOS, a process whose name may have been cut by the kernel and does not contain the value. Its whole name is read from the image's file name when that file name starts with the kept name, and the value is then judged against it (except in a macOS listing: `list`, `query`, `list_hashed` and `list_tree` keep the 16-byte name only where the enumeration could not read the image path, do not read it again, and count the process): `resolved` against the kept name `systemd-resolve` of the image `systemd-resolved` is a match, and `nginx` against the same is a definite no. A process whose image cannot be read, or whose image name does not start with the kept name (a script run by its interpreter, a name the process set itself), cannot be ruled out, since the value can lie wholly after the cut, and is counted. A Linux kernel thread has no image and keeps no more name than it has, so only a value that starts inside its kept name and runs on past the cut is counted. A name may have been cut only at the length its source cuts at: 15 bytes on Linux; 16 for the name `list`, `list_hashed` and `list_tree` show on macOS for a process with no image path; 15, 16, 31 or 32 for the name `detail` reads on macOS. A name of 15 bytes or more that holds an escaped byte counts too, except in that macOS listing.
   - under a `user` value that is an account name that did not resolve, a process whose owner id has no name, an id that no account has included: a lookup that could not reach its directory gives the same answer.
@@ -362,11 +370,11 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 |---|---|---|---|---|---|
 | `row_kind` | string | `descriptor` `summary` | Windows, Linux, macOS | `descriptor` | Row shape discriminator (the wire row's leading tag). Values: descriptor (one per open descriptor that passed the filters, and one per socket endpoint Windows could not tie to a handle), summary (exactly one, always last). Both kinds have every column: a descriptor row leaves the summary columns empty and the summary row leaves the descriptor columns empty. |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | descriptor rows: the identifier of the process that holds the descriptor. Values: integer; empty on the summary row. |
-| `descriptor` | string | - | Windows, Linux, macOS | `3` | descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a socket row Windows could not tie to one handle and on the summary row. |
-| `kind` | string | - | Windows, Linux, macOS | `file` | descriptor rows: what the descriptor refers to. Values: file, directory, pipe, socket, device, other; empty on the summary row. |
+| `descriptor` | string | - | Windows, Linux, macOS | `3` | descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a mapped row, on a socket row Windows could not tie to one handle and on the summary row. |
+| `kind` | string | - | Windows, Linux, macOS | `file` | descriptor rows: what the descriptor refers to; mapped is a file mapped as code, which holds no descriptor. Values: file, directory, pipe, socket, device, other, mapped; empty on the summary row. |
 | `path` | string | - | Windows, Linux, macOS | `/var/log/syslog` | descriptor rows: the object's path as the OS names it (on Windows under its drive letter when a volume maps it, otherwise in device form). When the path was not read this carries the cause token of the field (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable). Values: free text; empty on the summary row. |
 | `link_state` | string | - | Windows, Linux, macOS | `linked` | descriptor rows: whether the file the descriptor names has a directory entry. Values: linked, unlinked, unknown; empty on the summary row. |
-| `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | descriptor rows of kind file: SHA-256 of the file's content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row. |
+| `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | descriptor rows of kind file or mapped: SHA-256 of the content of the file on disk, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row. |
 | `endpoint_state` | string | - | Windows, Linux, macOS | `none` | descriptor rows: how a socket was tied to its endpoint. Values: none (not a socket), joined, not_ip, not_in_tables, unavailable, pid_only (Windows: the process owns the endpoint and no one handle is tied to it); empty on the summary row. |
 | `proto` | string | - | Windows, Linux, macOS | `tcp` | socket rows: the transport. Values: free text such as tcp or udp; empty when the descriptor is no joined socket and on the summary row. |
 | `local_addr` | string | - | Windows, Linux, macOS | `10.0.0.5` | socket rows: the local address. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data. |
@@ -379,8 +387,8 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `processes` | int64 | - | Windows, Linux, macOS | `212` | summary row: processes the listing returned, before filters. Values: integer; empty on descriptor rows. |
 | `processes_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes the OS gave no descriptor list for. Values: integer; empty on descriptor rows. |
 | `descriptors` | int64 | - | Windows, Linux, macOS | `1840` | summary row: descriptors the listing returned, before filters. Values: integer; empty on descriptor rows. |
-| `descriptors_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows. |
-| `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
+| `descriptors_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: descriptors that vanished or whose read failed; those never reached because a cap or the time budget stopped the walk are named by the process_* and list_* causes and are not counted. Under kind mapped, the mappings that could not be read or named. Values: integer; empty on descriptor rows. |
+| `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file and mapped rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
 | `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows. |
 
 **`crossplatform.process.query` — `row_kind|pid|name`**
@@ -462,18 +470,22 @@ Every row has the same 22 fields (the columns of `crossplatform.process.open_fil
 | Column | Holds |
 |---|---|
 | `pid` | the process |
-| `descriptor` | the descriptor number (Windows: the handle value); empty for a socket row Windows could not tie to one handle (`endpoint_state` `pid_only`) |
-| `kind` | `file`, `directory`, `pipe`, `socket`, `device` or `other` |
+| `descriptor` | the descriptor number (Windows: the handle value); empty for a mapped row, and for a socket row Windows could not tie to one handle (`endpoint_state` `pid_only`) |
+| `kind` | `file`, `directory`, `pipe`, `socket`, `device` or `other`; `mapped` for every descriptor row of a `kind=mapped` answer |
 | `path` | what the descriptor names, in the OS's own text: the link text on Linux (a deleted file's text ends in ` (deleted)`; a pipe reads `pipe:[N]`, a socket `socket:[N]`), the vnode path on macOS, the NT path on Windows, shown under its drive letter when a volume's NT device name starts it; the cause token of a name that was not read, never an empty cell. A pipe or socket on macOS, and an anonymous pipe on Windows, have an empty name |
 | `link_state` | `linked`, `unlinked` or `unknown` |
-| `sha256` | for a `file` row, the SHA-256 of the file or `hash_unavailable:<cause>`; empty for every other kind |
+| `sha256` | for a `file` or `mapped` row, the SHA-256 of the file or `hash_unavailable:<cause>`; empty for every other kind |
 | `endpoint_state`, `proto`, `local_addr`, `local_port`, `remote_addr`, `remote_port`, `tcp_state` | for a socket: whether its endpoint was joined to the OS's socket tables (`joined`, `not_ip`, `not_in_tables`, `unavailable`, `pid_only`) and, when it was, the protocol, the two addresses and ports and the TCP state |
 
 The TCP state names are per OS: Linux spells the closed state `CLOSE`, macOS and Windows `CLOSED`, and only Windows has `DELETE_TCB`, so compare `tcp_state` within one OS. A listening socket has the zero address and port 0 as its remote end. A UNIX-domain socket is listed with no path and no peer. On Windows a socket's endpoints are the process's, not the handle's: the handle row says `pid_only` and the process's endpoints follow as rows of their own with no descriptor number.
 
 **What `sha256` says.** A digest is given for a regular file on a filesystem whose stamp every write moves, whose bytes read are its size and whose stamp is the same after the read. Otherwise the cell is `hash_unavailable:<cause>`: `unverifiable_filesystem`, `changed`, `too_large` (over the largest file the time left covers, or over the byte ceiling), `not_regular`, `memfd` (anonymous memory, never a file), `descriptor_reused`, `pid_reused`, `named_stream`, `sharing_violation`, `permission_denied`, `timeout` and `skipped` among them; a hash call that did not complete reads `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`. `skipped` is a row the time budget or the helper cap kept the plugin from hashing: after two hashes that did not complete in one action, or with no more time than a hash's base, each further file row reads `hash_unavailable:skipped`. `not_regular` and `memfd` say the object is no file; every other marker is a gap and makes the answer partial.
 
-**The summary row.** `verdict` is `complete`, `partial` or `not_listed`, and `list_causes` the comma-joined reasons. `processes` and `descriptors` count what the OS gave for the processes asked for, before the `path`, `sha256` and `kind` filters; `processes_unread` and `descriptors_unread` what it gave no row for; `hash_unavailable` the file rows whose digest is a gap; `filter_unevaluated` the descriptors a set filter could not be checked against, which have no row.
+For a `mapped` row the digest is of the file on disk that the row names, never of the pages in the process's memory. The listed path is opened again and hashed only while it is the listed file (device and file id); a path that is gone, goes through a link or names another file reads `hash_unavailable:path_unavailable`, as does a row with no identity. On Windows a name off the local disks reads `hash_unavailable:unverifiable_filesystem` with nothing opened: the name is judged before the identity.
+
+**The summary row.** `verdict` is `complete`, `partial` or `not_listed`, and `list_causes` the comma-joined reasons. `processes` and `descriptors` count what the OS gave for the processes asked for, before the `path`, `sha256` and `kind` filters; `processes_unread` counts the processes it gave no row for, and `descriptors_unread` the descriptors that vanished or whose read failed, or, under `kind=mapped`, the mappings that could not be read or named (those never reached because a cap or the time budget stopped the walk are not in it: the `process_*` and `list_*` causes name them); `hash_unavailable` the file and mapped rows whose digest is a gap; `filter_unevaluated` the descriptors a set filter could not be checked against, which have no row.
+
+Under `kind=mapped` a cause below that names descriptors or file rows covers mappings and mapped rows.
 
 | Cause | Meaning |
 |---|---|
@@ -491,9 +503,13 @@ The TCP state names are per OS: Linux spells the closed state `CLOSE`, macOS and
 | `volume_names` | Windows: a path is in device form and the volume names read did not give a complete map, so a `path` filter could not rule it out |
 | `not_listed:<cause>` | with `not_listed`: the listing did not complete (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`) or failed (`os_error_<code>`, `empty`). The answer is the summary row alone |
 
-**Filter judging.** `pid`, `kind` and `path` are judged before a file is hashed, so they cut the hashing work; a `path` filter on a name that was not read is counted, and on Windows a path left in device form under an incomplete volume map is counted unless it already holds the text. Under `sha256` only regular files can match: a directory, pipe, socket, device or `other` row, an endpoint row, and a file row that is no file (`not_regular`, `memfd`) are a definite no; a file row whose digest could not be obtained is counted. Anonymous memory is never hashed and never matches.
+**Filter judging.** `pid`, `kind` and `path` are judged before a file is hashed, so they cut the hashing work; a `path` filter on a name that was not read is counted, and on Windows a path left in device form under an incomplete volume map is counted unless it already holds the text. A name below `\Device\Mup\` with no `\\server\share` spelling (a redirector's own form) is counted too unless it already holds the text, so it makes the answer partial. Under `sha256` only regular files can match, as `file` or `mapped` rows: a directory, pipe, socket, device or `other` row, an endpoint row, and a file row that is no file (`not_regular`, `memfd`) are a definite no; a file row whose digest could not be obtained is counted. Anonymous memory is never hashed and never matches.
 
 **What a host-wide call costs.** With no `pid` the listing covers every process the account may read, and each file row of every one is hashed. The time budget cannot cover every open file of a busy host, so a host-wide `open_files` usually ends `partial` with the cause `hash_budget`, and the files past the budget read `hash_unavailable:skipped`. That is the stated cost of the host-wide reverse lookups by `path` and `sha256`; name a `pid`, a `path` or a `kind` to cut it.
+
+**How long the server waits.** The 120 s budget is the agent's. The server's response window for a run is at least 660 s and a gateway's command call ends at 300 s by default, so neither ends before the budget, and every row the filters keep is hashed by default. A hash reads through the operating system's page cache, so a host-wide call can push other cached data out.
+
+A host-wide `kind=mapped` call hashes a file that several processes map once, from the action's digest cache of up to 8,192 files, and the same time budget applies.
 
 **Limits.** The listing holds at most 16,384 processes and 262,144 descriptor rows (ADR-3012 D6). An `open_files` answer is at most 8 MiB per agent, so scope a fleet-wide dispatch with a filter; the summary row is always written.
 
@@ -531,7 +547,7 @@ The other actions declare a typed status in five cases: on every OS, `list`, `li
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash b6dc7879ae3c
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash dbce72710bae
 
 ```
 == action=list
@@ -603,13 +619,14 @@ process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|17969
 summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=open_files pid=9400
-descriptor|9400|88|directory|C:\Windows\System32|linked||none||||||||||||||
-descriptor|9400|552|device|\Device\CNG|unknown||none||||||||||||||
-descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
-summary||||||||||||||complete||1|0|5|0|0|0
+== action=open_files pid=4036
+descriptor|4036|92|directory|C:\Windows\System32|linked||none||||||||||||||
+descriptor|4036|304|device|\Device\CNG|unknown||none||||||||||||||
+descriptor|4036|352|file|C:\Windows\System32\en-US\svchost.exe.mui|linked|52bec445d9e2d9ece5478a5a5586fd4adbde22e75179a6d1db49f0d03a5b6d45|none||||||||||||||
+descriptor|4036|592|file|C:\Windows\Registration\R000000000002.clb|linked|1d9a8b2bd5507443b53f0e5d1f9f6246a7d54417af5252098c51a20c1c9c33cb|none||||||||||||||
+descriptor|4036|612|file|C:\Windows\System32\es.dll|linked|4d856b8a94abd0ce998e14119c56d74fd9c0d6c10155157ba63651ecbd1366ce|none||||||||||||||
+descriptor|4036|672|file|C:\Windows\System32\stdole2.tlb|linked|815d6c50ad934a42800e52faef5207dd9352ab8c386793422682084c8f604c5d|none||||||||||||||
+summary||||||||||||||complete||1|0|6|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
 == action=connections pid=35260
@@ -618,7 +635,7 @@ observed|snapshot|1798560068061|tcp|127.0.0.1|65135|0.0.0.0|0|LISTEN|35260|stabl
 [result_status] CONSTRAINED / PARTIAL / processes:connections:snapshot+partial
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder; connections: macOS 26.5.2 arm64, bare-metal, 2026-12-29, euid 501, account and image directory redacted, two of three rows · leg-hash b6dc7879ae3c
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder; connections: macOS 26.5.2 arm64, bare-metal, 2026-12-29, euid 501, account and image directory redacted, two of three rows · leg-hash dbce72710bae
 
 ```
 == action=list
@@ -679,11 +696,11 @@ process|3828|3813|plugin-capture|1000|jsmith|ok|1000|1797508592971|0|running|265
 summary||||||||||||||||||||||||complete||874|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=open_files pid=69654
-descriptor|69654|0|device|/dev/null|linked||none||||||||||||||
-descriptor|69654|1|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
-descriptor|69654|2|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
-descriptor|69654|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
+== action=open_files pid=4466
+descriptor|4466|0|device|/dev/null|linked||none||||||||||||||
+descriptor|4466|1|file|/Users/jsmith/work/capture.log|linked|9a65281174e7c4d34f05d01479d4f55871ea1233e796169f00e3c2893248f52b|none||||||||||||||
+descriptor|4466|2|file|/Users/jsmith/work/capture.log|linked|9a65281174e7c4d34f05d01479d4f55871ea1233e796169f00e3c2893248f52b|none||||||||||||||
+descriptor|4466|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
 summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
@@ -693,7 +710,7 @@ observed|snapshot|1798560064666|tcp|127.0.0.1|56155|127.0.0.1|56154|ESTABLISHED|
 [result_status] CONSTRAINED / PARTIAL / processes:connections:snapshot+partial
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows · leg-hash b6dc7879ae3c
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows · leg-hash dbce72710bae
 
 ```
 == action=list
@@ -723,19 +740,21 @@ process|3|1|plugin-capture|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|400000
 summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=open_files pid=8683
-descriptor|8683|0|pipe|pipe:[95617677]|linked||none||||||||||||||
-descriptor|8683|1|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|2|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|3|file|/var/tmp/capture/held.log|linked|ba8b22dd0d5397b17ffd605cde668d40929fced62697b44d90beaac07459c0f7|none||||||||||||||
-descriptor|8683|4|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
-descriptor|8683|5|socket|socket:[95617682]|linked||joined|tcp|127.0.0.1|33583|0.0.0.0|0|LISTEN||||||||
-descriptor|8683|6|socket|socket:[95617683]|linked||not_in_tables||||||||||||||
-descriptor|8683|7|file|net:[4026531833]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
-summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
-[result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable
+== action=open_files pid=2
+descriptor|2|0|device|/dev/null|linked||none||||||||||||||
+descriptor|2|1|device|/dev/null|linked||none||||||||||||||
+descriptor|2|2|device|/dev/null|linked||none||||||||||||||
+descriptor|2|3|file|/var/tmp/capture/held.log|linked|ba8b22dd0d5397b17ffd605cde668d40929fced62697b44d90beaac07459c0f7|none||||||||||||||
+descriptor|2|4|file|/var/tmp/capture/big.so|linked|hash_unavailable:too_large|none||||||||||||||
+descriptor|2|5|file|/var/tmp/capture/with space.so|linked|913a39cd38f353497086bcf317b12f91f93c23b51869cea763b8340b4f84cfd3|none||||||||||||||
+descriptor|2|6|file|/var/tmp/capture/gone.so (deleted)|unlinked|913a39cd38f353497086bcf317b12f91f93c23b51869cea763b8340b4f84cfd3|none||||||||||||||
+descriptor|2|7|file|net:[4026531833]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|2|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|2|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
+descriptor|2|10|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
+descriptor|2|11|socket|socket:[117510753]|linked||joined|tcp|127.0.0.1|45433|0.0.0.0|0|LISTEN||||||||
+… 12 of 15 rows shown
+[result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable,hash_budget
 
 == action=connections pid=1075276
 observed|snapshot|1798560067015|tcp|127.0.0.1|55325|0.0.0.0|0|LISTEN|1075276|stable|562189912|python3|1075268|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot+partial
@@ -752,6 +771,12 @@ observed|snapshot|1798560067015|tcp|127.0.0.1|54294|127.0.0.1|55325|ESTABLISHED|
 4. **Row text and names.** Every action (`list`, `query`, `list_hashed`, `list_tree`) builds its rows in `processes_rows.hpp`: `|`, CR and LF in a name or path become a space and a trailing backslash becomes `/` (it would otherwise glue onto the next `|`). Interior backslashes are kept, so a Windows path stays readable (the same backslash rule as `procfetch`, `wmi`, `installed_apps`, `network_config` and `filesystem`; unlike them, `processes` folds a `|` to a space because its consumers split rows on a raw `|`). `list`/`list_hashed`/`list_tree` report the full resolved executable path as `name` when one was found, else the 16-byte-truncated `p_comm` (`enumerate_processes` in `processes_plugin.cpp`) — a consumer joining on `name` across OSes gets a path on macOS and a bare filename on Windows/Linux. `detail` reports the kernel's process name on every row, so its `name` filter and `list`'s can select different processes on macOS.
 5. **`open_files` gaps.** On Windows it lists File-object handles only (keys, events, sections and the like are not listed, what Windows cannot describe reads as kind `other`, and a handle that does not answer inside its stall wait is a row of kind `other` with an unreadable name, counted as `handles_stalled`). A UNIX-domain socket is listed with no path and no peer; ADR-3012 keeps this limit, since the Linux table of them is an unbounded text read and the other route to it is a new syscall surface. A Windows path is shown under its drive letter only when a volume's NT device name starts it and the names read gave that volume a mount point: a path on another volume, a network path (`\Device\Mup\...`) or a path read while the names read did not complete stays in the NT form. A host-wide `open_files` is usually partial, since the time budget cannot hash every open file of a busy host, and the largest file one hash reads follows the action time left, so a file that was hashable early in a run can read `hash_unavailable:too_large` late in it. The `sha256` filter covers regular files only: anonymous memory (a memfd, a shared-memory object) is never hashed and never matches, and a file on a filesystem the hash does not trust is counted as unevaluated, not as a miss. On a kernel that cuts kernel-thread names at 15 bytes, a `name` value that lies wholly after the cut is not matched for a kernel thread, which has no image to name it whole, and is not counted as unevaluated.
 
+   **Under `kind=mapped`.** On Windows a mapping has only the kernel's name for its file, so the file is identified by opening that name between two reads of it. A row whose two reads differ carries no digest. The reads are not one atomic step: a local actor who can rename files in that folder between them can make one listing identify another file (ADR-3012 D4). Only names on a local disk volume are opened. The digest is of the file on disk, never of pages in memory, so code changed in memory is not seen. A process that runs `exec` during its walk has no rows and reads `process_changed` on macOS when the image differs and on Linux when the code or stack addresses differ; a macOS process that runs the same image again, and a Linux process whose addresses do not move (address randomisation off), are not seen.
+
+   On Linux, a file that is reachable only in another mount namespace (a container) or that sits on a btrfs subvolume reads `hash_unavailable:path_unavailable`, and one on an overlay reads `hash_unavailable:unverifiable_filesystem`; both make the answer partial. The kernel adds ` (deleted)` to a deleted file's path and the row reads `unlinked`; a file whose own name ends that way reads the same, and a newline is written by the kernel as `\012` and read back as a newline. On macOS a library served from the dyld shared cache has no row: on the measured host a listing held the executable and the libraries loaded from their own files.
+
+   On Linux and macOS only executable mappings of a file are listed, never anonymous memory, `[vdso]` or data mappings. On Windows every file mapped as an image is listed, whatever its page protection and whether or not the loader mapped it; a data file mapped executable is not. A process with more than 4,096 distinct mapped files is cut (`process_descriptor_cap`), as is a Linux process whose `maps` file is over 16 MiB, which then has no row.
+
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
@@ -760,5 +785,5 @@ observed|snapshot|1798560067015|tcp|127.0.0.1|54294|127.0.0.1|55325|ESTABLISHED|
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp` · `tests/unit/test_processes_open_files_answer.cpp` · `tests/unit/test_processes_open_files_rows.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/10952-processes-list-query-row-kind.fixed.md` · `changelog.d/10952-processes-stat-read-exit.fixed.md` · `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md` · `changelog.d/2026-12-22-processes-filter-judging.fixed.md` · `changelog.d/2026-12-22-processes-open-descriptors-action.added.md`
+- Changelog: `changelog.d/10952-processes-list-query-row-kind.fixed.md` · `changelog.d/10952-processes-stat-read-exit.fixed.md` · `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md` · `changelog.d/2026-12-22-processes-filter-judging.fixed.md` · `changelog.d/2026-12-22-processes-open-descriptors-action.added.md` · `changelog.d/2026-12-28-processes-mapped-kind.added.md` · `changelog.d/2026-12-28-processes-open-descriptors-gaps.fixed.md`
 <!-- END GENERATED -->

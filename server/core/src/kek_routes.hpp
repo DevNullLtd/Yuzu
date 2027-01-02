@@ -36,7 +36,7 @@
 /// particular it MUST NOT let a codec-internal error string (which can carry
 /// `PQerrorMessage` text) reach this struct — see rule B below.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "http_route_sink.hpp"
 

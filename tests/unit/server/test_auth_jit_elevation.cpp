@@ -3,7 +3,7 @@
  * `/auth-and-authz` gap matrix P1 #9.
  *
  * Covers:
- *   - the effective_role()/is_elevated() helpers (auth.hpp)
+ *   - the effective_role()/is_elevated() helpers (auth_types.hpp)
  *   - AuthManager::elevate_session / revoke_elevation
  *   - AuthDB::set_elevation_eligible / is_elevation_eligible (migration v4)
  *   - the REST surface (POST /api/v1/elevate, /elevate/revoke,

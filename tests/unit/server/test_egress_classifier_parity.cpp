@@ -79,6 +79,12 @@ TEST_CASE("egress parity: the named IPv4 special addresses", "[egress_parity][se
     agree_v4(168, 63, 129, 17);
     agree_v4(169, 254, 169, 254); // AWS/GCP/Azure IMDS
     agree_v4(192, 0, 0, 170);
+    agree_v4(192, 0, 0, 0);   // Oracle metadata address 192.0.0.192, its neighbours and the block
+    agree_v4(192, 0, 0, 191); // edges: only the one address is metadata
+    agree_v4(192, 0, 0, 192);
+    agree_v4(192, 0, 0, 193);
+    agree_v4(192, 0, 0, 255);
+    agree_v4(192, 0, 1, 192);
     agree_v4(198, 18, 0, 1);
     agree_v4(198, 19, 255, 255);
     agree_v4(203, 0, 113, 5);
@@ -89,6 +95,12 @@ TEST_CASE("egress parity: the named IPv4 special addresses", "[egress_parity][se
     CHECK(srv::classify_ipv4({168, 63, 129, 16}) == srv::AddressClass::CloudMetadata);
     CHECK(agt::classify_ipv4({100, 100, 100, 200}) == agt::AddressClass::CloudMetadata);
     CHECK(srv::classify_ipv4({100, 100, 100, 200}) == srv::AddressClass::CloudMetadata);
+    CHECK(agt::classify_ipv4({192, 0, 0, 192}) == agt::AddressClass::CloudMetadata);
+    CHECK(srv::classify_ipv4({192, 0, 0, 192}) == srv::AddressClass::CloudMetadata);
+    CHECK(agt::classify_ipv4({192, 0, 0, 191}) == agt::AddressClass::OtherNonGlobal);
+    CHECK(srv::classify_ipv4({192, 0, 0, 191}) == srv::AddressClass::OtherNonGlobal);
+    CHECK(agt::classify_ipv4({192, 0, 0, 193}) == agt::AddressClass::OtherNonGlobal);
+    CHECK(srv::classify_ipv4({192, 0, 0, 193}) == srv::AddressClass::OtherNonGlobal);
 }
 
 TEST_CASE("egress parity: IPv6 prefixes, embedded-IPv4 forms and the AWS IMDS address",
@@ -137,6 +149,42 @@ TEST_CASE("egress parity: IPv6 prefixes, embedded-IPv4 forms and the AWS IMDS ad
     add({0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 169, 254, 169, 254}); // SIIT ::ffff:0:a9fe:a9fe
     add({0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 8, 8, 8, 8});         // SIIT public embedded
     add({0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 10, 0, 0, 5});        // SIIT private embedded
+    // Cloud metadata IPv6 blocks and addresses: first, last and one past each edge, plus the
+    // IPv4 metadata address 192.0.0.192 in every embedding form and its neighbours.
+    const std::size_t metadata_from = table.size();
+    add({0xfd, 0x00, 0x0e, 0xc1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+         0xff});
+    add({0xfd, 0x00, 0x0e, 0xc2}); // fd00:ec2::
+    add({0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x53});
+    add({0xfd, 0x00, 0x0e, 0xc2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    add({0xfd, 0x00, 0x0e, 0xc2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+         0xff});
+    add({0xfd, 0x00, 0x0e, 0xc3}); // fd00:ec3::
+    add({0xfd, 0x01, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54});
+    add({0xfc, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54});
+    add({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x53}); // fd20:ce::253
+    add({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54}); // fd20:ce::254
+    add({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x55});
+    add({0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x02, 0x54});
+    add({0xfd, 0x20, 0x00, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54});
+    add({0xfd, 0x20, 0x00, 0xcf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54});
+    add({0xfd, 0x21, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54});
+    add({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9,
+         0xfd}); // fd00:c1::a9fe:a9fd
+    add({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9,
+         0xfe}); // fd00:c1::a9fe:a9fe
+    add({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xff});
+    add({0xfd, 0x00, 0x00, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe});
+    add({0xfd, 0x00, 0x00, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe});
+    add({0xfd, 0x01, 0x00, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe});
+    add({0xfd, 0x00, 0x00, 0xc1, 0, 0, 0, 0, 0, 1, 0, 0, 0xa9, 0xfe, 0xa9, 0xfe});
+    for (const unsigned last : {191u, 192u, 193u}) {
+        add({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 0, last});       // mapped
+        add({0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 192, 0, 0, last});       // SIIT
+        add({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, last});             // compatible
+        add({0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, last}); // NAT64
+        add({0x20, 0x02, 192, 0, 0, last, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});       // 6to4
+    }
     for (const auto& a : table)
         agree_v6(a);
     CHECK(agt::classify_ipv6(table[13]) == agt::AddressClass::Private); // fc00::1
@@ -150,4 +198,53 @@ TEST_CASE("egress parity: IPv6 prefixes, embedded-IPv4 forms and the AWS IMDS ad
           srv::AddressClass::LinkLocal);
     CHECK(agt::classify_ipv6(table[14]) == agt::AddressClass::CloudMetadata);
     CHECK(srv::classify_ipv6(table[14]) == srv::AddressClass::CloudMetadata);
+
+    // Pinned expectations for the added metadata rows (table[metadata_from + n]), so a change made
+    // to both twins alike still fails: the block, the two single addresses and the IPv4 forms.
+    const auto both = [&](std::size_t n, agt::AddressClass agent_cls,
+                          srv::AddressClass server_cls) {
+        INFO("row " << n);
+        CHECK(agt::classify_ipv6(table[metadata_from + n]) == agent_cls);
+        CHECK(srv::classify_ipv6(table[metadata_from + n]) == server_cls);
+    };
+    const auto meta_a = agt::AddressClass::CloudMetadata;
+    const auto meta_s = srv::AddressClass::CloudMetadata;
+    const auto ula_a = agt::AddressClass::Private;
+    const auto ula_s = srv::AddressClass::UniqueLocal;
+    both(0, ula_a, ula_s);   // just below fd00:ec2::/32
+    both(1, meta_a, meta_s); // first of the block
+    both(2, meta_a, meta_s); // ::253 is inside the block
+    both(3, meta_a, meta_s);
+    both(4, meta_a, meta_s); // last of the block
+    both(5, ula_a, ula_s);   // just past it
+    both(6, ula_a, ula_s);
+    both(7, ula_a, ula_s);
+    both(8, ula_a, ula_s); // Google: neighbours are unique-local, the address is not
+    both(9, meta_a, meta_s);
+    both(10, ula_a, ula_s);
+    both(11, ula_a, ula_s);
+    both(12, ula_a, ula_s);
+    both(13, ula_a, ula_s);
+    both(14, ula_a, ula_s);
+    both(15, ula_a, ula_s); // Oracle
+    both(16, meta_a, meta_s);
+    both(17, ula_a, ula_s);
+    both(18, ula_a, ula_s);
+    both(19, ula_a, ula_s);
+    both(20, ula_a, ula_s);
+    both(21, ula_a, ula_s);
+    // 192.0.0.191, .192 and .193 in the five embedding forms (rows 22..36, five per address): the
+    // middle one is metadata on both twins, its neighbours are OtherNonGlobal on both.
+    for (std::size_t i = 0; i < 15; ++i) {
+        const bool is_metadata = i / 5 == 1;
+        INFO("form " << i);
+        const auto a = agt::classify_ipv6(table[metadata_from + 22 + i]);
+        const auto s = srv::classify_ipv6(table[metadata_from + 22 + i]);
+        CHECK((a == agt::AddressClass::CloudMetadata) == is_metadata);
+        CHECK((s == srv::AddressClass::CloudMetadata) == is_metadata);
+        if (!is_metadata) {
+            CHECK(a == agt::AddressClass::OtherNonGlobal);
+            CHECK(s == srv::AddressClass::OtherNonGlobal);
+        }
+    }
 }

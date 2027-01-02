@@ -8,8 +8,9 @@
 /// store header, so an MCP tool may include it.
 ///
 /// Credential bytes: a body's user name and secret (a create, a replace or a stage) are copied
-/// into wiping buffers and the strings of the parsed `credential` object are zeroed. The request
-/// body the HTTP library holds, and any copy the JSON parser made while reading it, are not wiped.
+/// into wiping buffers, and the strings of the parsed `credential` object and the parsed
+/// `tls.ca_pem`, `tls.client_cert_pem` and `tls.client_key` text are zeroed. The request body the HTTP library holds, and any copy the JSON
+/// parser made while reading it, are not wiped.
 
 #include <chrono>
 #include <cstddef>
@@ -22,6 +23,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "outbound_client_identity.hpp" // ClientIdentityFault
 #include "outbound_connection.hpp"
 #include "secure_buffer.hpp"
 
@@ -53,6 +55,9 @@ struct BodyCredential {
 struct ConnectionRequest {
     ConnectionSpec spec;
     std::int64_t revision = 0; ///< Replace only: the revision the caller read
+    /// Did the body hold `tls` (an object, or null for none)? A replace of a connection that has
+    /// TLS settings must say what becomes of them (ConnectionError::TlsRequired).
+    bool tls_stated = false;
     std::optional<BodyCredential> credential;
 };
 
@@ -99,24 +104,33 @@ struct Refusal {
 
 [[nodiscard]] Refusal refusal_of(ConnectionError error) noexcept;
 
+/// The fixed text of a write refused because the client identity could not be loaded: it says
+/// whether the certificate is out of date or the key cannot be used, and names no path.
+[[nodiscard]] std::string_view client_identity_fault_text(ClientIdentityFault fault) noexcept;
+
 /// What the destination check found when a connection is written.
 enum class HostVerdict : std::uint8_t {
     Allowed,
-    Refused,    ///< an address that is not public
-    Unresolved, ///< no answer, or one that cannot be judged
-    Busy,       ///< this server's lookup pool is full
+    Refused,             ///< an address that is not public, or one of this server's own
+    Unresolved,          ///< no answer, or one that cannot be judged
+    Busy,                ///< this server's lookup pool is full
+    OwnAddressesUnknown, ///< this server's own addresses could not be determined
 };
 
 /// Judge `https://host:port` of `spec` under DestinationPolicy::public_only. A literal needs no
 /// lookup. A name is looked up once through `pool` with `lookup` (empty = the system resolver)
-/// and every answer is judged. Advisory: a sender must vet again at send time.
+/// and every answer is judged. `rules` is required: null means no extra rules; with rules an
+/// address that is this server's own is Refused, and an own-address set that cannot be determined
+/// is OwnAddressesUnknown. Advisory: a sender must vet again at send time.
 [[nodiscard]] HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                                     const std::shared_ptr<net::ResolverPool>& pool);
+                                     const std::shared_ptr<net::ResolverPool>& pool,
+                                     const AddressRules* rules);
 
 /// Judge `https://token_host:token_port` of `spec.oauth` exactly as judge_host judges the
 /// connection's own destination. Only meaningful for oauth2_client_credentials.
 [[nodiscard]] HostVerdict judge_token_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                                           const std::shared_ptr<net::ResolverPool>& pool);
+                                           const std::shared_ptr<net::ResolverPool>& pool,
+                                           const AddressRules* rules);
 
 /// Does a replace that omits the credential have to send it again? True when the stored and the
 /// new spec are both oauth2_client_credentials and the client authentication moves to `basic`:
@@ -128,12 +142,17 @@ enum class HostVerdict : std::uint8_t {
 /// The full view (REST reads and write replies). No secret, user name or sealed blob. It carries
 /// `has_next_credential`, `next_staged_at` (null when nothing is staged) and `next_revision`. For
 /// oauth2_client_credentials it also carries `oauth`: token_host, token_port, token_path,
-/// client_auth, scope and extra_fields. The client id and secret are never part of a view.
+/// client_auth, scope and extra_fields. The client id and secret are never part of a view. `tls` is
+/// null, or the CA bundle with one entry per certificate, the pins, the version floor, the client
+/// certificate text (`client_cert_pem`, public), `client_certificate` (null, or its sha256,
+/// not_before and not_after) and the key's name `client_key`.
 [[nodiscard]] nlohmann::json connection_view(const Connection& connection,
                                              const DefinitionCatalogue& catalogue);
 
 /// The MCP projection: id, slug, paused, auth_scheme, origin (scheme, host, port) and the allowed
-/// definitions. No path prefix, header name, has_credential or token endpoint.
+/// definitions, and `tls` (null, or whether there is a custom CA, the number of pins, the version
+/// floor, whether there is a client certificate and its expiry). No path prefix, header name,
+/// has_credential, token endpoint, certificate, key name or pin.
 [[nodiscard]] nlohmann::json connection_projection(const Connection& connection);
 
 /// Appended to the success row of a replace that dropped a staged credential.
@@ -162,7 +181,10 @@ enum class CredentialChange : std::uint8_t { Set, Kept, Removed, None };
 /// The detail of an attempted, success or failure row. With `before` (a replace) it also names
 /// the definitions added and removed, bounded. For oauth2_client_credentials it also names the
 /// token endpoint (scheme, host and port, plus a fingerprint of the whole URL) and the client
-/// authentication. It holds no secret, user name, scope, extra field or raw path prefix.
+/// authentication. `tls=` names the TLS settings by counts, the floor, the start of the trust
+/// digest and, with a client certificate, the start of its SHA-256, the key's name and its expiry;
+/// a replace that changes them adds `tls_before=`. It holds no secret, user name, scope, extra
+/// field, raw path prefix, certificate or pin.
 [[nodiscard]] std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);

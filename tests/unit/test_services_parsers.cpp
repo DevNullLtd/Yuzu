@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <protection_row_schema.hpp> // kProtectionMaxWatchedServices
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using yuzu::agent::SubprocessResult;
@@ -36,6 +38,43 @@ using yuzu::services::parse_launchctl_list;
 using yuzu::services::parse_systemctl_list_units;
 using yuzu::services::SystemdUnitEntry;
 using yuzu::services::systemctl_set_start_mode_argv;
+
+// ── list_read_failure ────────────────────────────────────────────────────────
+
+TEST_CASE("services: a list read is whole only when the tool ran, exited 0 and was not cut",
+          "[services]") {
+    SubprocessResult res;
+    res.tool_ran = true;
+    res.termination_reason = TerminationReason::exited;
+    res.exit_code = 0;
+    CHECK_FALSE(yuzu::services::list_read_failure(res).has_value());
+
+    const auto token = [&res] {
+        const auto f = yuzu::services::list_read_failure(res);
+        REQUIRE(f.has_value());
+        CHECK(f->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        return std::pair{f->status, std::string{f->provenance}};
+    };
+    res.exit_code = 1;
+    CHECK(token() == std::pair{YUZU_RESULT_STATUS_UNAVAILABLE, std::string{"services:tool_failed"}});
+    res.output_truncated = true;
+    CHECK(token() ==
+          std::pair{YUZU_RESULT_STATUS_CONSTRAINED, std::string{"services:output_truncated"}});
+    res.termination_reason = TerminationReason::deadline;
+    CHECK(token() ==
+          std::pair{YUZU_RESULT_STATUS_CONSTRAINED, std::string{"subprocess_runner:deadline"}});
+}
+
+// ── windows_service_row ──────────────────────────────────────────────────────
+
+TEST_CASE("services: a Windows row replaces separator and line-break bytes in both names",
+          "[services][windows]") {
+    using yuzu::services::windows_service_row;
+    CHECK(windows_service_row("a|b\r\n", "Print | Spool\r\nHost", "running", "automatic") ==
+          "svc|a?b??|Print ? Spool??Host|running|automatic");
+    CHECK(windows_service_row("Spooler", "Print Spooler", "stopped", "manual") ==
+          "svc|Spooler|Print Spooler|stopped|manual");
+}
 
 // ── parse_systemctl_list_units ───────────────────────────────────────────────
 
@@ -89,6 +128,40 @@ TEST_CASE("services: parse_systemctl_list_units trims the leading failed-unit ma
     REQUIRE(entries.size() == 1);
     CHECK(entries[0].name == "apparmor.service");
     CHECK(entries[0].status == "failed");
+}
+
+TEST_CASE("services: parse_systemctl_list_units leaves out a not-found, inactive unit",
+          "[services][linux]") {
+    const auto entries =
+        parse_systemctl_list_units("foo.service not-found inactive dead foo.service\n"
+                                   "* foo.service not-found inactive dead foo.service\n"
+                                   "bar.service not-found active running bar.service\n"
+                                   "baz.service masked inactive dead baz.service\n");
+    REQUIRE(entries.size() == 2);
+    CHECK(entries[0].name == "bar.service");
+    CHECK(entries[0].status == "running");
+    CHECK(entries[1].name == "baz.service");
+}
+
+TEST_CASE("services: parse_systemctl_list_units reports a damaged line as not whole",
+          "[services][linux]") {
+    const std::string good = "cron.service loaded active running Regular jobs\n";
+    // Cut after each of the first three columns, and a line whose head is gone.
+    for (const char* damaged : {"ssh.service\n", "ssh.service loaded\n",
+                                "ssh.service loaded active\n",
+                                "loaded active running OpenSSH server\n"}) {
+        CAPTURE(damaged);
+        bool whole = true;
+        const auto units = yuzu::services::parse_systemctl_list_units(good + damaged, &whole);
+        CHECK_FALSE(whole);
+        REQUIRE(units.size() == 1); // the damaged line is no row
+        CHECK(units[0].name == "cron.service");
+    }
+    bool whole = true;
+    CHECK(yuzu::services::parse_systemctl_list_units(good + "x.service loaded inactive dead\n",
+                                                     &whole)
+              .size() == 2);
+    CHECK(whole); // a description is not one of the four columns
 }
 
 TEST_CASE("services: parse_systemctl_list_units on empty input yields no entries",
@@ -206,6 +279,37 @@ TEST_CASE("services: parse_launchctl_list on a preamble/garbled header line repo
     auto result = parse_launchctl_list(out, false);
     CHECK(result.services.empty());
     CHECK(result.malformed);
+}
+
+TEST_CASE("services: parse_launchctl_list reports a damaged row as malformed",
+          "[services][macos]") {
+    // Cut after each column, a PID that is not one, and a fourth column.
+    for (const char* damaged : {"com.apple.cut\n", "123\t0\n", "123\t0\t\n", "1x\t0\tcom.a\n",
+                                "\t0\tcom.a\n", "1\t0\tcom.a\tb\n"}) {
+        CAPTURE(damaged);
+        const auto result = parse_launchctl_list(
+            std::string{"PID\tStatus\tLabel\n-\t0\tcom.apple.ok\n"} + damaged, false);
+        CHECK(result.malformed);
+        REQUIRE(result.services.size() == 1);
+        CHECK(result.services[0].label == "com.apple.ok");
+        CHECK(result.total_seen == 1);
+    }
+}
+
+TEST_CASE("services: parse_launchctl_list lists a watched label outside the label set",
+          "[services][macos][resolve]") {
+    const std::string out = "PID\tStatus\tLabel\n"
+                            "7\t0\tMy Agent\n"
+                            "8\t0\tcom.a:b$\n"
+                            "9\t0\tOther Agent\n"
+                            "-\t0\tx|y\n";
+    const auto result =
+        parse_launchctl_list(out, false, kMaxServiceRows, "My Agent,com.a:b$,x|y,Other");
+    REQUIRE(result.services.size() == 2);
+    CHECK(result.services[0].label == "My Agent");
+    CHECK(result.services[1].label == "com.a:b$");
+    CHECK_FALSE(result.malformed);
+    CHECK(parse_launchctl_list(out, false).services.empty()); // no resolve, the label set alone
 }
 
 // ── is_safe_service_name ─────────────────────────────────────────────────────
@@ -1008,4 +1112,152 @@ TEST_CASE("set_start_mode_linux: disabled never reads a prior state, so its mask
     first.output = "masked\n";
     CHECK(drive_with_first_read(ctx, first, verbs, "disabled") == 0);
     CHECK(joined(verbs) == "mask,is-enabled");
+}
+
+// ── list with resolve: systemctl show ────────────────────────────────────────
+
+// ── list with resolve: Windows names the enumeration left out ────────────────
+
+TEST_CASE("services: a Windows list looks up only the watched names it did not print",
+          "[services][windows][resolve]") {
+    using yuzu::services::windows_unlisted_names;
+    CHECK(windows_unlisted_names("spooler,MSSQL$X,Hidden Svc,a|b,,", {"Spooler"}) ==
+          Argv{"MSSQL$X", "Hidden Svc"});
+    CHECK(windows_unlisted_names("", {}).empty());
+    std::string many;
+    for (int i = 0; i < 40; ++i)
+        many += std::format("s{},", i);
+    CHECK(windows_unlisted_names(many, {}).size() == yuzu::services::kMaxResolveUnits);
+}
+
+TEST_CASE("services: a Windows service is absent only when opening it says so",
+          "[services][windows][resolve]") {
+    using yuzu::services::windows_unlisted_verdict;
+    using enum yuzu::services::WinUnlisted;
+    CHECK(windows_unlisted_verdict(1060 /*does not exist*/, false, 0) == absent);
+    CHECK(windows_unlisted_verdict(5 /*access denied*/, false, 0) == unread);
+    CHECK(windows_unlisted_verdict(1115 /*shutting down*/, false, 0) == unread);
+    CHECK(windows_unlisted_verdict(0, false, 0) == unread); // opened, state not read
+    CHECK(windows_unlisted_verdict(0, true, 0x10 /*own process*/) == listed);
+    CHECK(windows_unlisted_verdict(0, true, 0x20 /*shared process*/) == listed);
+    CHECK(windows_unlisted_verdict(0, true, 0x1 /*kernel driver*/) == absent);
+}
+
+TEST_CASE("services: a resolve list asks only about names systemd can be asked about",
+          "[services][linux][resolve]") {
+    using yuzu::services::systemd_resolve_units;
+    static_assert(yuzu::services::kMaxResolveUnits >=
+                  yuzu::shared::kProtectionMaxWatchedServices);
+    CHECK(systemd_resolve_units("sshd,cron.service,-x,getty@tty1") ==
+          Argv{"sshd.service", "cron.service", "-x.service", "getty@tty1.service"});
+    // Left out, never refused: the rest of the list is still asked about.
+    CHECK(systemd_resolve_units("getty@,getty@.service,@x,.service,MSSQL$X,a b,,ssh") ==
+          Argv{"ssh.service"});
+    // A colon is a unit name character: an installed, unloaded unit of such a name is asked about.
+    CHECK(systemd_resolve_units("a:b") == Argv{"a:b.service"});
+    CHECK(systemd_resolve_units("docker.socket,logrotate.timer,php8.2-fpm") ==
+          Argv{"php8.2-fpm.service"}); // another unit type is not asked about
+    CHECK(systemd_resolve_units("").empty());
+    CHECK(systemd_resolve_units(std::string(247, 'a')).size() == 1); // 255 bytes with the suffix
+    CHECK(systemd_resolve_units(std::string(248, 'a')).empty());
+    std::string many;
+    for (int i = 0; i < 40; ++i)
+        many += std::format("s{},", i);
+    CHECK(systemd_resolve_units(many).size() == yuzu::services::kMaxResolveUnits);
+}
+
+TEST_CASE("services: systemctl show takes the unit names after --", "[services][linux][resolve]") {
+    CHECK(yuzu::services::systemctl_show_names_argv("/usr/bin/systemctl",
+                                                    {"-x.service", "sshd.service"}) ==
+          Argv{"/usr/bin/systemctl", "show", "--no-pager", "--property=Id,Names", "--property=LoadState,SubState,Description", "--",
+               "-x.service", "sshd.service"});
+}
+
+// Hand-constructed in the `systemctl show` format, not a capture from a host.
+TEST_CASE("services: systemctl show blocks give the other names of each unit",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    // An alias, a plain unit and a name that is not installed.
+    const auto show = parse_systemctl_show_names(
+        "Id=ssh.service\nNames=ssh.service sshd.service\nLoadState=loaded\nSubState=dead\n"
+        "Description=OpenSSH server\n"
+        "\n"
+        "Id=cron.service\nNames=cron.service\nLoadState=loaded\nSubState=running\n"
+        "Description=Cron\n"
+        "\n"
+        "Id=nope.service\nNames=nope.service\nLoadState=not-found\nSubState=dead\n"
+        "Description=nope.service\n",
+        {"sshd.service", "cron.service", "nope.service"});
+    REQUIRE(show.has_value());
+    REQUIRE(show->aliases.size() == 1);
+    CHECK(yuzu::services::systemd_alias_row(show->aliases.front().name,
+                                            show->aliases.front().unit) ==
+          "alias|sshd.service|ssh.service");
+    REQUIRE(show->installed.size() == 2);
+    CHECK(show->installed[0].name == "ssh.service");
+    CHECK(show->installed[0].status == "dead");
+    CHECK(show->installed[0].description == "OpenSSH server");
+    CHECK(show->installed[1].name == "cron.service");
+
+    const auto crlf = parse_systemctl_show_names("Names=sshd.service ssh.service\r\n"
+                                                 "Id=ssh.service\r\nLoadState=masked\r\n"
+                                                 "SubState=dead\r\n",
+                                                 {"sshd.service"});
+    REQUIRE(crlf.has_value());
+    REQUIRE(crlf->aliases.size() == 1);
+    CHECK(crlf->aliases.front().name == "sshd.service");
+    CHECK(crlf->aliases.front().unit == "ssh.service");
+    REQUIRE(crlf->installed.size() == 1);
+    CHECK(crlf->installed.front().status == "dead");
+}
+
+TEST_CASE("services: an installed unit list-units does not print gets one row",
+          "[services][linux][resolve]") {
+    using Units = std::vector<yuzu::services::SystemdUnitEntry>;
+    // cron is listed already; ssh was asked under two names.
+    const auto rows = yuzu::services::systemd_unlisted_units(
+        Units{{"ssh.service", "dead", "OpenSSH server"},
+              {"cron.service", "running", "Cron"},
+              {"ssh.service", "dead", "OpenSSH server"}},
+        Units{{"cron.service", "running", "Cron"}});
+    REQUIRE(rows.size() == 1);
+    CHECK(yuzu::services::systemd_service_row(rows[0].name, rows[0].status, rows[0].description) ==
+          "svc|ssh.service|dead|OpenSSH server");
+}
+
+TEST_CASE("services: a systemctl show answer that is not whole is not read as no alias",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Names=sshd.service\nLoadState=loaded\nSubState=dead\n", {"sshd.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nSubState=dead\n", {"a.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nLoadState=loaded\n", {"a.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=ssh.service\nLoadState=loaded\nSubState=dead\n", {"ssh.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nLoadState=loaded\nSubState=dead\n\n"
+        "Names=b.service\nLoadState=loaded\nSubState=dead\n",
+        {"a.service"}));
+    // Asked and not answered.
+    CHECK_FALSE(parse_systemctl_show_names("Id=cron.service\nNames=cron.service\n"
+                                           "LoadState=loaded\nSubState=running\n",
+                                           {"cron.service", "sshd.service"}));
+    CHECK_FALSE(parse_systemctl_show_names("", {"sshd.service"}));
+}
+
+TEST_CASE("services: each systemctl show block is judged on its own lines",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    const std::string a = "Id=a.service\nNames=a.service\nLoadState=loaded\nSubState=running\n";
+    const std::vector<std::string> asked{"a.service"};
+    REQUIRE(parse_systemctl_show_names(a + "Description=\n\n\n", asked));
+    // A block that lost its Id and Names lines, and its state cannot serve the next block.
+    CHECK_FALSE(parse_systemctl_show_names(
+        "LoadState=loaded\nSubState=running\n\nId=a.service\nNames=a.service\n", asked));
+    CHECK_FALSE(parse_systemctl_show_names(a + "\nLoadState=loaded\nSubState=dead\n", asked));
+    // Two blocks whose empty line is gone, and a line that lost its key.
+    CHECK_FALSE(parse_systemctl_show_names(a + "SubState=dead\n", asked));
+    CHECK_FALSE(parse_systemctl_show_names(a + "State=dead\n", asked));
 }

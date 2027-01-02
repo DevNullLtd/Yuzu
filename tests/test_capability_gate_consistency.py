@@ -290,8 +290,12 @@ FRAGMENT_FILES = [
 # device_identity.site (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 281 = 282, re-derived on the merged tree before a push.
 # app_usage.foreground_switch (+1 on top of 282 = 283) and processes.open_files (+1 = 284), then the certificates
 # plugin loses its list and details rows (-2) = 282, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# processes.connections adds one read-only Infrastructure row.
-EXPECTED_TOTAL_ROWS = 283
+# os_info.support_end (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 282 = 283.
+# certificates.login_keychain (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead): +1 on top of 282 = 283,
+# re-derived by running this test.
+# os_info.support_end and certificates.login_keychain are each +1 on top of 282, and the catalogue holds both: 284.
+# processes.connections (ReadOnly/None, Infrastructure:Read, gate None): +1 on top of 284 = 285.
+EXPECTED_TOTAL_ROWS = 285
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

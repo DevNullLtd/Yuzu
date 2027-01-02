@@ -179,7 +179,7 @@ inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
                                                                                 : "ssh_public_key";
     auto parsed = sc::parse_ssh_text(bytes, grammar, budget);
     for (auto& o : parsed.objects) {
-        cd::FileObject f = detail::object_of(o.blob, o.kind, o.offset, std::nullopt, format, false);
+        cd::FileObject f = detail::object_of(o.blob.view(), o.kind, o.offset, std::nullopt, format, false);
         for (auto& p : o.props)
             f.props.push_back(std::move(p));
         out.objects.push_back(std::move(f));
@@ -237,7 +237,7 @@ inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
         }
         const auto split = sc::split_openpgp_keyring(streams[i], budget);
         for (const auto& c : split.certs)
-            out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp,
+            out.objects.push_back(detail::object_of(c.bytes.view(), sc::Kind::openpgp,
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
                                                     "openpgp", true));
         detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget);
@@ -256,7 +256,7 @@ inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
         return out;
     }
     for (const auto& c : split.certs)
-        out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
+        out.objects.push_back(detail::object_of(c.bytes.view(), sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
     detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget); // blobs past the blob cap are the only cap that is not the budget's
     return out;
 }

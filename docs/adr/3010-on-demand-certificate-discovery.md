@@ -526,9 +526,14 @@ is injected, so `agents/shared` gains no second OpenSSL exception.
 
 An object's bytes are the base64-decoded SSH blob exactly as the line holds it (a certificate's blob whole), or one
 certificate's OpenPGP packets with tag 6, 13, 2 and 14 exactly as encoded; ring trust packets, marker packets, and a
-user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file whose first packet is one of them is not recognised as a keyring by its content and reads `format_unsupported` by name, and a stream of nothing else is `format_unsupported`.
+user attribute with every signature that follows it up to the next user id, subkey or primary key packet are left out. A marker or ring trust packet before the first key is left out of an armored block and of a binary keyring that begins with a key; a binary file that opens with up
+to four of them is recognised as a keyring by its content (they are stepped over before the public key header), one that
+opens with more is not and reads `format_unsupported` by name, and a stream of nothing else is `format_unsupported`.
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
+
+No signature is verified, so an OpenPGP object that carries the revocation and expiry claims below also carries
+`openpgp.claims_verified` with the value `no`.
 
 A decoder is total. It refuses a trailing byte, an SSH key type or signature algorithm it does not know, an OpenPGP MPI
 whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and any length that
@@ -698,13 +703,20 @@ packaged agent on its unprivileged account reports, since the store root belongs
 in full, or on Linux has a row the parser cannot take, gives each store `inaccessible` with `read_failed`. No other container store is read and no row names one. macOS and Windows
 give one row, `scan:container_layers`, `unsupported` with `not_supported_here`.
 
+**PEM text encodings (D10b).** A UTF-8 byte order mark before a BEGIN line that is the first line is stepped over, by the
+sniff and by the one PEM reader alike. A file that opens with a UTF-16 byte order mark is judged, by the sniff on its
+first 64 KiB of file bytes and by `scan` and `walk` on the whole read, as one byte per 16-bit unit held in a wiping
+buffer: a certificate or PKCS#7 block of ASCII lines is read, a unit outside ASCII becomes a byte that is no line break
+and that a block does not accept, offsets are the file's own, and a block over the object bound is not delivered in
+pieces (`partial`, `resource_exhausted`).
+
 **Candidates (D10b).** A name decides whether a file is opened (tier 1 read in full; tier 2, a file with no
 extension, a `.pub`, `.gpg`, `.pgp`, `.asc` or `.kbx` extension, or a configuration or text extension, read in full only
 when its first 64 KiB hold a certificate, PKCS#7 or OpenPGP public key PEM block at the start of a line, an SSH public key
 line at the start of a line (a key type this decoder knows, spaces or tabs, then `AAAA`; or a type name it does not know,
 then a token whose text starts as the blob of that name does, compared as text with nothing decoded, which is then
 `format_unsupported`), a binary OpenPGP public keyring header (a public key packet of version
-4), a GnuPG keybox header, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; the names
+4, after at most four marker or ring trust packets), a GnuPG keybox header, a DER sequence or a keystore magic; the sniff bytes are wiped and never reach a parser; the names
 `authorized_keys`, `authorized_keys2`, `administrators_authorized_keys`, `known_hosts` and `ssh_known_hosts` are tier 1 and
 read by the line grammar of that name; the file `secring.gpg` is skipped by name; a file with the extension `.key` and
 every unlisted name is never opened). The reading is in process (ADR-3002 rung 1), by magic: PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, NSS
@@ -854,23 +866,24 @@ returned:** key bags and key entries are skipped by their length without being p
 type (`SecretBuffer`, `agents/shared/secret_bytes.hpp`) from the read to the owner's destruction: each chunk the shared file
 reader (`agents/shared/fs_read.hpp`) assembles, the buffer a read returns (the sniff, the read and the second read), each
 decrypted safe, each derived key, the decoded body of each PEM relative block and its stripped base64 text, the
-de-armored bytes of an OpenPGP block and the DER of each found item. The type's destructor is the only wipe site of the
+de-armored bytes of an OpenPGP block, the DER of each found item, the narrowed text of a UTF-16 file, an accepted
+OpenPGP certificate's bytes with the splitter's working and fingerprint buffers, an accepted keybox certificate's bytes,
+the public key blob an SSH object is delivered from and the canonical bytes of an accepted JWK. The type's destructor is the only wipe site of the
 buffers it owns: it zeroes the whole capacity, and a block a growing read gave up is zeroed when it is replaced, a throw
 included. **Not held in a wiping type**, each with its reason: OpenSSL's own working copies of a decoded PKCS#12 (its
 structure does not expose them); the JSON tree built for a JWK, the document tree of each container-store metadata file
 read through `with_json` (`repositories.json`, `layers.json`, `images.json` and `containers.json`: tags, ids and
 container metadata) and the parser's transient copy of each token of an image configuration (library-owned
-allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
-the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
-and no fuzz target); the protocols parsers' string copies (#9493); the plain copy of public file structure (`detail::public_text`,
-the one such copy the key-material gate allows besides the SSH key blob: the header bytes of a signed PE or Mach-O image read
-through `RangeReader::read`, and the `/etc/passwd` account list); the vectors an OS certificate-store
-call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
-accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
-with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
-of an accepted SSH key (`SshObject::blob`, `ReadKey::blob`) and the canonical bytes of an accepted JWK (`JwkKey::canonical`:
-public key members only); the working state of the hash while a found object's bytes are digested (its block buffer
-holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
+allocations); libxml2's own transient parse buffers, such as encoding conversion and attribute normalisation (the parsed tree of a
+profile or of a protocols XML configuration holds every value of the document, a payload password included, and its
+text and attribute values are overwritten before the document guard frees it); the protocols parsers' string copies of
+configuration words and values; the plain copy of public file structure (`detail::public_text`, the one such copy the
+key-material gate allows besides the key decoder's plain copy of an accepted SSH key's public blob: the header bytes of
+a signed PE or Mach-O image read through `RangeReader::read`, and the `/etc/passwd` account list); the vectors an OS
+certificate-store call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector);
+the plain copies of an accepted SSH key's public blob that the key decoder keeps (`KeyFacts::plain_blob` and
+`ca_plain_blob`); the working state of the hash while a found object's bytes are digested (its block buffer holds the
+last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
 the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
 certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
@@ -927,7 +940,9 @@ Windows. The lexical gate allows the derivation entry points only inside the wra
 default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
 `partial|legacy_cipher_unavailable` on every OS: the module is not shipped with the vcpkg static OpenSSL and the only other
 route is an internal symbol, so legacy cannot be proved on all three OSes, and the same bytes must give the same
-answer on all three. Widening it is one decision once it is measured on all three.
+answer on all three. Widening it is one decision once it is measured on all three. A PBES2 safe is read with
+aes-128-cbc, aes-192-cbc, aes-256-cbc or des-ede3-cbc; any other encryption scheme that is not a legacy one is
+`partial|format_unsupported`, and nothing is derived for it.
 
 **Integrity of a read (D10f, #9364).** Every chunk call opens the file again by path, so only bytes that came from
 one chunk call rest on a single stamped handle. Bytes assembled from more than one chunk call are read a second
@@ -1023,13 +1038,11 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
   nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
   JDK and a stock Mac (`/etc/ssh/crypto.conf`; measured on one macOS 27 host) answer `coverage=partial` on every call
-  until a safe link-target read exists (#9495). Stock Ubuntu's own
-  `openssl.cnf` is a further host that stays partial, for a reason that is not a link: it names two include
-  directories a stock host lacks (`/var/lib/crypto-config/profiles/current/openssl.conf.d` and
-  `/etc/ssl/openssl.conf.d`), and an include of an absent path ends `linux.openssl` `partial` with `named_file_absent`
-  (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
-  files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
-  directory as a listing and treats an absent target as not installed.
+  until a safe link-target read exists (#9495). An OpenSSL include of a
+directory reads its `*.cnf` and `*.conf` files in name order, sub-directories ignored, under the same depth and file
+bounds. An OpenSSL include, or an Apache `IncludeOptional`, of a target that is not there counts as not installed and is
+no gap; an Apache `Include` of a missing file, and an OpenSSL file that a directory listing returned and a read does
+not find, are `named_file_absent`.
 - **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws. A source is
   collected once into its unresolved rows (at most 20,000 rows, `kMaxSourceRows`, and 16 MiB, `kMaxCollectionBytes`, each
   row charged for the size of its entry, the row and the 16-byte digest after it, and for the capacity of every string the row owns) with a running 16-byte digest of the rows before each row,
@@ -1194,3 +1207,13 @@ or macOS agent.
   certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
   legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.
 - A source whose root a lab host lacks is proved by seeding it there, not by removing it.
+
+## Update (2026-12-29) -- `login_keychain`
+
+A clause not named here is as the earlier text states it.
+
+- **Scope and effective.** The ADR also binds the `login_keychain` action (macOS).
+- **D2.** The rows of the plugin are `delete`, `discover`, `login_keychain`, `protocols`, `scan` and `walk`. A policy check on `login_keychain` follows the same rule as one on `discover` or `protocols`.
+- **D5, macOS.** In place of "the console user's login keychain through the existing helper hop": `discover` and `walk` report `mac:login` as `not_attempted: needs_user_session`, and `login_keychain` reads it in the user's session.
+- **D7.** The budget list names no login keychain export. A `login_keychain` slice is 896 KiB less a 64 KiB tail reserve, so one answer fits the helper's capture limit.
+- **D8.** A `login_keychain` cursor is valid only in the helper process that issued it, is bound to the filters and `as_of`, and has its own carry. The login keychain is a keyed source positioned above the floor identity it last delivered, like any other keychain; in place of the sentence that positions it by `<index>@<occurrence id>`. A helper that has left answers `bad_cursor`, and the pass restarts.

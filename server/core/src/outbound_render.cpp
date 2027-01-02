@@ -22,7 +22,7 @@ namespace {
 using Fault = RenderFault;
 using Json = nlohmann::json;
 
-static_assert(std::variant_size_v<TemplatePart> == 4,
+static_assert(std::variant_size_v<TemplatePart> == 5,
               "each place that reads a template part refuses a kind it does not accept: "
               "review them when a kind is added");
 using Check = std::optional<Fault>;
@@ -149,6 +149,7 @@ struct Env {
     bool wire_key_in_body;
     bool key_filter_allowed;
     std::string_view request_id;
+    std::string_view job_ref;
 };
 
 /// The text of a variable the template names; nullptr when the definition does not declare it.
@@ -218,6 +219,13 @@ Result<std::string> render_path(const RequestDefinition& def, const Env& env,
             if (!enc)
                 return std::unexpected(enc.error());
             segments.push_back(std::move(*enc));
+        } else if (std::holds_alternative<JobRef>(part)) {
+            if (!is_job_reference(env.job_ref))
+                return std::unexpected(Fault::BadServerValue);
+            auto enc = encode_for(EncoderPosition::PathSegment, env.job_ref);
+            if (!enc)
+                return std::unexpected(enc.error());
+            segments.push_back(std::move(*enc));
         } else {
             return std::unexpected(Fault::BadDefinition); // a key filter is a query value only
         }
@@ -256,6 +264,10 @@ Result<std::string> render_query(const RequestDefinition& def, const Env& env) {
             }
             filter = std::move(*built);
             text = filter;
+        } else if (std::holds_alternative<JobRef>(p.value)) {
+            if (!is_job_reference(env.job_ref))
+                return std::unexpected(Fault::BadServerValue);
+            text = env.job_ref;
         } else {
             return std::unexpected(Fault::BadDefinition); // a wire key is never a query value
         }
@@ -520,7 +532,8 @@ std::expected<RenderedRequest, RenderFault> render(const RequestDefinition& def,
     if (const auto f = check_auth(def, in.auth, key))
         return std::unexpected(*f);
 
-    const Env env{*vars, in.variables, in.wire_key, key.in_body, key.in_query, in.request_id};
+    const Env env{*vars,        in.variables,  in.wire_key, key.in_body,
+                  key.in_query, in.request_id, in.job_ref};
     RenderedRequest out;
     out.method = def.method;
     out.auth = in.auth;

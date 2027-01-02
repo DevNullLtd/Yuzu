@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash b6dc7879ae3c
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash dbce72710bae
 == action=list
 proc|0|[System Process]
 proc|4|System
@@ -652,14 +652,15 @@ process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|17969
 summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN / 
 
-== action=open_files pid=9400
-descriptor|9400|88|directory|C:\Windows\System32|linked||none||||||||||||||
-descriptor|9400|552|device|\Device\CNG|unknown||none||||||||||||||
-descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
-summary||||||||||||||complete||1|0|5|0|0|0
-[result_status] UNDECLARED / UNKNOWN /
+== action=open_files pid=4036
+descriptor|4036|92|directory|C:\Windows\System32|linked||none||||||||||||||
+descriptor|4036|304|device|\Device\CNG|unknown||none||||||||||||||
+descriptor|4036|352|file|C:\Windows\System32\en-US\svchost.exe.mui|linked|52bec445d9e2d9ece5478a5a5586fd4adbde22e75179a6d1db49f0d03a5b6d45|none||||||||||||||
+descriptor|4036|592|file|C:\Windows\Registration\R000000000002.clb|linked|1d9a8b2bd5507443b53f0e5d1f9f6246a7d54417af5252098c51a20c1c9c33cb|none||||||||||||||
+descriptor|4036|612|file|C:\Windows\System32\es.dll|linked|4d856b8a94abd0ce998e14119c56d74fd9c0d6c10155157ba63651ecbd1366ce|none||||||||||||||
+descriptor|4036|672|file|C:\Windows\System32\stdole2.tlb|linked|815d6c50ad934a42800e52faef5207dd9352ab8c386793422682084c8f604c5d|none||||||||||||||
+summary||||||||||||||complete||1|0|6|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=connections pid=35260
 observed|snapshot|1798560068061|tcp|127.0.0.1|65135|127.0.0.1|65136|ESTABLISHED|35260|stable|134430336679904544|python.exe|31648|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot+partial

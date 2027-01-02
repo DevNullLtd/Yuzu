@@ -30,9 +30,10 @@
 /// `core.reason` (outcome_of); a result that disagrees with itself fails closed. For a mutation:
 /// Definite is evaluate_response on the response the transport read (which validates the
 /// definition: one the validator refuses is `Ambiguous` and undecidable); NotSent is `NoEffect`;
-/// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`; those three read nothing of the
-/// definition but its effect. For a read, Definite is evaluate_response and every other outcome
-/// is `ReadFailed`. A result that is not Definite
+/// Ambiguous is `Ambiguous`; EffectAssumed is `EffectAssumed`, except that a definition with a
+/// `job` block never assumes an effect, so for it EffectAssumed is `Ambiguous`; those three read
+/// nothing of the definition but its effect and whether it declares a job. For a read, Definite is
+/// evaluate_response and every other outcome is `ReadFailed`. A result that is not Definite
 /// carries no Retry-After fact and no extracted value. A definition whose effect is outside the
 /// enum is `Ambiguous` and undecidable. `transport_reason` is the transport's reason, for logs; it
 /// takes no part in the verdict. An exception that leaves classify_send_result after the request
@@ -126,7 +127,7 @@ to_prepared_request(RenderedRequest&& rendered, std::string_view scheme, std::st
     url.append(scheme).append("://").append(host_port).append(rendered.path_and_query);
     return PreparedSend{PreparedRequest{std::move(url), std::string{method},
                                         std::move(rendered.headers), std::move(rendered.body),
-                                        std::move(rendered.content_type), policy},
+                                        std::move(rendered.content_type), policy, std::nullopt},
                         std::move(rendered.auth)};
 }
 
@@ -185,7 +186,10 @@ namespace detail {
         e.outcome = mutation ? ContractOutcome::Ambiguous : ContractOutcome::ReadFailed;
         return out;
     case SendOutcome::EffectAssumed:
-        e.outcome = mutation ? ContractOutcome::EffectAssumed : ContractOutcome::ReadFailed;
+        // A job never assumes its effect: a started job is an unclear send.
+        e.outcome = !mutation             ? ContractOutcome::ReadFailed
+                    : def.job.has_value() ? ContractOutcome::Ambiguous
+                                          : ContractOutcome::EffectAssumed;
         return out;
     }
     closed();

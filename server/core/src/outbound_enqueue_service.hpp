@@ -9,11 +9,13 @@
 /// removed before the request is sent, so the sender repeats the connection checks on
 /// the claimed row.
 /// A definition that is a check request (a read with `matches`, the probe of a probe-and-reconcile
-/// mutation) is refused with DefinitionNotAllowed right after it is found, before the connection
-/// is read, whatever the connection allows: a submitter never queues one. The sender does not
-/// repeat this one check.
-/// This service opens no credential and sends nothing. The caller, the submit surface, authorises the
-/// submitter; this service only records who it was told.
+/// mutation) or a job poll (a read whose path or query holds a job reference, is_job_poll) is
+/// refused with DefinitionNotAllowed right after it is found, before the connection is read,
+/// whatever the connection allows: a submitter never queues one. The sender repeats this check on
+/// the claimed row: a check request is sent only as the check of its mutation, a job poll is never
+/// sent, and a queued row that names either ends `dead` with reason `definition_not_allowed`.
+/// This service opens no credential and sends nothing. The caller, the submit surface, authorises
+/// the submitter; this service only records who it was told.
 ///
 /// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
 /// A request's variables, its caller key and its ordering key never reach an audit row or a log
@@ -96,6 +98,9 @@ struct SubmitRequest {
     std::optional<std::string> approval_id;
     /// Request attribution of the submit audit rows; empty when the caller has none.
     SubmitAttribution attribution;
+    /// The place of this request in a batch, such as `3/40`, shown in its submit audit rows as
+    /// `item=3/40`. Empty for a single submit. Never stored on the request.
+    std::string batch_item;
 };
 
 /// A request already stored under the submit's caller key and the same payload.
@@ -151,9 +156,10 @@ public:
     find_by_key(const Sha256Digest&, std::string_view) const {
         return std::unexpected(RequestError::Unavailable);
     }
-    /// Read-only cap check, for dry_run; QueueFull when full. Same default as find_by_key.
-    [[nodiscard]] virtual std::expected<bool, RequestError> has_room(std::string_view,
-                                                                     std::int32_t) const {
+    /// Read-only cap check for `requests` more requests of `body_bytes` in all; QueueFull when they
+    /// do not fit. Same default as find_by_key.
+    [[nodiscard]] virtual std::expected<bool, RequestError>
+    has_room(std::string_view, std::int64_t /*body_bytes*/, std::int64_t /*requests*/) const {
         return std::unexpected(RequestError::Unavailable);
     }
     /// Clears the submit-row repair flag of a new request once its success row is stored (see
@@ -195,6 +201,15 @@ public:
     [[nodiscard]] std::expected<DryRunResult, RequestError>
     dry_run(const SubmitRequest& request) const;
 
+    /// Whether the queue has room for `requests` more requests of `submitter`, `body_bytes` in all.
+    /// Advisory, like dry_run, which asks for one request only.
+    [[nodiscard]] std::expected<bool, RequestError>
+    room_for(std::string_view submitter, std::int64_t body_bytes, std::int64_t requests) const;
+
+    /// Writes one audit row of a batch call through the service's sink. False when it was not
+    /// stored; a sink that throws did not store.
+    [[nodiscard]] bool write_batch_row(const SubmitAuditRow& row) const;
+
 private:
     std::expected<Accepted, RequestError> refuse(RequestError error);
 
@@ -222,7 +237,8 @@ public:
     [[nodiscard]] std::expected<std::optional<KeyHit>, RequestError>
     find_by_key(const Sha256Digest& namespace_key, std::string_view caller_key) const override;
     [[nodiscard]] std::expected<bool, RequestError>
-    has_room(std::string_view submitter, std::int32_t body_bytes) const override;
+    has_room(std::string_view submitter, std::int64_t body_bytes,
+             std::int64_t requests) const override;
     [[nodiscard]] std::expected<bool, RequestError>
     mark_submit_audit_written(std::string_view id) override;
 

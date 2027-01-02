@@ -750,14 +750,18 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.open_files
   displayName: Open Files of a Process
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Lists the descriptors (Linux and macOS) or handles (Windows) that
     running processes hold open: the object each one refers to, its path,
     the SHA-256 of a regular file's content and, for a socket, its endpoint,
-    then one summary row that says whether the answer is whole. Optional
+    then one summary row that says whether the answer is whole. With kind
+    mapped it lists instead the files each process has mapped as code
+    (programs and libraries), one row per file. Optional
     filters narrow it by pid, path text, file hash or descriptor kind, so
     "which processes hold this file open" is one question to the fleet. An
+    empty answer is a no only when the summary row says complete: a refused
+    process and a row with no digest make it partial. An
     agent without privilege is refused the descriptors of other accounts'
     processes on most hosts, so its unfiltered answer is usually partial,
     with the cause in the summary row. Every regular file the filters keep
@@ -795,8 +799,10 @@ spec:
           its drive letter when a volume maps it, and a value in device form
           does not match such a path. The text is matched against the path
           before and after the row rewrites it (CR, LF and NUL as a space, a
-          trailing `\` as `/`). A descriptor whose path could not be read is
-          left out and makes the answer partial.
+          trailing `\` as `/`). On Windows a file on a share also matches its
+          `\\server\share` spelling. A descriptor whose path could not be read is
+          left out and makes the answer partial. A mapped file that was
+          deleted reads on Linux with " (deleted)" after its path.
         validation:
           maxLength: 4096
       sha256:
@@ -806,7 +812,8 @@ spec:
           Only regular files whose content has this SHA-256, 64 hexadecimal
           digits in either case. Anonymous memory and objects that are not
           regular files never match. A file whose content could not be hashed
-          is left out and makes the answer partial.
+          is left out and makes the answer partial. Mapped files are searched
+          only with kind mapped.
         validation:
           pattern: "^[0-9A-Fa-f]{64}$"
       kind:
@@ -814,9 +821,11 @@ spec:
         displayName: Descriptor Kind
         description: >
           Only descriptors of this kind: file, directory, pipe, socket,
-          device or other. Any other value is refused.
+          device or other. mapped lists, in place of descriptors, the files a
+          process has mapped as code; no mapped row appears without it. Any
+          other value is refused.
         validation:
-          enum: [file, directory, pipe, socket, device, other]
+          enum: [file, directory, pipe, socket, device, other, mapped]
 
   result:
     # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial or
@@ -838,12 +847,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: descriptor
         type: string
-        description: 'descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a socket row Windows could not tie to one handle and on the summary row.'
+        description: 'descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a mapped row, on a socket row Windows could not tie to one handle and on the summary row.'
         example: "3"
         platforms: [windows, linux, darwin]
       - name: kind
         type: string
-        description: 'descriptor rows: what the descriptor refers to. Values: file, directory, pipe, socket, device, other; empty on the summary row.'
+        description: 'descriptor rows: what the descriptor refers to; mapped is a file mapped as code, which holds no descriptor. Values: file, directory, pipe, socket, device, other, mapped; empty on the summary row.'
         example: "file"
         platforms: [windows, linux, darwin]
       - name: path
@@ -858,7 +867,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: sha256
         type: string
-        description: 'descriptor rows of kind file: SHA-256 of the file''s content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row.'
+        description: 'descriptor rows of kind file or mapped: SHA-256 of the content of the file on disk, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row.'
         example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         platforms: [windows, linux, darwin]
       - name: endpoint_state
@@ -923,12 +932,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: descriptors_unread
         type: int64
-        description: 'summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows.'
+        description: 'summary row: descriptors that vanished or whose read failed; those never reached because a cap or the time budget stopped the walk are named by the process_* and list_* causes and are not counted. Under kind mapped, the mappings that could not be read or named. Values: integer; empty on descriptor rows.'
         example: "0"
         platforms: [windows, linux, darwin]
       - name: hash_unavailable
         type: int64
-        description: 'summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows.'
+        description: 'summary row: file and mapped rows whose digest could not be obtained. Values: integer; empty on descriptor rows.'
         example: "0"
         platforms: [windows, linux, darwin]
       - name: filter_unevaluated

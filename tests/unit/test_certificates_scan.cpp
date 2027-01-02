@@ -107,22 +107,10 @@ namespace rv = yuzu::test::revocation_fixtures;
 namespace rq = yuzu::test::certrequest;
 namespace sg = yuzu::test::signed_relatives;
 
+using yuzu::test::certcorpus::raw_of;
+using yuzu::test::certcorpus::pem_of;
+
 namespace {
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
-
-std::string pem_of(const std::string& der) {
-    const std::string b64 = yuzu::shared::base64_encode(der);
-    std::string out = "-----BEGIN CERTIFICATE-----\n";
-    for (std::size_t i = 0; i < b64.size(); i += 64)
-        out += b64.substr(i, 64) + "\n";
-    return out + "-----END CERTIFICATE-----\n";
-}
 
 /// An injected tree: absolute file path -> bytes. Counts every chunk call that reached a file.
 struct FakeTree {
@@ -1716,14 +1704,29 @@ TEST_CASE("scan roots: every root of every OS table is a valid root, and the inv
     const auto windows = scan::windows_roots("C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:");
     CHECK(windows.size() == 1 + 8 * 2 + 3);
     for (const auto& r : windows)
-        CHECK(scan::valid_root(r.path));
+        CHECK(scan::valid_root(r.path, r.drive_path));
     for (const char* bad : {"", "relative/path", "/a/../refused", "/a/./b", "/a//b", "/a/b/", "C:/", "C:/a/", "C:/a/../b", "C:relative"})
         CHECK_FALSE(scan::valid_root(std::string_view(bad, std::char_traits<char>::length(bad))));
     CHECK_FALSE(scan::valid_root(std::string_view("/a\0b", 4)));
     // the controls: ordinary roots, with a space and a dot inside a component, are valid
     CHECK(scan::valid_root("/Library/Application Support"));
     CHECK(scan::valid_root("/home/u/.mozilla/firefox"));
-    CHECK(scan::valid_root("D:/Program Files (x86)/Java"));
+    CHECK(scan::valid_root("D:/Program Files (x86)/Java", true));
+    // a drive form is a relative path on a POSIX host
+    CHECK_FALSE(scan::valid_root("D:/Program Files (x86)/Java", false));
+    CHECK(scan::valid_root("D:/Program Files (x86)/Java") == scan::kDriveRoots);
+}
+
+TEST_CASE("scan roots: a uid is at most ten digits and a number", "[certificates_scan][roots]") {
+    const auto line = [](std::string_view uid) {
+        return scan::parse_passwd_line("u:x:" + std::string(uid) + ":1::/home/u:/bin/sh"); // personal-data-ok: synthetic test path
+    };
+    CHECK(line("9999999999").parsed);
+    CHECK(line("9999999999").uid == 9999999999ULL);
+    for (const std::string_view bad : {"10000000000", "18446744073709551616", "99999999999999999999", "12a", "-1", "+1", " 1"}) {
+        INFO(bad);
+        CHECK_FALSE(line(bad).parsed);
+    }
 }
 
 TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificates_scan][roots]") {
@@ -5753,17 +5756,31 @@ TEST_CASE("scan relatives: a trust list or a timestamp token gives its own objec
         for (const auto& i : w.items)
             CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pkcs7"});
     }
-    // a cap equal to the certificates a token carries: the token first, every certificate, no gap
+    // the token is charged against the cap: one certificate and the token under a cap of two are complete
     for (const Case& c : cases) {
         INFO(c.file);
         std::string bytes = c.bytes;
         yuzu::shared::SecretBytes scratch;
-        sc::Budget exact = sc::budget_with_cap(1);
+        sc::Budget exact = sc::budget_with_cap(2);
         const auto got = scan::parse_scan_file(c.file, bytes, exact, scratch, nullptr);
         CHECK(got.gaps.empty());
         REQUIRE(got.objects.size() == 2);
         CHECK(got.objects[0].kind == c.kind);
         CHECK(bytes_of_object(got.objects[1]) == leaf);
+        CHECK(exact.objects() == 2);
+    }
+    // a cap the certificate fills: the token is the object dropped, and the file says why
+    for (const Case& c : cases) {
+        INFO(c.file);
+        std::string bytes = c.bytes;
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget full = sc::budget_with_cap(1);
+        const auto got = scan::parse_scan_file(c.file, bytes, full, scratch, nullptr);
+        REQUIRE(got.objects.size() == 1);
+        CHECK(got.objects[0].kind == sc::Kind::x509);
+        REQUIRE(got.gaps.size() == 1);
+        CHECK(got.gaps[0].state == cd::CoverageState::partial);
+        CHECK(got.gaps[0].reason.view() == "resource_exhausted");
     }
     // the control: a SignedData of plain data that carries a certificate (a .p7b) is its certificate alone, no token
     FakeTree bundle;
@@ -6100,7 +6117,8 @@ TEST_CASE("scan source: a root that is, or lies below, a user directory is not o
             ++root_states;
             return cd::fsw::RootState::ok;
         };
-        const cd::Source source = scan::scan_source({c.root, 3}, leg, nullptr, accounts);
+        const scan::ScanRoot root{.path = c.root, .depth = 3, .drive_path = c.os == scan::fsr::Os::windows};
+        const cd::Source source = scan::scan_source(root, leg, nullptr, accounts);
         const cd::Chunk chunk = source.read("", 256, 1u << 20);
         if (c.user) {
             CHECK_FALSE(chunk.ok);
@@ -6398,6 +6416,25 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
         CHECK(parsed.gaps[0].state == cd::CoverageState::partial); // the control: the early return after the unwrap was the one taken
         CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
         CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+}
+
+TEST_CASE("scan profile: a top-level payload list that is not an array, and a binary list, are partial",
+          "[certificates_scan][profile]") {
+    for (const std::string body : {std::string{"<key>PayloadContent</key><string>x</string>"},
+                                   std::string{"<key>PayloadContent</key><dict/>"},
+                                   std::string{"<key>DeveloperCertificates</key><data>QUJD</data>"},
+                                   std::string{}}) {
+        const std::string doc = body.empty() ? "bplist00" + std::string(64, '\0')
+                                             : "<plist version=\"1.0\"><dict>" + body + "</dict></plist>";
+        INFO(body);
+        auto budget = sc::production_budget({});
+        yuzu::shared::SecretBytes scratch;
+        const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileconfig", doc, budget, scratch, nullptr);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == cd::CoverageState::partial);
+        CHECK(parsed.gaps[0].reason.view() == "format_unsupported");
     }
 }
 
@@ -6784,4 +6821,186 @@ TEST_CASE("scan relatives: a block over 4 MiB that is a request, a key under a l
         CHECK_FALSE(w.items[0].pieced());
         CHECK(has_gap(w, "partial", "unreadable_file"));
     }
+}
+
+namespace {
+
+/// `text` read through the scan parser under a budget whose stop fires on its `n`th ask; `fired` says it got that far.
+cd::ParsedFile parse_stopping_at(const std::string& name, const std::string& text, int n, bool& fired) {
+    int asked = 0;
+    auto budget = sc::production_budget([&] { return ++asked == n; });
+    yuzu::shared::SecretBytes scratch;
+    std::string bytes = text;
+    auto got = scan::parse_scan_file(name, bytes, budget, scratch, nullptr);
+    fired = asked >= n;
+    return got;
+}
+
+void check_stopped(const cd::ParsedFile& got) {
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "deadline_exceeded");
+}
+
+} // namespace
+
+TEST_CASE("scan parser: a stop between PEM blocks keeps the blocks already read", "[certificates_scan][parser][budget]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string bundle = pem_of(leaf) + pem_of(leaf) + pem_of(leaf);
+    bool fired = false;
+    // one ask per certificate block: a stop on the nth keeps the n-1 blocks before it
+    for (int n = 1; n <= 3; ++n) {
+        INFO("ask " << n);
+        const auto got = parse_stopping_at("b.pem", bundle, n, fired);
+        CHECK(fired);
+        CHECK(got.objects.size() == static_cast<std::size_t>(n - 1));
+        check_stopped(got);
+    }
+    const auto whole = parse_stopping_at("b.pem", bundle, 1000, fired);
+    CHECK_FALSE(fired);
+    CHECK(whole.objects.size() == 3);
+    CHECK(whole.gaps.empty());
+}
+
+TEST_CASE("scan parser: a stop while an armored keyring is framed gives no key, and one while it is split keeps the keys split",
+          "[certificates_scan][parser][budget][openpgp]") {
+    const std::string ring = std::string(sfx::kCarol.armored) + std::string(sfx::kBob.armored);
+    const auto lines = std::ranges::count(ring, '\n');
+    bool fired = false;
+    std::vector<std::size_t> kept; // the objects of each stopped read, in ask order
+    for (int n = 1;; ++n) {
+        const auto got = parse_stopping_at("r.asc", ring, n, fired);
+        if (!fired) {
+            CHECK(got.objects.size() == 2);
+            CHECK(got.gaps.empty());
+            break;
+        }
+        INFO("ask " << n);
+        check_stopped(got);
+        kept.push_back(got.objects.size());
+    }
+    // every line of the armor is an ask, and no key leaves a text that was not read and framed whole
+    REQUIRE(kept.size() > static_cast<std::size_t>(lines));
+    CHECK(std::ranges::all_of(kept.begin(), kept.begin() + lines, [](std::size_t k) { return k == 0; }));
+    CHECK(std::ranges::is_sorted(kept));
+    CHECK(std::ranges::find(kept, 1u) != kept.end()); // the first key, kept when the second is cut
+    CHECK(kept.back() == 2); // the last ask falls inside the second key: both starts were seen
+}
+
+TEST_CASE("scan parser: a binary keyring that opens with a marker packet is an OpenPGP file", "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED: an old-format marker packet (tag 10, "PGP") before an exported public key
+    std::string bytes = std::string("\xA8\x03PGP", 5) + text_of(sfx::kAlice.binary);
+    CHECK(scan::sniff_magic(bytes) == scan::Magic::openpgp);
+    CHECK(scan::sniff_hit(bytes));
+    const auto got = scan::parse_scan_file("ring.gpg", bytes);
+    CHECK(got.gaps.empty());
+    REQUIRE(got.objects.size() == 1);
+    CHECK(got.objects[0].kind == sc::Kind::openpgp);
+    CHECK(got.objects[0].offset == std::optional<std::uint64_t>{5});
+}
+
+TEST_CASE("scan parser: a PEM certificate behind a UTF-8 byte order mark is found", "[certificates_scan][parser][pem]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    std::string marked = "\xEF\xBB\xBF" + pem_of(leaf);
+    CHECK(scan::sniff_hit(marked));
+    const auto got = scan::parse_scan_file("marked.pem", marked);
+    CHECK(got.gaps.empty());
+    REQUIRE(got.objects.size() == 1);
+    CHECK(bytes_of_object(got.objects[0]) == leaf);
+    CHECK(got.objects[0].offset == std::optional<std::uint64_t>{3});
+    // the control: a key block behind a mark is no object, and no hit
+    std::string key = "\xEF\xBB\xBF-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n";
+    CHECK_FALSE(scan::sniff_hit(key));
+    CHECK(scan::parse_scan_file("marked.pem", key).objects.empty());
+    // three other octets before the marker are not a line start
+    CHECK_FALSE(scan::sniff_hit("abc" + pem_of(leaf)));
+}
+
+namespace {
+
+/// `text` as a UTF-16 file of the byte order `little` names, its mark first.
+std::string utf16_file(std::u16string_view text, bool little) {
+    std::string out = little ? "\xFF\xFE" : "\xFE\xFF";
+    for (const char16_t unit : text) {
+        const char low = static_cast<char>(unit & 0xFF);
+        const char high = static_cast<char>(unit >> 8);
+        out += little ? low : high;
+        out += little ? high : low;
+    }
+    return out;
+}
+
+std::u16string utf16_text(std::string_view ascii) {
+    return std::u16string(ascii.begin(), ascii.end());
+}
+
+} // namespace
+
+TEST_CASE("scan parser: PEM certificates are read from UTF-16 text of either byte order", "[certificates_scan][parser][pem]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::u16string block = utf16_text(pem_of(leaf));
+    const std::u16string prose = u"# \u8a3c\u660e\u66f8 caf\u00e9 \U0001F512\n"; // other scripts and a surrogate pair
+    for (const bool little : {true, false}) {
+        INFO("little " << little);
+        std::string alone = utf16_file(block, little);
+        CHECK(scan::sniff_hit(alone));
+        const auto one = scan::parse_scan_file("a.pem", alone);
+        CHECK(one.gaps.empty());
+        REQUIRE(one.objects.size() == 1);
+        CHECK(bytes_of_object(one.objects[0]) == leaf);
+        CHECK(one.objects[0].offset == std::optional<std::uint64_t>{2});
+
+        std::string two = utf16_file(prose + block + prose + block, little);
+        two += 'x'; // an odd trailing byte is left out
+        CHECK(scan::sniff_hit(two));
+        const auto both = scan::parse_scan_file("b.pem", two);
+        CHECK(both.gaps.empty());
+        REQUIRE(both.objects.size() == 2);
+        CHECK(both.objects[0].offset == std::optional<std::uint64_t>{2 + 2 * prose.size()});
+        CHECK(both.objects[1].offset == std::optional<std::uint64_t>{2 + 2 * (2 * prose.size() + block.size())});
+        CHECK(bytes_of_object(both.objects[1]) == leaf);
+
+        // a unit outside ASCII inside a block's own lines: the block is malformed, as its ASCII twin with a bad octet is
+        std::string broken_ascii = pem_of(leaf);
+        broken_ascii[40] = '!';
+        const auto twin = scan::parse_scan_file("t.pem", broken_ascii);
+        std::u16string broken = block;
+        broken[40] = u'\u00e9';
+        std::string bad = utf16_file(broken, little);
+        const auto refused = scan::parse_scan_file("c.pem", bad);
+        CHECK(refused.objects.empty());
+        REQUIRE(refused.gaps.size() == 1);
+        REQUIRE(twin.gaps.size() == 1);
+        CHECK(refused.gaps[0].state == twin.gaps[0].state);
+        CHECK(refused.gaps[0].reason.view() == twin.gaps[0].reason.view());
+    }
+}
+
+TEST_CASE("scan relatives: a key block in UTF-16 text is never read", "[certificates_scan][parser][pem]") {
+    const std::u16string key = utf16_text("-----BEGIN PRIVATE KEY-----\nU0VOVElORUxTRU5USU5FTA==\n-----END PRIVATE KEY-----\n");
+    for (const bool little : {true, false}) {
+        INFO("little " << little);
+        const std::string file = utf16_file(u"# \u9375\n" + key, little);
+        CHECK_FALSE(scan::sniff_hit(file));
+        FakeTree tree;
+        tree.files["/r/k.pem"] = file;
+        const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+        REQUIRE(slice.exit_code == 0);
+        CHECK_FALSE(has_row(slice, "cert|"));
+        for (const std::string& row : slice.rows) {
+            CHECK(row.find("U0VOVElORUxTRU5USU5FTA") == std::string::npos);
+            CHECK(row.find("SENTINELSENTINEL") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("scan parser: a certificate block over the object bound in UTF-16 text is partial, never delivered in pieces",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string body(((sc::kMaxObjectBytes / 3) + 2) * 4, 'A');
+    std::string file = utf16_file(utf16_text("-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\n"), true);
+    const auto got = scan::parse_scan_file("big.pem", file);
+    CHECK(got.objects.empty());
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
 }

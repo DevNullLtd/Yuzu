@@ -14,7 +14,8 @@
  *                   one summary row. Filters: pid, name, user, min_age.
  *   "open_files"  — One row per open descriptor of a process (or of every process) with its kind,
  *                   path and, for a file, its SHA-256, then one summary row. Filters: pid, path,
- *                   sha256, kind.
+ *                   sha256, kind. kind=mapped lists instead the files each process has mapped as
+ *                   code, one row per file.
  *   "connections" — One row per TCP or UDP socket with its process, path and SHA-256, after an
  *                   optional TCP event window. Parameters: pid, window_ms.
  *
@@ -34,6 +35,7 @@
 #include <charconv>
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
 #include <yuzu/agent/passwd_lookup.hpp>       // yuzu::agent::resolve_passwd_bounded
+#include <yuzu/agent/mapped_file_read.hpp>    // read_mapped_files, hash_mapped_file
 #include <yuzu/agent/open_descriptor_hash.hpp> // hash_open_descriptor, new_descriptor_hash_action_token
 #include <yuzu/agent/open_descriptor_read.hpp> // yuzu::agent::read_open_descriptors
 #include <yuzu/agent/plugin_loader.hpp>
@@ -227,8 +229,9 @@ Listing enumerate_processes() {
                 break; // PPid follows Name in /proc/<pid>/status — both captured
         }
         const auto ticks_after = read_start_ticks(pi.pid);
-        if (ticks_before && ticks_after && *ticks_before != *ticks_after)
-            continue; // recycled while its name was read: the row would carry two processes' fields
+        // No name (the process left as it was read), or a recycled pid: no row.
+        if (!yuzu::processes::keep_listed_row(have_name, ticks_before, ticks_after))
+            continue;
         pi.start_ticks = ticks_before;
         pi.no_image = stat_before.kernel_thread;
         procs.push_back(std::move(pi));
@@ -359,7 +362,9 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 using HashCache = std::unordered_map<std::string, std::string>;
 
 constexpr auto kPerImageBudget = std::chrono::seconds(30);
-constexpr auto kActionBudget = std::chrono::seconds(120); // all images together
+// All images together. The budget is the agent's own: the server's response window is at least
+// 660 s and a gateway's command call ends at 300 s by default, so neither ends before it.
+constexpr auto kActionBudget = std::chrono::seconds(120);
 // Helpers left behind per action, at most. The image hashes of list_hashed and list_tree wait at most
 // kPerImageBudget each, so 2 x 30 s fits inside the 120 s budget; open_files gives each hash the
 // time left in the action budget, so its bound is that time.
@@ -784,20 +789,24 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "/proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the "
-         "bounded descriptor hash",
+         "bounded descriptor hash; kind=mapped reads /proc/<pid>/maps and hashes each file by its "
+         "path while it is still that file",
          "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
          "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
          "no listing: processes:open_files:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "libproc through agent core's bounded descriptor read + the bounded descriptor hash",
+         "libproc through agent core's bounded descriptor read + the bounded descriptor hash; "
+         "kind=mapped walks each process's regions with proc_pidinfo(PROC_PIDREGIONPATHINFO)",
          "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
          "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
          "no listing: processes:open_files:not_listed:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "the handle snapshot (File-object handles only) and the volume names through agent core's "
-         "bounded reads + the bounded descriptor hash",
+         "bounded reads + the bounded descriptor hash; kind=mapped opens each process with "
+         "PROCESS_QUERY_LIMITED_INFORMATION, names its image mappings (VirtualQueryEx, "
+         "GetMappedFileNameW) and opens each file by that name for its attributes",
          "CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or "
          "judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no "
          "listing: processes:open_files:not_listed:<cause>"},
@@ -925,29 +934,27 @@ private:
 #endif
     }
 
-    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
-        if (!filters)
-            return 1;
-        const auto procs = listing_or_refuse(ctx);
-        if (!procs)
-            return 1;
+    // The one loop of list_tree and list_hashed: each process judged, its image hashed, and the
+    // row `format` makes of a match written. `resolve` reads one process's image path; the caller
+    // takes the listing and reports the gaps.
+    template <typename Resolve, typename Format>
+    void write_image_rows(yuzu::CommandContext& ctx, const yuzu::processes::Filters& filters,
+                          const std::vector<ProcessInfo>& procs, const Resolve& resolve,
+                          std::size_t& unevaluated, const Format& format) {
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
-        yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
-        std::size_t unevaluated = 0;
-        for (const auto& p : *procs) {
+        for (const auto& p : procs) {
             std::string uncut;
             std::optional<std::string> image; // read once: the name and the row use it
             const auto image_of = [&]() -> const std::string& {
                 if (!image)
-                    image = resolve_exe_path(p.pid, tally);
+                    image = resolve(p);
                 return *image;
             };
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
+                filters, listed_subject(p, filters, image_of, uncut), [&] { return image_of(); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);
@@ -956,9 +963,26 @@ private:
             if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
             else if (row.verdict == yuzu::processes::FilterVerdict::yes)
-                ctx.write_output(
-                    yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path));
+                ctx.write_output(format(p, row));
         }
+    }
+
+    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
+        yuzu::shared::ProcAccessTally tally; // WP13 UP14
+        std::size_t unevaluated = 0;
+        const auto row_of = [](const ProcessInfo& p, const auto& row) {
+            return yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path);
+        };
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
+            return 1;
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
+        const auto image_of = [&tally](const ProcessInfo& p) {
+            return resolve_exe_path(p.pid, tally);
+        };
+        write_image_rows(ctx, *filters, *procs, image_of, unevaluated, row_of);
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
@@ -971,39 +995,21 @@ private:
     // threads, access-denied) or the file is gone; an image over the cap reads
     // `hash_unavailable:too_large` on Linux, Windows and macOS.
     int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
+        yuzu::shared::ProcAccessTally tally; // WP13 UP14
+        std::size_t unevaluated = 0;
+        const auto row_of = [](const ProcessInfo& p, const auto& row) {
+            return yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path);
+        };
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
         if (!filters)
             return 1;
         const auto procs = listing_or_refuse(ctx);
         if (!procs)
             return 1;
-        auto hash_cache = make_action_cache(); // one action only
-        const ImageGuard guard;
-        yuzu::shared::ProcAccessTally tally; // WP13 UP14
-        const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
-        yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
-        std::size_t unevaluated = 0;
-        for (const auto& p : *procs) {
-            std::string uncut;
-            std::optional<std::string> image; // read once: the name and the row use it
-            const auto image_of = [&]() -> const std::string& {
-                if (!image)
-                    image = resolve_exe_path(p.pid, tally);
-                return *image;
-            };
-            const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
-                [&](const std::string& path) {
-                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
-                                              budget);
-                },
-                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
-            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
-                ++unevaluated;
-            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
-                ctx.write_output(
-                    yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path));
-        }
+        const auto image_of = [&tally](const ProcessInfo& p) {
+            return resolve_exe_path(p.pid, tally);
+        };
+        write_image_rows(ctx, *filters, *procs, image_of, unevaluated, row_of);
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
@@ -1057,8 +1063,13 @@ private:
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 action_deadline - std::chrono::steady_clock::now());
         };
-        const auto read = yuzu::agent::read_open_descriptors(
-            filters->pid, std::min(yuzu::agent::kOpenDescriptorsDeadline, time_left()));
+        // kind=mapped is another read with the same rows: the files mapped as code.
+        const auto read =
+            filters->kind == "mapped"
+                ? yuzu::agent::read_mapped_files(
+                      filters->pid, std::min(yuzu::agent::kMappedFilesDeadline, time_left()))
+                : yuzu::agent::read_open_descriptors(
+                      filters->pid, std::min(yuzu::agent::kOpenDescriptorsDeadline, time_left()));
 #if defined(_WIN32)
         const auto volumes = yuzu::agent::win::read_volume_names(
             std::min(yuzu::agent::win::kVolumeNamesDeadline, time_left()));
@@ -1078,9 +1089,21 @@ private:
         const std::uint64_t action_token = yuzu::agent::new_descriptor_hash_action_token();
         const auto hash = [&](const yuzu::shared::ProcessDescriptors& process,
                               const yuzu::shared::OpenDescriptor& descriptor) {
+            const bool mapped = descriptor.kind == yuzu::shared::DescriptorKind::mapped;
+            if (mapped && !descriptor.name) // no path to open
+                return yuzu::processes::DescriptorHash{"hash_unavailable:path_unavailable", false};
             return yuzu::processes::hash_descriptor_within(
                 budget, time_left(),
                 [&](std::uint64_t max_bytes, std::chrono::milliseconds deadline) {
+                    if (mapped) {
+                        yuzu::agent::MappedFileHashRequest file;
+                        file.path = *descriptor.name;
+                        file.expected_object_id = descriptor.object_id;
+                        file.expected_object_dev = descriptor.object_dev;
+                        file.max_bytes = max_bytes;
+                        file.action_token = action_token;
+                        return yuzu::agent::hash_mapped_file(file, deadline);
+                    }
                     yuzu::agent::DescriptorHashRequest request;
                     request.pid = process.pid;
                     request.start_token = process.start_token;

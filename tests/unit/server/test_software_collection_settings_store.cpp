@@ -98,7 +98,7 @@ TEST_CASE("SoftwareCollectionSettingsStore: migration creates both tables and is
     CHECK(scalar(db.dsn(), "SELECT count(*) FROM information_schema.tables WHERE table_schema = "
                            "'software_collection_settings_store'") == "2");
     CHECK(scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                           "'software_collection_settings_store'") == "1");
+                           "'software_collection_settings_store'") == "2");
     SoftwareCollectionSettingsStore again{pool};
     CHECK(again.is_open());
 }
@@ -126,6 +126,25 @@ TEST_CASE("SoftwareCollectionSettingsStore: create stores the document with its 
     REQUIRE(got->has_value());
     CHECK((*got)->settings == s);
     CHECK((*got)->version == put->stored.version);
+}
+
+TEST_CASE("SoftwareCollectionSettingsStore: the watch list is stored, read back and replaced",
+          "[pg][store][collection_settings]") {
+    SETTINGS_STORE(store);
+    auto s = make(7200);
+    s.watched_services = {"Spooler", "sshd"};
+    const auto first = store.put(kGroupA, s, std::nullopt, "alice");
+    REQUIRE(first.has_value());
+    CHECK(store.get(kGroupA)->value().settings == s);
+    s.watched_services.clear();
+    const auto second = store.put(kGroupA, s, first->stored.version, "alice");
+    REQUIRE(second.has_value());
+    CHECK(store.get(kGroupA)->value().settings.watched_services.empty());
+    CHECK(second->previous->settings.watched_services.size() == 2);
+    const auto history = store.list_history(kGroupA, 1);
+    REQUIRE(history.has_value());
+    CHECK(history->front().before_json->find("\"watched_services\":[\"Spooler\",\"sshd\"]") !=
+          std::string::npos);
 }
 
 TEST_CASE("SoftwareCollectionSettingsStore: create when a row exists is a Conflict carrying it",
@@ -289,6 +308,12 @@ TEST_CASE("SoftwareCollectionSettingsStore: a corrupt row is Corrupt, never a de
     }
     SECTION("a non-boolean value") {
         exec_sql(settings_db_fx_.dsn(), insert_with_plugins("{\"runtimes\":\"yes\"}"));
+    }
+    SECTION("a watch list the validator refuses") {
+        exec_sql(settings_db_fx_.dsn(), insert_with_plugins("{}"));
+        exec_sql(settings_db_fx_.dsn(),
+                 "UPDATE software_collection_settings_store.settings SET watched_services_json = "
+                 "'[\"b\",\"a\"]'");
     }
     SECTION("a scalar the validator refuses") {
         exec_sql(settings_db_fx_.dsn(),

@@ -141,10 +141,19 @@ private:
         return "invalid_response";
     case TokenFaultKind::Credential:
     case TokenFaultKind::Unavailable:
+    case TokenFaultKind::ClientKeyUnavailable:
+    case TokenFaultKind::ClientCertificateExpired:
     case TokenFaultKind::kCount:
         break;
     }
     return "unavailable";
+}
+
+/// A fault made here, before any call: it has no wait and is not remembered, so the next caller
+/// asks again (and reads the sealed credential or the key file afresh).
+[[nodiscard]] constexpr bool is_local_fault(TokenFaultKind kind) noexcept {
+    return kind == TokenFaultKind::Credential || kind == TokenFaultKind::ClientKeyUnavailable ||
+           kind == TokenFaultKind::ClientCertificateExpired;
 }
 
 [[nodiscard]] std::uint64_t next_generation() noexcept {
@@ -193,7 +202,8 @@ std::optional<PreparedRequest> build_token_request(const OAuthSettings& oauth,
                             .headers = {},
                             .body = {},
                             .content_type = "application/x-www-form-urlencoded",
-                            .policy = policy};
+                            .policy = policy,
+                            .tls = std::nullopt};
     const RequestWipe wipe{request};
     request.headers.emplace_back("Accept", "application/json");
     if (basic) {
@@ -283,8 +293,10 @@ std::expected<ParsedToken, TokenParseFault> parse_token_response(std::string_vie
 
 TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings& oauth,
                               std::string_view url_scheme, const DestinationPolicy& policy,
+                              const std::optional<TlsSettings>& tls,
                               const OpenedCredential& credential,
-                              std::chrono::milliseconds deadline) {
+                              std::chrono::milliseconds deadline,
+                              const ClientIdentityPtr& identity) {
     TokenCall out;
     auto request =
         build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());
@@ -295,6 +307,8 @@ TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings&
         return out;
     }
     const RequestWipe wipe_request{*request};
+    request->client_identity = identity;
+    request->tls = tls;
     SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + deadline});
     const StringWipe wipe_body{sent.core.response_body};
 
@@ -339,6 +353,20 @@ TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings&
     }
     fail(TokenFaultKind::InvalidResponse);
     return out;
+}
+
+std::expected<ClientIdentityPtr, ClientIdentityFault>
+load_client_identity(const ClientIdentitySource* source, const std::optional<TlsSettings>& tls) {
+    if (!tls || !tls->has_client_certificate())
+        return ClientIdentityPtr{};
+    if (source == nullptr)
+        return std::unexpected(ClientIdentityFault::KeyUnavailable);
+    return source->load(*tls);
+}
+
+std::expected<ClientIdentityPtr, ClientIdentityFault>
+load_token_identity(const ClientIdentitySource* source, const ConnectionSpec& spec) {
+    return load_client_identity(source, token_endpoint_tls(spec));
 }
 
 std::string token_fetch_audit_detail(std::int64_t connection_id, const TokenFetchNote& note) {
@@ -485,7 +513,7 @@ bool OAuthTokenSource::make_room_locked(Clock::time_point now) {
 TokenFault OAuthTokenSource::stored_fault_locked(const Entry& entry, Clock::time_point now) const {
     TokenFault fault = *entry.last_fault;
     fault.fetch.reset();
-    if (fault.kind != TokenFaultKind::Credential) {
+    if (!is_local_fault(fault.kind)) {
         const auto left = entry.not_before - now;
         auto secs = std::chrono::duration_cast<std::chrono::seconds>(left);
         if (secs < left)
@@ -510,9 +538,19 @@ OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {
     }
     const DestinationPolicy policy =
         cfg_.policy.has_value() ? *cfg_.policy : snapshot.destination_policy();
+    // The key is read for this call alone; a fault ends it with no call and no fetch note.
+    const auto identity = load_token_identity(cfg_.client_identities, snapshot.spec);
+    if (!identity) {
+        out.kind = identity.error() == ClientIdentityFault::CertificateExpired
+                       ? TokenFaultKind::ClientCertificateExpired
+                       : TokenFaultKind::ClientKeyUnavailable;
+        return out;
+    }
     out.fetched_at = now_();
-    TokenCall call = call_token_endpoint(cfg_.transport, snapshot.spec.oauth, cfg_.url_scheme,
-                                         policy, *opened, cfg_.fetch_deadline);
+    TokenCall call =
+        call_token_endpoint(cfg_.transport, snapshot.spec.oauth, cfg_.url_scheme, policy,
+                            token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline,
+                            *identity);
     out.token = std::move(call.token);
     out.kind = call.kind;
     out.retry_after = call.retry_after;
@@ -621,14 +659,14 @@ std::expected<TokenLease, TokenFault> OAuthTokenSource::acquire(const Connection
         const int failures = mine != nullptr ? mine->failures + 1 : 1;
         if (fault.kind == TokenFaultKind::Refused)
             fault.retry_in = kAuthHold;
-        else if (fault.kind != TokenFaultKind::Credential)
+        else if (!is_local_fault(fault.kind))
             fault.retry_in = next_delay(failures, fetched.retry_after, cfg_.jitter).seconds;
         if (mine != nullptr) {
             mine->fetching = false;
             mine->completed_id = fetch_id;
             mine->last_fault = fault;
             mine->last_fault->fetch.reset();
-            if (fault.kind != TokenFaultKind::Credential) {
+            if (!is_local_fault(fault.kind)) {
                 mine->failures = failures;
                 mine->not_before = now_() + fault.retry_in;
             } else {

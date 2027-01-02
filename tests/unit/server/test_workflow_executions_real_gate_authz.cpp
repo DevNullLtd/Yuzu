@@ -14,6 +14,7 @@
  */
 
 #include "audit_store.hpp"
+#include <yuzu/server/auth.hpp>
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "tag_store.hpp"

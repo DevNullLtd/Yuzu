@@ -6,8 +6,8 @@
 // each decoder must be total (never read out of range, never throw), must not allocate from a stated count,
 // and a span it hands back must stay inside its input (the harness aborts otherwise).
 //
-// The whole input goes to every decoder. No libcrypto header is included: the container build
-// (.clusterfuzzlite/build.sh) compiles harnesses directly and has no OpenSSL.
+// The whole input goes to every decoder. The readers that charge a budget run a second time under small limits, which
+// must hold. No libcrypto header is included, so this harness links none.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding
 // sources. Both pass the sdk/include path: the decoders take their value bounds from cert_rows.hpp, which
@@ -26,11 +26,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <span>
 
 namespace cert = yuzu::shared::cert;
 
 namespace {
+
+constexpr cert::BudgetLimits kSmall{.steps = 8, .objects = 2, .bytes = 1024};
 
 void require(bool ok) {
     if (!ok)
@@ -62,5 +65,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const auto lists = cert::efi::parse_signature_lists(in, budget);
     for (const auto& entry : lists.x509)
         inside(entry.der, in);
+
+    cert::Budget small(kSmall, {}, std::nullopt, {});
+    (void)cert::decode_ctl(in, small);
+    (void)cert::decode_timestamp_token(in, small);
+    (void)cert::cms::read_signed_data(in, small);
+    require(cert::efi::parse_signature_lists(in, small).x509.size() <= kSmall.objects);
+    require(small.steps() <= kSmall.steps && small.objects() <= kSmall.objects && small.bytes() <= kSmall.bytes);
     return 0;
 }

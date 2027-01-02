@@ -94,7 +94,7 @@ CEL expressions are used in PolicyFragment compliance checks to evaluate instruc
 
 ### 1.1 OS Information (`os_info`)
 
-Query operating system name, version, build, architecture, uptime, display version, time zone, last boot and install date. The simplest plugin — no parameters, read-only, all platforms.
+Query operating system name, version, build, architecture, uptime, display version, time zone, last boot, install date and declared support-end date. The simplest plugin — no parameters, read-only, all platforms (`support_end` answers a date on Linux only).
 
 #### Actions
 
@@ -109,6 +109,7 @@ Query operating system name, version, build, architecture, uptime, display versi
 | `timezone` | `device.os_info.timezone` | The operating system's own time zone name (e.g., "Europe/London", "GMT Standard Time") |
 | `last_boot` | `device.os_info.last_boot` | Last boot as unix seconds |
 | `install_date` | `device.os_info.install_date` | Install date as unix seconds (the Linux and macOS values are not installer records) |
+| `support_end` | `device.os_info.support_end` | End-of-support date the OS itself declares, with the OS id and version id (Linux; most distributions declare none) |
 
 #### YAML Definition
 
@@ -322,7 +323,7 @@ List and query running processes. Demonstrates multi-row results and aggregation
 | `list_tree` | `crossplatform.process.list_tree` | The same with each process's parent pid, for rebuilding the process tree; optional `pid`, `name`, `path` and `sha256` filters |
 | `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
 | `connections` | `crossplatform.process.connections` | With `Execution:Execute` and `Infrastructure:Read`, request a socket snapshot for an optional `pid`. Set `window_ms` to 1–5000 for TCP events first (default 0), for example `{"pid": 1936, "window_ms": 3000}`. Without a `pid` it covers every account's processes. Coverage is always partial and blank hashes mean missing evidence. A match on an address also finds failed attempts, so check `event` and `state` (see `agents/plugins/processes/README.md`). |
-| `open_files` | `crossplatform.process.open_files` | The descriptors of one process, or of every process, with their kind, path, socket endpoints and, for a file, its SHA-256, then a summary row that says whether the answer is whole; optional `pid`, `path`, `sha256` and `kind` filters. Name a `pid`, a `path` or a `kind` for a host-wide lookup: a call over every open file of a busy host is usually partial |
+| `open_files` | `crossplatform.process.open_files` | The descriptors of one process, or of every process, with their kind, path, socket endpoints and, for a file, its SHA-256, then a summary row that says whether the answer is whole; optional `pid`, `path`, `sha256` and `kind` filters. Name a `pid`, a `path` or a `kind` for a host-wide lookup: a call over every open file of a busy host is usually partial. `kind=mapped` lists the files processes have mapped as code instead: `{"pid": "<pid>", "kind": "mapped"}` shows what one process has loaded, and `{"kind": "mapped", "sha256": "<digest>"}` finds which processes have a file of that digest loaded. An empty answer is a no only when the summary row says `complete`: a refused process and a row with no digest make it `partial` |
 
 `list`, `list_hashed`, `list_tree`, `query`, `detail`, `connections` and `open_files` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
@@ -941,6 +942,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.timezone` | timezone | Q | WLM | *(none)* | timezone:string |
 | `device.os_info.last_boot` | last_boot | Q | WLM | *(none)* | last_boot_epoch:int64 |
 | `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
+| `device.os_info.support_end` | support_end | Q | L | *(none)* | os_id:string, os_version_id:string, support_end:string |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
 | `device.hardware.model_name` | model_name | Q | WLM | *(none)* | name:string, source:string |

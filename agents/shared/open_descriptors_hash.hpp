@@ -584,6 +584,36 @@ struct DescriptorHashCache {
     std::function<void(const PosixFileFacts& data, const std::string& hex)> remember;
 };
 
+namespace detail {
+
+/// The end of a flow that opened the file (`out.facts` is its stat): the cache, asked with that stat,
+/// else the read with the check after it. Only `ok` is remembered.
+template <class Reader, class Restat>
+[[nodiscard]] StableHash hash_opened_file(StableHash out, const Reader& reader, const Restat& restat,
+                                          const DescriptorHashCache* cache, std::uint64_t max_bytes,
+                                          HashClock::time_point deadline) {
+    const PosixFileFacts data = out.facts;
+    if (cache && cache->lookup) {
+        if (auto hit = cache->lookup(data)) {
+            out.outcome = DescriptorHashOutcome::ok;
+            out.hex = std::move(*hit);
+            out.from_cache = true;
+            return out;
+        }
+    }
+    StableHash hashed = hash_then_check(
+        std::move(out), [&restat] { return restat(); },
+        [&reader](unsigned char* buf, std::size_t len) -> long long {
+            return reader(std::span<unsigned char>{buf, len});
+        },
+        max_bytes, deadline);
+    if (cache && cache->remember && hashed.outcome == DescriptorHashOutcome::ok)
+        cache->remember(data, hashed.hex);
+    return hashed;
+}
+
+} // namespace detail
+
 /// What one request asks for, in the order the flow refuses it: the process is the one listed (a
 /// differing start stamp is `pid_reused`, and nothing else is asked), the descriptor can be pinned,
 /// it is the object the listing saw (`expected_object_id` is an inode and `expected_object_dev` its
@@ -641,23 +671,60 @@ hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_t
     } else if (!same_file_state(pinned.facts, data.facts)) {
         return refuse(DescriptorHashOutcome::changed);
     }
-    if (cache && cache->lookup) {
-        if (auto hit = cache->lookup(data.facts)) {
-            out.outcome = DescriptorHashOutcome::ok;
-            out.hex = std::move(*hit);
-            out.from_cache = true;
-            return out;
-        }
+    return detail::hash_opened_file(std::move(out), source.read, source.restat, cache, max_bytes,
+                                    deadline);
+}
+
+// ── the flow over a file a listing named ────────────────────────────────────
+
+/// The calls of the hash of a file a listing named by its path and identity (a mapped file): nothing
+/// of the process is asked.
+struct ListedFileSource {
+    /// Opens the listed path with no link followed; a refusal as DescriptorHashSource::Data says it.
+    std::function<DescriptorHashSource::Data()> open;
+    std::function<bool()> fs_trusted; ///< the opened file's filesystem keeps a stamp every write moves
+    std::function<std::int64_t()> wall_seconds;
+    std::function<std::ptrdiff_t(std::span<unsigned char>)> read;
+    std::function<PosixFileFacts()> restat;
+};
+
+/// The hash of the file at a listed path, only when it is still the listed file. In this order: an
+/// id or device of 0 names no file (`path_unavailable`, nothing opened); a named fork is not the
+/// file's stream; a refused open keeps `permission_denied`, `placeholder` and
+/// `unverifiable_filesystem`, and a path that is gone, a link or not a regular file is
+/// `path_unavailable`; an opened file with another identity is `path_unavailable`, judged before its
+/// type; then stable_before, the cache and the read.
+[[nodiscard]] inline StableHash
+hash_listed_file(const ListedFileSource& source, std::uint64_t expected_id,
+                 std::uint64_t expected_dev, bool named_fork, std::uint64_t max_bytes,
+                 HashClock::time_point deadline, const DescriptorHashCache* cache = nullptr) {
+    StableHash out;
+    const auto refuse = [&out](DescriptorHashOutcome outcome, int err = 0) {
+        out.outcome = outcome;
+        out.err = err;
+        return out;
+    };
+    if (expected_id == 0 || expected_dev == 0)
+        return refuse(DescriptorHashOutcome::path_unavailable);
+    if (named_fork)
+        return refuse(DescriptorHashOutcome::named_stream);
+    const auto data = source.open();
+    if (data.refused || data.err != 0) {
+        const DescriptorHashOutcome why =
+            data.refused.value_or(posix_hash_outcome(HashStage::open, data.err));
+        return refuse(why == DescriptorHashOutcome::not_regular
+                          ? DescriptorHashOutcome::path_unavailable
+                          : why,
+                      data.err);
     }
-    StableHash hashed = hash_then_check(
-        std::move(out), [&source] { return source.restat(); },
-        [&source](unsigned char* buf, std::size_t len) -> long long {
-            return source.read(std::span<unsigned char>{buf, len});
-        },
-        max_bytes, deadline);
-    if (cache && cache->remember && hashed.outcome == DescriptorHashOutcome::ok)
-        cache->remember(data.facts, hashed.hex);
-    return hashed;
+    out.facts = data.facts;
+    if (!same_listed_object(data.facts.ino, data.facts.dev, expected_id, expected_dev))
+        return refuse(DescriptorHashOutcome::path_unavailable);
+    if (const auto refused =
+            stable_before(data.facts, source.fs_trusted(), max_bytes, source.wall_seconds()))
+        return refuse(*refused);
+    return detail::hash_opened_file(std::move(out), source.read, source.restat, cache, max_bytes,
+                                    deadline);
 }
 
 } // namespace yuzu::shared

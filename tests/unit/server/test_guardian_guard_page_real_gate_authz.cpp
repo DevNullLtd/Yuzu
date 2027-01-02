@@ -26,6 +26,7 @@
  */
 
 #include "audit_store.hpp"
+#include <yuzu/server/auth.hpp>
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"

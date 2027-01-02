@@ -891,13 +891,14 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
           "[protocols][legs]") {
     const std::string root = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
     const auto netlib = [&](const std::string& inst) { return root + "\\" + inst + "\\MSSQLServer\\SuperSocketNetLib"; };
-    // `MSSQL16.#X` (a name with `#`) beside a valid instance: the valid one's rows, and a reason.
+    // `MSSQL16.X-Y` (SQL Server allows no `-` in an instance name) beside a name with `#`, which it allows: the
+    // allowed one's rows, and a reason.
     Fake a;
-    a.regs[root] = reg_children({child("MSSQL16.#X"), child("MSSQL16.OK")});
-    a.regs[netlib("MSSQL16.OK")] = reg_children({child("", {dword("ForceEncryption", 1)})});
+    a.regs[root] = reg_children({child("MSSQL16.X-Y"), child("MSSQL16.#X")});
+    a.regs[netlib("MSSQL16.#X")] = reg_children({child("", {dword("ForceEncryption", 1)})});
     const auto g = collect(find(plan_windows(), "win.sqlserver"), a);
     REQUIRE(g.rows.size() == 1);
-    CHECK(g.rows[0].find("instance=MSSQL16.OK|force_encryption|yes") != std::string::npos);
+    CHECK(g.rows[0].find("instance=MSSQL16.#X|force_encryption|yes") != std::string::npos);
     CHECK(g.end.state() == CoverageState::partial);
     CHECK(g.end.reason() == reason::malformed_config);
 
@@ -959,7 +960,7 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     // an invalid name beside a valid one in the 32-bit listing is refused like one in the 64-bit listing: never
     // read, the valid 32-bit instance still is, and the source says so
     Fake bad32;
-    bad32.regs32[root] = reg_children({child("MSSQL12.#X"), child("MSSQL12.THIRTYTWO")});
+    bad32.regs32[root] = reg_children({child("MSSQL12.X-Y"), child("MSSQL12.THIRTYTWO")});
     bad32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
     const auto g32 = collect(find(plan_windows(), "win.sqlserver"), bad32);
     CHECK(g32.end.state() == CoverageState::partial);
@@ -1524,6 +1525,21 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
 TEST_CASE("protocols legs: a parser that ends its source at a state bound stops the whole source, coverage partial",
           "[protocols][legs]") {
     Fake f;
+    std::string deep;
+    for (std::size_t i = 0; i <= kMaxBlockDepth; ++i)
+        deep += "location /a {\n";
+    f.files["/etc/nginx/nginx.conf"] = "http { include big.conf; ssl_protocols TLSv1.3; }\n";
+    f.files["/etc/nginx/big.conf"] = deep;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::config_over_parse_bound);
+    CHECK_FALSE(g.end.interrupted);
+    CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+}
+
+TEST_CASE("protocols legs: an nginx include with a statement over the word bound leaves the rest of the source read",
+          "[protocols][legs]") {
+    Fake f;
     std::string words = "ssl_protocols";
     for (int i = 0; i < 2000; ++i)
         words += " TLSv1.2";
@@ -1533,7 +1549,8 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     CHECK(g.end.state() == CoverageState::partial);
     CHECK(g.end.reason() == reason::config_over_parse_bound);
     CHECK_FALSE(g.end.interrupted);
-    CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].ends_with("|http|ssl_protocols|TLSv1.3"));
 }
 
 TEST_CASE("protocols legs: WinRM is unsupported with its closed reason and makes no boundary call", "[protocols][legs]") {
@@ -1647,6 +1664,15 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     CHECK_FALSE(names_secret("/etc/swanctl/conf.d/private.conf", false));
     CHECK_FALSE(names_secret("/etc/ssl/Private/x", false)); // a case-sensitive volume: another directory
     CHECK(names_secret("/etc/ssl/Private/x", true));
+
+    // Windows ignores a component's trailing dots and spaces; elsewhere they are part of the name
+    for (const char* spelled : {"C:\\app\\x.key.", "C:\\app\\x.key ", "C:\\ssl\\private.\\x.pem", "C:\\ssl \\private\\x.pem",
+                                "C:\\ssh\\ssh_host_rsa_key. ."}) {
+        INFO(spelled);
+        CHECK(path_refused(spelled, false, true));
+        CHECK_FALSE(path_refused(spelled, false, false));
+    }
+    CHECK_FALSE(path_refused("C:\\app\\x.pem.", false, true));
 
     // macOS: the /private/etc form, the Homebrew prefix and a case-folded spelling; each include on its own,
     // so that every one is proved refused (and none merely dropped as unsupported)
@@ -2753,3 +2779,166 @@ TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive 
 }
 
 #endif // _WIN32
+
+TEST_CASE("protocols legs: a server opened inside a server keeps the outer block and its bindings", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = "http {\n server {\n  listen 443 ssl;\n  ssl_certificate /etc/ssl/outer.pem;\n"
+                                       "  server {\n  }\n  ssl_protocols TLSv1.3;\n }\n}\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.reason() == reason::malformed_config);
+    const auto one_with = [&](std::string_view a, std::string_view b) {
+        return std::count_if(g.rows.begin(), g.rows.end(), [&](const std::string& r) {
+            return r.find(a) != std::string::npos && r.find(b) != std::string::npos;
+        }) == 1;
+    };
+    // the certificate named before the nested block is bound, and the line after it is still the outer server's
+    CHECK(one_with("server:1|443|", "/etc/ssl/outer.pem"));
+    CHECK(one_with("server:1|ssl_protocols", "TLSv1.3"));
+}
+
+TEST_CASE("protocols legs: an Apache ServerRoot over the name bound is refused, and an open quote keeps its section",
+          "[protocols][legs]") {
+    Fake big;
+    big.files["/etc/apache2/apache2.conf"] = "ServerRoot /" + std::string(kMaxProtoMetaBytes, 'r') + "\nSSLProtocol all\n";
+    const auto over = collect(find(plan_linux(), "linux.apache"), big);
+    CHECK(over.end.reason() == reason::config_over_parse_bound);
+    CHECK(over.rows.empty());
+
+    // the open quote is on the inner section line: its closing tag pops it, so the next line is still the vhost's
+    Fake open;
+    open.files["/etc/apache2/apache2.conf"] = "<VirtualHost *:443>\n<IfModule \"m>\n</IfModule>\nSSLProtocol all\n</VirtualHost>\n";
+    const auto g = collect(find(plan_linux(), "linux.apache"), open);
+    CHECK(g.end.reason() == reason::malformed_config);
+    CHECK(std::count_if(g.rows.begin(), g.rows.end(), [](const std::string& r) {
+              return r.find("vhost:1|sslprotocol|all") != std::string::npos;
+          }) == 1);
+}
+
+TEST_CASE("protocols legs: Apache virtual hosts are numbered across a source and the default row is written once",
+          "[protocols][legs]") {
+    const std::string vhost = "<VirtualHost *:443>\nSSLEngine on\nSSLCipherSuite HIGH\n</VirtualHost>\n";
+    Fake f;
+    f.files["/etc/apache2/apache2.conf"] = vhost;
+    f.files["/etc/httpd/conf/httpd.conf"] = vhost;
+    const auto g = collect(find(plan_linux(), "linux.apache"), f);
+    CHECK(g.end.state() == CoverageState::complete);
+    const auto count = [&](std::string_view needle) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& r) { return r.find(needle) != std::string::npos; });
+    };
+    CHECK(count("|vhost:1|") == 1);
+    CHECK(count("|vhost:2|") == 1);
+    CHECK(count("|global|sslprotocol|") == 1);
+}
+
+TEST_CASE("protocols legs: each Apache main file decides for itself whether its virtual hosts need the default row",
+          "[protocols][legs]") {
+    const std::string debian = "/etc/apache2/apache2.conf";
+    const std::string redhat = "/etc/httpd/conf/httpd.conf";
+    const std::string vhost = "<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n";
+    const std::string global = "SSLProtocol all\n";
+    const auto defaults = [&](const std::string& first, const std::string& second) {
+        Fake f;
+        f.files[debian] = first;
+        f.files[redhat] = second;
+        const auto g = collect(find(plan_linux(), "linux.apache"), f);
+        CHECK(g.end.state() == CoverageState::complete);
+        std::vector<std::string> out;
+        for (const auto& r : g.rows)
+            if (r.find("|global|sslprotocol|implementation_default") != std::string::npos)
+                out.push_back(r);
+        return out;
+    };
+    const auto one_at = [](const std::vector<std::string>& rows, const std::string& path) {
+        return rows.size() == 1 && rows[0].find(path) != std::string::npos;
+    };
+    CHECK(one_at(defaults(global + vhost, vhost), redhat));
+    CHECK(one_at(defaults(vhost, global + vhost), debian));
+    CHECK(one_at(defaults(vhost, vhost), debian));
+    CHECK(defaults(global + vhost, global + vhost).empty());
+}
+
+TEST_CASE("protocols legs: nginx server blocks are numbered once across a source's main files", "[protocols][legs]") {
+    Fake f;
+    const std::string server = "server {\n listen 443 ssl;\n ssl_certificate /etc/ssl/a.pem;\n}\n";
+    f.files["/opt/homebrew/etc/nginx/nginx.conf"] = server;
+    f.files["/usr/local/etc/nginx/nginx.conf"] = server;
+    const auto g = collect(find(plan_macos(), "mac.nginx"), f);
+    const auto count = [&](std::string_view needle) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& r) { return r.find(needle) != std::string::npos; });
+    };
+    CHECK(count("|server:1|443|") == 1);
+    CHECK(count("|server:2|443|") == 1);
+}
+
+TEST_CASE("protocols legs: an absent IncludeOptional target is not a gap, an absent Include target is", "[protocols][legs]") {
+    const auto run_one = [](std::string_view directive) {
+        Fake f;
+        f.files["/etc/apache2/apache2.conf"] = std::string(directive) + " /etc/apache2/missing.conf\nSSLProtocol all\n";
+        return collect(find(plan_linux(), "linux.apache"), f);
+    };
+    const auto optional = run_one("IncludeOptional");
+    CHECK(optional.end.state() == CoverageState::complete);
+    CHECK(optional.rows.size() == 1);
+    const auto required = run_one("Include");
+    CHECK(required.end.reason() == reason::named_file_absent);
+}
+
+TEST_CASE("protocols legs: an OpenSSL include of a directory reads its configuration files in name order", "[protocols][legs]") {
+    const auto make = [](const std::vector<std::string>& names) {
+        Fake f;
+        f.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n";
+        f.dirs["/etc/ssl/conf.d"] = names;
+        f.subdirs["/etc/ssl/conf.d"] = {"sub.cnf"};
+        for (const auto& n : names)
+            f.files["/etc/ssl/conf.d/" + n] = "# nothing\n";
+        return f;
+    };
+    const auto reads = [](const Fake& f) {
+        std::vector<std::string> out;
+        for (const auto& c : f.calls)
+            if (c.starts_with("read /etc/ssl/conf.d"))
+                out.push_back(c);
+        return out;
+    };
+    Fake two = make({"b.conf", "a.cnf", "notes.txt"});
+    CHECK(collect(find(plan_linux(), "linux.openssl"), two).end.state() == CoverageState::complete);
+    CHECK(reads(two) == std::vector<std::string>{"read /etc/ssl/conf.d/a.cnf", "read /etc/ssl/conf.d/b.conf"});
+
+    // the root file and the listing spend two units of the file bound, and the second plan candidate is refused at a
+    // spent bound: kMaxSourceFiles - 3 files fit, one more does not
+    std::vector<std::string> many;
+    for (std::size_t i = 0; i < kMaxSourceFiles - 3; ++i)
+        many.push_back("f" + std::to_string(100 + i) + ".cnf");
+    Fake at = make(many);
+    CHECK(collect(find(plan_linux(), "linux.openssl"), at).end.state() == CoverageState::complete);
+    many.push_back("g.cnf");
+    Fake past = make(many);
+    CHECK(collect(find(plan_linux(), "linux.openssl"), past).end.reason() == reason::include_files);
+
+    // once the bound is spent a further directory include asks for no listing
+    Fake spent = make(many);
+    spent.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n.include /etc/ssl/more.d\n";
+    CHECK(collect(find(plan_linux(), "linux.openssl"), spent).end.reason() == reason::include_files);
+    CHECK(std::count(spent.calls.begin(), spent.calls.end(), std::string("list /etc/ssl/more.d")) == 0);
+
+    // a directory that includes itself stops at the include depth
+    Fake deep = make({"a.cnf"});
+    deep.files["/etc/ssl/conf.d/a.cnf"] = ".include /etc/ssl/conf.d\n";
+    CHECK(collect(find(plan_linux(), "linux.openssl"), deep).end.reason() == reason::include_depth);
+    CHECK(reads(deep).size() == kMaxIncludeDepth);
+}
+
+TEST_CASE("protocols legs: an OpenSSL include target that is not there is not installed, not a gap", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssl/openssl.cnf"] = ".include /var/lib/absent/openssl.conf.d\n.include /etc/ssl/absent.cnf\n";
+    const auto g = collect(find(plan_linux(), "linux.openssl"), f);
+    CHECK(g.end.state() == CoverageState::complete);
+
+    // a file a directory listing returned and the read does not find is still named
+    Fake listed;
+    listed.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n";
+    listed.dirs["/etc/ssl/conf.d"] = {"gone.cnf"};
+    CHECK(collect(find(plan_linux(), "linux.openssl"), listed).end.reason() == reason::named_file_absent);
+}

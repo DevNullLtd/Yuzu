@@ -50,6 +50,7 @@
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
 
 #include <yuzu/version.hpp> // kVersionString — the version on the landing page's slim bar
+#include <yuzu/server/auth.hpp>
 
 #include <ctime>
 
@@ -279,7 +280,9 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "call with that approval_id. A person can also run it from the dashboard";
     if (securable_type == "OutboundRequest" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
-               "submit_outbound_request tool (POST /mcp/v1/) with a caller_key: the first call "
+               "submit_outbound_request tool (POST /mcp/v1/) with a caller_key, or "
+               "submit_outbound_request_batch for up to 25 requests in one call, with a "
+               "caller_key for every item: the first call "
                "returns an approval_id, and once a second administrator with MFA approves it, "
                "repeat the same call with that approval_id and the same caller_key. The approval "
                "covers the submit, not the send; a call without the approval_id returns the "
@@ -744,7 +747,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
     auth::Session synth;
     synth.username = api_token.principal_id; // "engine:<slug>"
     synth.display_name = api_token.principal_id;
-    synth.auth_source = "engine_token"; // sixth auth_source value, see auth.hpp
+    synth.auth_source = "engine_token"; // sixth auth_source value, see auth_types.hpp
     synth.token_scope_service = api_token.scope_service;
     synth.mcp_tier = api_token.mcp_tier;
     synth.api_token_id = api_token.token_id;
