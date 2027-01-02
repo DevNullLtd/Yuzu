@@ -1593,6 +1593,12 @@ TEST_CASE("echo-execute records an attempt before dispatch and rechecks the gran
         CHECK(contains(res->body, "audit_unavailable"));
         CHECK(h.calls.empty());
     }
+    SECTION("no devices reached") {
+        h.dispatch_sent = 0;
+        CHECK(h.post("/api/dashboard/echo-execute", "sql=SELECT+123")->status == 200);
+        CHECK(h.audit_detail("echo.sql", "failure") == "reason=no_agents_reached");
+        CHECK(h.audits_for("echo.sql", "success") == 0);
+    }
     SECTION("permission withdrawn during audit") {
         h.audit_persists = [&](const auto& row) {
             if (row.result == "attempted")
