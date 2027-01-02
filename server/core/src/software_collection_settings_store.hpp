@@ -25,7 +25,8 @@
 /// (`EXTRACT(EPOCH FROM now())`), never the replica's clock.
 ///
 /// History is count-bounded, not time-bounded: the newest `kHistoryKeep` rows per group by id,
-/// trimmed inside the write transaction (no wall-clock cutoff; see docs/clock-guarded-retention.md).
+/// trimmed inside the write transaction (no wall-clock cutoff; see
+/// docs/clock-guarded-retention.md).
 ///
 /// Group ids carry no foreign key (cross-schema foreign keys are banned, ADR-3018 D4): a deleted
 /// group's row is orphaned until `CollectionSettingsOrphanOwner` removes it (#7274: its settings
@@ -35,10 +36,11 @@
 ///
 /// Read rule (the stored row is configuration, never silently defaulted): a row whose
 /// `plugins_json` does not parse, holds a non-boolean or an UNKNOWN key, whose `version` is not 64
-/// lowercase hex (a caller could never send it back), or whose scalar fields fail `validate()` is
-/// `Error::Kind::Corrupt`, logged with the group id. A MISSING known plugin key reads as that plugin's fleet
-/// default (on), and the registered apps collector reads as on. The stored `version` is returned
-/// as written (it hashes the written document, not the widened read).
+/// lowercase hex (a caller could never send it back), whose `watched_services_json` is not an
+/// array of strings, or whose scalar fields or watch list fail `validate()` is
+/// `Error::Kind::Corrupt`, logged with the group id. A MISSING known plugin key reads as that
+/// plugin's fleet default (on), and the registered apps collector reads as on. The stored `version`
+/// is returned as written (it hashes the written document, not the widened read).
 
 #include "collection_settings_resolve.hpp"
 

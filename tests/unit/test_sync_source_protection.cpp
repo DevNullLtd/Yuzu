@@ -7,6 +7,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "bounded_collectors.hpp"
+#include "services_parsers.hpp" // the services plugin's `svc|` row writers
 #include "sync_canonical.hpp" // sha256_hex
 #include "sync_scheduler.hpp"
 #include "sync_source_protection.hpp"
@@ -124,6 +125,26 @@ TEST_CASE("protection schema: the closed vocabularies", "[sync][protection][sche
         CHECK(protection_in(kProtectionEncryptionStates, v));
     for (const char* v : {"decrypted", "paused", ""})
         CHECK_FALSE(protection_in(kProtectionEncryptionStates, v));
+}
+
+TEST_CASE("protection schema: watched service names and states", "[sync][protection][schema]") {
+    for (const std::string& name :
+         {std::string("sshd"), std::string("sshd.service"), std::string("getty@tty1"),
+          std::string("com.example.agent"), std::string("SQL Server"),
+          std::string("MSSQL$SQLEXPRESS"), std::string("a:b_c-d"), std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK(protection_service_name_ok(name));
+    }
+    for (const std::string& name : {std::string{}, std::string(97, 'n'), std::string(" sshd"),
+                                    std::string("sshd "), std::string("a|b"), std::string("a=b"),
+                                    std::string("a\\b"), std::string("a/b"), std::string("a\nb"),
+                                    std::string("a\x1f"
+                                                "b"),
+                                    std::string("a\0b", 3), std::string("caf\xc3\xa9")}) {
+        CAPTURE(name);
+        CHECK_FALSE(protection_service_name_ok(name));
+    }
+    CHECK(kProtectionMaxWatchedServices == 16);
 }
 
 // ── antivirus answers ───────────────────────────────────────────────────────
@@ -681,6 +702,155 @@ TEST_CASE("protection section: a provenance outside the reason grammar is saniti
     CHECK(protection_reason_ok(s.reason));
 }
 
+// ── watched services ────────────────────────────────────────────────────────
+
+namespace {
+using yuzu::agent::ServiceListOs;
+using yuzu::agent::watched_service_rows;
+const std::vector<std::string> kWatched = {"Spooler", "sshd"};
+} // namespace
+
+TEST_CASE("protection services: one row per watched name, listed or not",
+          "[sync][protection][services]") {
+    // Each text is in the services plugin's own line format for that OS.
+    const auto linux_rows = watched_service_rows(ServiceListOs::systemd,
+                                                 "svc|sshd.service|running|OpenSSH server|daemon\n"
+                                                 "svc|cron.service|running|Regular jobs\n",
+                                                 kWatched);
+    CHECK(linux_rows.level == "ok");
+    CHECK(linux_rows.rows == Rows{{"Spooler", "not_found"}, {"sshd", "running"}});
+
+    const auto windows_rows =
+        watched_service_rows(ServiceListOs::windows,
+                             "svc|spooler|Print | Spool\\|running|automatic\r\n"
+                             "svc|SSHD|OpenSSH|stopped|manual\r\n",
+                             kWatched);
+    CHECK(windows_rows.rows == Rows{{"Spooler", "running"}, {"sshd", "stopped"}});
+
+    const auto mac_rows = watched_service_rows(ServiceListOs::launchd,
+                                               "svc|sshd|412|0|automatic\n"
+                                               "svc|Spooler|-|78|disabled\n"
+                                               "svc|spooler|7|0|automatic\n",
+                                               kWatched);
+    CHECK(mac_rows.rows == Rows{{"Spooler", "stopped"}, {"sshd", "running"}});
+
+    const auto dead =
+        watched_service_rows(ServiceListOs::systemd, "svc|sshd.service|dead|x\n", kWatched);
+    CHECK(dead.rows == Rows{{"Spooler", "not_found"}, {"sshd", "stopped"}});
+}
+
+TEST_CASE("protection services: the rows the services plugin writes read back on each OS",
+          "[sync][protection][services]") {
+    namespace svc = yuzu::services;
+    const auto read = [](ServiceListOs os, const std::string& up, const std::string& down) {
+        return watched_service_rows(os, up + "\n" + down + "\n", kWatched).rows;
+    };
+    const Rows expected{{"Spooler", "stopped"}, {"sshd", "running"}};
+
+    CHECK(read(ServiceListOs::windows,
+               svc::windows_service_row("sshd", "OpenSSH", "running", "automatic"),
+               svc::windows_service_row("Spooler", "Print Spooler", "stopped", "manual")) ==
+          expected);
+    CHECK(read(ServiceListOs::systemd,
+               svc::systemd_service_row("sshd.service", "running", "OpenSSH | server"),
+               svc::systemd_service_row("Spooler.service", "dead", "")) == expected);
+    CHECK(read(ServiceListOs::launchd, svc::launchd_service_row("sshd", "412", "0", "automatic"),
+               svc::launchd_service_row("Spooler", "-", "78", "disabled")) == expected);
+
+    // A unit the plugin leaves out (not installed, not running) reads not_found.
+    std::string text;
+    for (const auto& e : svc::parse_systemctl_list_units(
+             "sshd.service not-found inactive dead sshd.service\n"
+             "cron.service loaded active running Regular jobs\n"))
+        text += svc::systemd_service_row(e.name, e.status, e.description) + "\n";
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, kWatched).rows ==
+          Rows{{"Spooler", "not_found"}, {"sshd", "not_found"}});
+
+    // Another service's display name never reads as a row of its own.
+    CHECK(watched_service_rows(
+              ServiceListOs::windows,
+              svc::windows_service_row("x", "y\nsvc|sshd|z|running|automatic", "stopped", "manual") +
+                  "\n",
+              kWatched)
+              .rows == Rows{{"Spooler", "not_found"}, {"sshd", "not_found"}});
+}
+
+TEST_CASE("protection services: a systemd alias reads the state of its unit",
+          "[sync][protection][services]") {
+    namespace svc = yuzu::services;
+    const std::string text = svc::systemd_service_row("ssh.service", "running", "OpenSSH") + "\n" +
+                             svc::systemd_service_row("mariadb.service", "dead", "MariaDB") + "\n" +
+                             svc::systemd_alias_row("sshd.service", "ssh.service") + "\n" +
+                             svc::systemd_alias_row("mysqld.service", "mariadb.service") + "\n" +
+                             svc::systemd_alias_row("gone.service", "absent.service") + "\n";
+    const std::vector<std::string> watched = {"gone", "mysqld", "sshd", "sshd.service"};
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, watched).rows ==
+          Rows{{"gone", "not_found"},
+               {"mysqld", "stopped"},
+               {"sshd", "running"},
+               {"sshd.service", "running"}});
+
+    const auto bad = watched_service_rows(ServiceListOs::systemd,
+                                          text + "alias|sshd.service\n", watched);
+    CHECK(bad.rows.empty());
+    CHECK(bad.level + "|" + bad.reason == "unavailable|agent:rows_dropped=1");
+
+    // Windows and launchd read no alias row, a short one included.
+    const std::vector<std::string> one = {"sshd"};
+    CHECK(watched_service_rows(ServiceListOs::windows,
+                               "svc|ssh|OpenSSH|running|automatic\nalias|sshd|ssh\nalias|x\n", one)
+              .rows == Rows{{"sshd", "not_found"}});
+    CHECK(watched_service_rows(ServiceListOs::launchd,
+                               "svc|ssh|412|0|automatic\nalias|sshd|ssh\nalias|x\n", one)
+              .rows == Rows{{"sshd", "not_found"}});
+}
+
+TEST_CASE("protection services: a name with a unit type suffix is never completed with .service",
+          "[sync][protection][services]") {
+    const std::string text = "svc|a.socket.service|running|unrelated\n"
+                             "svc|b.service.service|running|unrelated\n"
+                             "svc|php8.2-fpm.service|running|FPM\n"
+                             "alias|b.service.service|b.service.service\n";
+    const std::vector<std::string> watched = {"a.socket", "b.service", "php8.2-fpm"};
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, watched).rows ==
+          Rows{{"a.socket", "not_found"}, {"b.service", "not_found"}, {"php8.2-fpm", "running"}});
+}
+
+TEST_CASE("protection services: a job labelled like the cap row is a job",
+          "[sync][protection][services]") {
+    const std::vector<std::string> watched = {"__truncated__", "sshd"};
+    const auto s = watched_service_rows(ServiceListOs::launchd,
+                                        "svc|__truncated__|-|0|unknown\nsvc|sshd|1|0|automatic\n",
+                                        watched);
+    CHECK(s.level == "ok");
+    CHECK(s.rows == Rows{{"__truncated__", "stopped"}, {"sshd", "running"}});
+}
+
+TEST_CASE("protection services: an answer that cannot be trusted carries no rows",
+          "[sync][protection][services]") {
+    const auto read = [](ServiceListOs os, const std::string& text) {
+        const auto s = watched_service_rows(os, text, kWatched);
+        CHECK(s.rows.empty());
+        return s.level + "|" + s.reason;
+    };
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0|automatic\nsvc|__truncated__|-|900|-\n") ==
+          "constrained|agent:truncated");
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0\n") == "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0|automatic|x\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::windows, "svc|sshd|OpenSSH|running\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::systemd, "svc|sshd.service|running\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::systemd, "") == "unavailable|agent:empty_list");
+    CHECK(read(ServiceListOs::windows, "error|unsupported platform\n") ==
+          "unavailable|agent:empty_list");
+
+    const auto none = watched_service_rows(ServiceListOs::systemd, "", {});
+    CHECK(none.level == "ok");
+    CHECK(none.rows.empty());
+}
+
 // ── the report blob ─────────────────────────────────────────────────────────
 
 namespace {
@@ -697,39 +867,66 @@ ProtectionSection status_section(std::string level, std::string reason) {
     return s;
 }
 // The report whose bytes the server's parser test pins: tests/unit/server/test_protection_ingestion.cpp.
-constexpr std::string_view kPinnedBlob =
-    "cfg\x1f" "schema\x1f" "1\x1e"
-    "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-    "av_product\x1f" "Acme Guard\x1f" "active\x1e"
-    "av_product\x1f" "Zed AV\x1f" "inactive\x1e"
-    "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
-    "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
-    "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
+constexpr std::string_view kPinnedBlob = "cfg\x1f"
+                                         "schema\x1f"
+                                         "2\x1e"
+                                         "st\x1f"
+                                         "av_product\x1f"
+                                         "ok\x1f"
+                                         "-\x1e"
+                                         "av_product\x1f"
+                                         "Acme Guard\x1f"
+                                         "active\x1e"
+                                         "av_product\x1f"
+                                         "Zed AV\x1f"
+                                         "inactive\x1e"
+                                         "st\x1f"
+                                         "av_status\x1f"
+                                         "ok\x1f"
+                                         "-\x1e"
+                                         "av_status\x1f"
+                                         "enabled\x1f"
+                                         "2026-12-01\x1e"
+                                         "st\x1f"
+                                         "encryption\x1f"
+                                         "constrained\x1f"
+                                         "host:limited\x1e"
+                                         "st\x1f"
+                                         "service\x1f"
+                                         "ok\x1f"
+                                         "-\x1e"
+                                         "service\x1f"
+                                         "Spooler\x1f"
+                                         "not_found\x1e"
+                                         "service\x1f"
+                                         "sshd\x1f"
+                                         "running\x1e";
 } // namespace
 
 TEST_CASE("protection blob: the pinned byte literal", "[sync][protection][blob]") {
-    const std::array<ProtectionSection, 3> sections = {
+    const std::array<ProtectionSection, 4> sections = {
         ok_section({{"Zed AV", "inactive"}, {"Acme Guard", "active"}}),
-        ok_section({{"enabled", "2026-12-01"}}),
-        status_section("constrained", "host:limited")};
+        ok_section({{"enabled", "2026-12-01"}}), status_section("constrained", "host:limited"),
+        ok_section({{"sshd", "running"}, {"Spooler", "not_found"}})};
     CHECK(render_protection_blob(sections) == kPinnedBlob);
 }
 
 TEST_CASE("protection blob: row order does not move the bytes", "[sync][protection][blob]") {
-    const std::array<ProtectionSection, 3> a = {
+    const std::array<ProtectionSection, 4> a = {
         ok_section({{"B", "active"}, {"A", "active"}, {"C", "unknown"}}), ok_section({}),
-        ok_section({{"D:", "encrypted", "aes"}, {"C:", "not_encrypted", "aes"}})};
-    const std::array<ProtectionSection, 3> b = {
+        ok_section({{"D:", "encrypted", "aes"}, {"C:", "not_encrypted", "aes"}}), ok_section({})};
+    const std::array<ProtectionSection, 4> b = {
         ok_section({{"C", "unknown"}, {"A", "active"}, {"B", "active"}}), ok_section({}),
-        ok_section({{"C:", "not_encrypted", "aes"}, {"D:", "encrypted", "aes"}})};
+        ok_section({{"C:", "not_encrypted", "aes"}, {"D:", "encrypted", "aes"}}), ok_section({})};
     CHECK(render_protection_blob(a) == render_protection_blob(b));
 }
 
 TEST_CASE("protection blob: a status-only section carries no rows", "[sync][protection][blob]") {
     ProtectionSection s = status_section("unavailable", "agent:rows_dropped=2");
     s.rows = {{"A", "active"}}; // never reachable from the parser; the renderer still sends none
-    const std::array<ProtectionSection, 3> sections = {s, status_section("disabled", "switched_off"),
-                                                       status_section("unsupported", "")};
+    const std::array<ProtectionSection, 4> sections = {
+        s, status_section("disabled", "switched_off"), status_section("unsupported", ""),
+        status_section("unsupported", "")};
     const std::string blob = render_protection_blob(sections);
     CHECK(blob.find("av_product\x1f" "A") == std::string::npos);
     CHECK(blob.find("st\x1f" "av_product\x1f" "unavailable\x1f" "agent:rows_dropped=2\x1e") !=
@@ -740,9 +937,9 @@ TEST_CASE("protection blob: a status-only section carries no rows", "[sync][prot
 TEST_CASE("protection blob: a reason outside the grammar is written inside it",
           "[sync][protection][blob]") {
     const std::string raw = std::string("a\x1f" "b\x1e" "c|d e\n\x01") + std::string(80, 'x');
-    const std::array<ProtectionSection, 3> sections = {
+    const std::array<ProtectionSection, 4> sections = {
         status_section("unavailable", raw), status_section("unavailable", ""),
-        status_section("unavailable", "")};
+        status_section("unavailable", ""), status_section("unavailable", "")};
     const std::string blob = render_protection_blob(sections);
     const std::string head = "st\x1f" "av_product\x1f" "unavailable\x1f";
     const auto at = blob.find(head);
@@ -761,8 +958,12 @@ TEST_CASE("protection blob: the worst case stays under the cap", "[sync][protect
     for (int i = 0; i < 64; ++i)
         volumes.push_back({std::string(63, 'v') + static_cast<char>('a' + i % 26), "not_encrypted",
                            std::string(32, 'm')});
-    const std::array<ProtectionSection, 3> sections = {
-        ok_section(products), ok_section({{"unknown", "2026-12-01"}}), ok_section(volumes)};
+    Rows services;
+    for (std::size_t i = 0; i < kProtectionMaxWatchedServices; ++i)
+        services.push_back({std::string(95, 's') + static_cast<char>('a' + i), "not_found"});
+    const std::array<ProtectionSection, 4> sections = {ok_section(products),
+                                                       ok_section({{"unknown", "2026-12-01"}}),
+                                                       ok_section(volumes), ok_section(services)};
     const std::string blob = render_protection_blob(sections);
     CHECK(blob.size() <= kProtectionWorstCaseBlobBytes);
     CHECK(blob.size() * 10 <= kProtectionMaxBlobBytes * 8);
@@ -779,12 +980,16 @@ struct Scripted {
     int rc{0};
     std::string provenance;
 };
-std::map<std::string, Scripted> g_pa[2]; // 0 antivirus, 1 bitlocker, by action
+std::map<std::string, Scripted> g_pa[3]; // 0 antivirus, 1 bitlocker, 2 services, by action
 std::vector<std::string> g_pa_dispatched;
+std::vector<std::string> g_pa_params; // `<action> <key>=<value>`, for every parameter passed
 
 template <int I>
-int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, std::size_t) {
+int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+               std::size_t count) {
     g_pa_dispatched.emplace_back(action);
+    for (std::size_t i = 0; i < count; ++i)
+        g_pa_params.push_back(std::string(action) + ' ' + params[i].key + '=' + params[i].value);
     const auto it = g_pa[I].find(action);
     if (it == g_pa[I].end())
         return 1;
@@ -796,21 +1001,34 @@ int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, st
 
 const char* const kAvActions[] = {"products", "status", nullptr};
 const char* const kBlActions[] = {"state", nullptr};
+const char* const kSvcActions[] = {"list", nullptr};
 #define YUZU_PA_FAKE(var, plugin_name, actions, idx)                                           \
     const YuzuPluginDescriptor var = {YUZU_PLUGIN_ABI_VERSION, plugin_name, "1.0.0",          \
                                       "test fake",             actions,     nullptr,           \
                                       nullptr,                 pa_execute<idx>, nullptr}
 YUZU_PA_FAKE(kFakeAv, "antivirus", kAvActions, 0);
 YUZU_PA_FAKE(kFakeBl, "bitlocker", kBlActions, 1);
+YUZU_PA_FAKE(kFakeSvc, "services", kSvcActions, 2);
 #undef YUZU_PA_FAKE
 
 void reset_protection_fakes() {
     g_pa[0].clear();
     g_pa[1].clear();
+    g_pa[2].clear();
     g_pa_dispatched.clear();
+    g_pa_params.clear();
     g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|active\n"};
     g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
     g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|xts_aes_128\n"};
+    // sshd running, in this host's `services.list` format.
+#if defined(_WIN32)
+    const char* list = "svc|sshd|OpenSSH SSH Server|running|automatic\n";
+#elif defined(__APPLE__)
+    const char* list = "svc|sshd|412|0|automatic\n";
+#else
+    const char* list = "svc|sshd.service|running|OpenSSH server daemon\n";
+#endif
+    g_pa[2]["list"] = {list};
 }
 
 // A scripted bounded call: every limit it was handed, and a fixed outcome per call number.
@@ -833,8 +1051,11 @@ struct Rig {
     std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>();
     std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>();
     Calls calls;
-    yuzu::agent::SyncSource source(ProtectionPlugins p = {&kFakeAv, &kFakeBl}) {
-        return make_protection_source(p, workers, enabled, calls.runner());
+    // The applied watch list; nullopt while no settings document is applied.
+    std::optional<std::vector<std::string>> watched = std::vector<std::string>{};
+    yuzu::agent::SyncSource source(ProtectionPlugins p = {&kFakeAv, &kFakeBl, &kFakeSvc}) {
+        return make_protection_source(
+            p, workers, enabled, [this] { return watched; }, calls.runner());
     }
 };
 bool dispatched(const char* action) {
@@ -851,14 +1072,35 @@ TEST_CASE("protection collect: rows from all three actions reach the blob",
     Rig rig;
     const auto got = rig.source().collect();
     REQUIRE(got.has_value());
-    CHECK(got->first ==
-          "cfg\x1f" "schema\x1f" "1\x1e"
-          "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
-          "av_product\x1f" "Acme Guard\x1f" "active\x1e"
-          "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
-          "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
-          "st\x1f" "encryption\x1f" "ok\x1f" "-\x1e"
-          "encryption\x1f" "C:\x1f" "encrypted\x1f" "xts_aes_128\x1e");
+    CHECK(got->first == "cfg\x1f"
+                        "schema\x1f"
+                        "2\x1e"
+                        "st\x1f"
+                        "av_product\x1f"
+                        "ok\x1f"
+                        "-\x1e"
+                        "av_product\x1f"
+                        "Acme Guard\x1f"
+                        "active\x1e"
+                        "st\x1f"
+                        "av_status\x1f"
+                        "ok\x1f"
+                        "-\x1e"
+                        "av_status\x1f"
+                        "enabled\x1f"
+                        "2026-12-01\x1e"
+                        "st\x1f"
+                        "encryption\x1f"
+                        "ok\x1f"
+                        "-\x1e"
+                        "encryption\x1f"
+                        "C:\x1f"
+                        "encrypted\x1f"
+                        "xts_aes_128\x1e"
+                        "st\x1f"
+                        "service\x1f"
+                        "ok\x1f"
+                        "-\x1e");
     CHECK(got->second == yuzu::agent::sha256_hex(got->first));
     CHECK(rig.workers->outstanding() == 0);
 }
@@ -953,7 +1195,98 @@ TEST_CASE("protection collect: a plugin that answers outside the schema gives a 
     CHECK(got->first.find("encryption\x1f" "C:") == std::string::npos);
 }
 
-// ── a call that does not answer skips the cycle ─────────────────────────────
+TEST_CASE("protection collect: an empty watch list is ok with no rows and reads nothing",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.ends_with("st\x1f"
+                               "service\x1f"
+                               "ok\x1f"
+                               "-\x1e"));
+    CHECK_FALSE(dispatched("list"));
+}
+
+TEST_CASE("protection collect: with no settings applied the service section keeps the stored rows",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.watched = std::nullopt;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.ends_with("st\x1f"
+                               "service\x1f"
+                               "unavailable\x1f"
+                               "agent:awaiting_settings\x1e"));
+    CHECK_FALSE(dispatched("list"));
+    // The other three sections are sent with their rows.
+    CHECK(got->first.find("av_product\x1f"
+                          "Acme Guard\x1f") != std::string::npos);
+    CHECK(got->first.find("av_status\x1f"
+                          "enabled\x1f") != std::string::npos);
+    CHECK(got->first.find("encryption\x1f"
+                          "C:\x1f") != std::string::npos);
+    CHECK(rig.calls.limits.size() == 3);
+}
+
+TEST_CASE("protection collect: each watched service gets exactly one row",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.watched = {"Spooler", "sshd"};
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.ends_with("st\x1f"
+                               "service\x1f"
+                               "ok\x1f"
+                               "-\x1e"
+                               "service\x1f"
+                               "Spooler\x1f"
+                               "not_found\x1e"
+                               "service\x1f"
+                               "sshd\x1f"
+                               "running\x1e"));
+    CHECK(rig.calls.limits.size() == 4);
+    for (const auto limit : rig.calls.limits)
+        CHECK(limit == kProtectionActionLimit);
+    // `services.list` alone takes a parameter: the watched names.
+    CHECK(g_pa_params == std::vector<std::string>{"list resolve=Spooler,sshd"});
+}
+
+TEST_CASE("protection collect: a service read that cannot answer is status-only",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.watched = {"sshd"};
+    const auto tail = [&rig](ProtectionPlugins p = {&kFakeAv, &kFakeBl, &kFakeSvc}) {
+        const auto got = rig.source(p).collect();
+        REQUIRE(got.has_value());
+        return got->first.substr(got->first.find("st\x1f"
+                                                 "service\x1f"));
+    };
+    const auto status = [](const std::string& level, const std::string& reason) {
+        return "st\x1f"
+               "service\x1f" +
+               level + "\x1f" + reason + "\x1e";
+    };
+    CHECK(tail({&kFakeAv, &kFakeBl, nullptr}) == status("unavailable", "agent:plugin_not_loaded"));
+    rig.enabled->set({{"services", false}});
+    CHECK(tail() == status("disabled", "switched_off"));
+    CHECK_FALSE(dispatched("list"));
+    rig.enabled->set({});
+    g_pa[2]["list"].rc = 1;
+    CHECK(tail() == status("unavailable", "agent:rc=1"));
+    g_pa[2]["list"].rc = 0;
+    // Rows the plugin did not declare complete are never read, so no name reads not_found.
+    g_pa[2]["list"].status = YUZU_RESULT_STATUS_UNDECLARED;
+    g_pa[2]["list"].completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    CHECK(tail() == status("unavailable", "agent:result_undeclared"));
+    g_pa[2]["list"].text = std::string(LocalDispatcher::kCaptureMaxBytes + 1, 'x');
+    CHECK(tail() == status("constrained", "agent:truncated"));
+}
+
+// ── a call that does not answer ─────────────────────────────
 
 TEST_CASE("protection collect: an unanswered call skips the cycle and names the call",
           "[sync][protection][skip]") {
@@ -968,6 +1301,7 @@ TEST_CASE("protection collect: an unanswered call skips the cycle and names the 
         CAPTURE(c.call);
         reset_protection_fakes();
         Rig rig;
+        rig.watched = {"sshd"};
         rig.calls.outcome[c.call] = c.status;
         auto src = rig.source();
         CHECK_FALSE(src.collect().has_value());
@@ -1074,6 +1408,62 @@ TEST_CASE("protection collect: a runner failure token skips the cycle or sends, 
     }
 }
 
+TEST_CASE("protection collect: an unanswered service read marks only its own section",
+          "[sync][protection][skip]") {
+    // The three sections with their rows, then the service section as a status with none.
+    const std::string expected = "cfg\x1f"
+                                 "schema\x1f"
+                                 "2\x1e"
+                                 "st\x1f"
+                                 "av_product\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "av_product\x1f"
+                                 "Acme Guard\x1f"
+                                 "active\x1e"
+                                 "st\x1f"
+                                 "av_status\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "av_status\x1f"
+                                 "enabled\x1f"
+                                 "2026-12-01\x1e"
+                                 "st\x1f"
+                                 "encryption\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "encryption\x1f"
+                                 "C:\x1f"
+                                 "encrypted\x1f"
+                                 "xts_aes_128\x1e"
+                                 "st\x1f"
+                                 "service\x1f"
+                                 "unavailable\x1f"
+                                 "agent:no_answer\x1e";
+    for (const char* how : {"timed_out", "rejected", "busy", "bounded"}) {
+        CAPTURE(how);
+        reset_protection_fakes();
+        Rig rig;
+        rig.watched = {"sshd"};
+        const std::string_view cause{how};
+        if (cause == "timed_out")
+            rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+        else if (cause == "rejected")
+            rig.calls.outcome[4] = BoundedCallStatus::Rejected;
+        else if (cause == "bounded")
+            g_pa[2]["list"] = {"", YUZU_RESULT_STATUS_CONSTRAINED,
+                               YUZU_RESULT_COMPLETENESS_PARTIAL, 1, "subprocess_runner:deadline"};
+        auto held = cause == "busy" ? CollectorWorkers::admit(rig.workers, "services")
+                                    : decltype(CollectorWorkers::admit(rig.workers, "services")){};
+        auto src = rig.source();
+        const auto got = src.collect();
+        REQUIRE(got.has_value());
+        CHECK(got->first == expected);
+        CHECK(got->second == yuzu::agent::sha256_hex(expected));
+        CHECK(src.skip_reason().empty());
+    }
+}
+
 TEST_CASE("protection collect: the teardown barrier waits for a parked protection worker",
           "[sync][protection][skip]") {
     reset_protection_fakes();
@@ -1102,7 +1492,7 @@ struct SchedRig {
     std::map<std::string, std::string> kv;
     std::unique_ptr<SyncScheduler> sched;
 
-    explicit SchedRig(ProtectionPlugins plugins = {&kFakeAv, &kFakeBl}) {
+    explicit SchedRig(ProtectionPlugins plugins = {&kFakeAv, &kFakeBl, &kFakeSvc}) {
         reset_protection_fakes();
         sched = std::make_unique<SyncScheduler>(
             "agent-1",

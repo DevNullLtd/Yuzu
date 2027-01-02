@@ -17,6 +17,18 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What this build does.** `inspect` is an action of the `processes` plugin and reads one facet of one process. A dispatch may name one device, a group or every device, and a pid is per device, so each device reads whichever process holds that pid there. Its definition id is `crossplatform.process_introspect.inspect`. It runs on `Inventory:Read` with no approval and is on by default; `PUT /api/v1/plugin-config/processes/kill-switch?action=inspect` with `{"enabled":false}` turns it off. Its stored rows are ordinary rows: a caller with `Response:Read` over the device reads them, and `Forensics:Read` is not asked. With RBAC off, the default, every signed-in user reads them; to limit who reads them, turn RBAC on and give `Response:Read` to those people alone. A read of these rows writes no `response.forensics.read` audit row. Status tokens read `<os>:processes:inspect:<...>`, except the three request-validation tokens `processes:inspect:invalid_pid`, `processes:inspect:invalid_facet` and `processes:inspect:invalid_start_time` and the leg-exception token `<os>:leg:exception`. A process read that does not complete (`deadline_exceeded`, `abandoned_call_pending`, `call_in_progress`) answers `CONSTRAINED`. A result-set column matcher reads `limit` and `sched` rows only. No plugin is named `process_introspect`.
 
+## ⚠️ Breaking: a collection settings write requires `watched_services`, and the `protection` source reports the services it lists
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+- **In short.** Affected: every caller of the settings `PUT` and of the MCP tool `set_software_collection_settings`. To do: send `watched_services` in each write, `[]` to list none. A body without the field is refused: the `PUT` answers `400`, the MCP tool an invalid-params error (`-32602`).
+- **What this build does.** A management group's collection settings document takes `watched_services`, up to 16 service names. The daily `protection` report then holds, for each name, `running`, `stopped` or `not_found`. On Linux a name is a unit's own name or an alias of it. The agent sends a row only for a listed name, and with no name listed the `services` plugin is not called.
+- **Settings answers.** The REST routes and MCP tools for collection settings return `watched_services` in a document and in the effective settings, as `[]` when nothing is listed.
+- **`services.list` and `services.running`, for every caller.** A clean answer declares its result OK and complete. A failed Windows enumeration, a non-zero `systemctl` or `launchctl` exit, or a damaged `list-units`, `show` or `launchctl` row returns `1`. A Linux unit that is not found and inactive is not listed. A `|`, carriage return or line feed in a Windows service name or display name is written as `?`. On Linux `services.list` takes a `resolve` parameter (service names joined by `,`): it runs one more `systemctl show` read and adds one `alias|<name>|<unit>` row for each other name of a unit asked about, plus one `svc|` row for each installed unit asked about that the list does not print, and a failed or incomplete read returns `1`. On Windows `resolve` adds a `svc|` row for each named service the enumeration leaves out, and one it cannot read returns `1`; on macOS it lists a named label that adds only a space, `:` or `$` to the label characters.
+- **Opting out.** Leave the list empty, or switch the `services` plugin off with its kill switch.
+- **Reading the result.** The states are stored in `protection_store`; no route, tool or page reads them yet.
+- **Watching services.** See [Protection state](daily-sync.md#protection-state-protection).
+
 ## Behaviour change: agents keep sent Guardian reports until the gateway acknowledges them (#11101)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -678,7 +690,7 @@ The server now runs two extra background threads, on the leader only: the outbou
   a repeat of a caller key first used under another digest answers `key_conflict` until at least
   210 days after the first request ended: check what the first request did before using a new key, or the
   vendor can get a second record. A queued request is sent only if its pack's digest matches the one it
-  was made against. The server accepts packs that state registry version 6 or 7. The shipped
+  was made against. The server accepts packs that state registry version 6, 7 or 8. The shipped
   ServiceNow pack states registry version 6, which is part of its digest: see
   [the ServiceNow pack](../outbound-servicenow-pack.md).
 

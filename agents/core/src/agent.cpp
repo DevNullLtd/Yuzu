@@ -3059,7 +3059,8 @@ public:
                     // state, read-only over Echo's usage_daily fold).
                     const YuzuPluginDescriptor* app_usage_descriptor = nullptr;
                     // The protection source's backing plugins (antivirus products and status,
-                    // bitlocker state). Either may be absent: its sections then read not loaded.
+                    // bitlocker state, services list). Any may be absent: its sections then read
+                    // not loaded.
                     ProtectionPlugins protection_plugins;
                     for (const auto& handle : plugins_) {
                         const std::string_view pname{handle.descriptor()->name};
@@ -3089,6 +3090,8 @@ public:
                             protection_plugins.antivirus = handle.descriptor();
                         else if (pname == "bitlocker")
                             protection_plugins.bitlocker = handle.descriptor();
+                        else if (pname == "services")
+                            protection_plugins.services = handle.descriptor();
                         else if (pname == "mgmt_posture")
                             ci_posture.mgmt_posture = handle.descriptor();
                         else if (pname == "virtualization")
@@ -3236,10 +3239,20 @@ public:
                         // exists to deprioritize.
                         scheduler.add_source(make_app_usage_source(app_usage_descriptor));
                         // Endpoint protection and disk encryption state: the antivirus and
-                        // bitlocker plugins' schema answers, read on the shared collector workers
-                        // and gated by the same fleet switches as the plugins themselves.
-                        scheduler.add_source(make_protection_source(
-                            protection_plugins, collector_workers_, collector_enabled_));
+                        // bitlocker plugins' schema answers, and the watched services' state from
+                        // the services list, read on the shared collector workers and gated by the
+                        // same fleet switches as the plugins themselves. The watch list is the
+                        // applied fleet settings', read on the sync thread at each collect.
+                        const auto watched_services =
+                            [this]() -> std::optional<std::vector<std::string>> {
+                            std::lock_guard<std::mutex> lk(settings_mu_);
+                            if (!applied_settings_)
+                                return std::nullopt; // no document applied: the list is unknown
+                            return applied_settings_->watched_services;
+                        };
+                        scheduler.add_source(
+                            make_protection_source(protection_plugins, collector_workers_,
+                                                   collector_enabled_, watched_services));
                         // Registers LAST (round-3 item 4 / sync-speed fix): SyncScheduler's
                         // per-forced-source immediate-RPC pass (tick()) processes forced
                         // indices in ascending registration order, so when the header's

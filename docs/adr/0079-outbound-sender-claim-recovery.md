@@ -108,7 +108,10 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     reference or body could not be read (`delivered_reference_unknown`, flagged in the audit row),
     end `delivered`. The exception is a definition whose rules for that status have conditions on the
     body: a complete success answer whose body or conditions cannot be read, or that such a rule calls
-    ambiguous, is ambiguous and waits as every ambiguous answer does. A definite refusal ends `dead`;
+    ambiguous, is ambiguous and waits as every ambiguous answer does. A definition with a `job` is a
+    second exception: it never ends `delivered` on an assumed effect (a redirect, a cut-off success, an
+    answer that no rule matched, a reference that could not be read), and an answer that says a job was
+    started waits for an operator as every ambiguous answer does. A definite refusal ends `dead`;
     a refused credential (401) waits 15 minutes in
     `retry_wait` and holds the connection for the same time (a rotated credential is an operator's
     fix, and ending the request `dead` would burn every request queued behind one bad credential;

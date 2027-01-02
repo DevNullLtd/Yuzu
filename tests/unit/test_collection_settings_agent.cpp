@@ -134,6 +134,57 @@ TEST_CASE("settings: a window, a time zone and an unknown collector are all read
     CHECK(r->plugins.contains("zzz_future")); // kept, otherwise ignored
 }
 
+TEST_CASE("settings: watched services are read from the lines after the plugin lines",
+          "[collection_settings]") {
+    // The same bytes and SHA-256 the server's canonical text test pins
+    // (tests/unit/server/test_collection_settings_resolve.cpp).
+    const std::string doc =
+        "v1\ninterval=86400\nwindow=60-300\ntz=\n"
+        "plugin.installed_apps=1\nplugin.middleware=1\nplugin.msi_packages=1\n"
+        "plugin.pkg_inventory=1\nplugin.runtimes=1\nplugin.windows_optional_features=1\n"
+        "watch.service=Spooler\nwatch.service=sshd\n";
+    const std::string version = "9099002109a1102c1b1d87151eaa2a6598e4381909bdc0c0204dbd5b54448c29";
+    const auto r = parse_settings_command(Params{{"version", version}, {"document", doc}});
+    REQUIRE(r.has_value());
+    CHECK(r->watched_services == std::vector<std::string>{"Spooler", "sshd"});
+    CHECK(parse_settings_command(Params{{"version", kVersionA}, {"document", kDocA}})
+              ->watched_services.empty());
+}
+
+TEST_CASE("settings: a bad watch list refuses the whole document", "[collection_settings]") {
+    const auto with = [](const std::string& tail) {
+        return refusal(self_consistent(kDocA + tail));
+    };
+    CHECK(contains(with("watch.service=b\nwatch.service=a\n"), "out of order"));
+    CHECK(contains(with("watch.service=a\nwatch.service=a\n"), "repeats"));
+    CHECK(contains(with("watch.service=" + std::string(97, 'n') + "\n"), "invalid service name"));
+    CHECK(contains(with("watch.service=a|b\n"), "invalid service name"));
+    CHECK(contains(with("watch.service=\n"), "invalid service name"));
+    CHECK(contains(with("watch.service=a\nplugin.zzz=1\n"), "is not a watch.service="));
+    const auto lines = [](int n) {
+        std::string out;
+        for (int i = 0; i < n; ++i)
+            out += std::string("watch.service=") + static_cast<char>('a' + i) + "\n";
+        return out;
+    };
+    CHECK(parse_settings_command(self_consistent(kDocA + lines(16))).has_value());
+    CHECK(contains(with(lines(17)), "more than 16"));
+}
+
+TEST_CASE("settings: the largest document the server can send fits the size cap",
+          "[collection_settings]") {
+    std::string doc = "v1\ninterval=604800\nwindow=none\ntz=" + std::string(64, 'z') + "\n";
+    for (const char* name :
+         {"antivirus", "bitlocker", "components", "components_java", "components_native",
+          "components_node", "components_python", "installed_apps", "middleware", "msi_packages",
+          "pkg_inventory", "runtimes", "services", "windows_optional_features"})
+        doc += std::string("plugin.") + name + "=0\n";
+    for (int i = 0; i < 16; ++i)
+        doc += "watch.service=" + std::string(95, 'n') + static_cast<char>('a' + i) + "\n";
+    CHECK(doc.size() <= kSettingsDocumentMaxBytes);
+    CHECK(parse_settings_command(self_consistent(doc)).has_value());
+}
+
 TEST_CASE("settings: every refusal has its own reason", "[collection_settings]") {
     SECTION("a missing parameter") {
         const std::string a = refusal(Params{{"document", kDocA}});
