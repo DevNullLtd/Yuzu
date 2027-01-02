@@ -31,8 +31,8 @@ state, `imprint.status` (section 7.2); both read the store and start no walk. On
 tag on each NTFS file it hashes, and on macOS on each regular file on APFS, and uses a tag as a lead when it
 rebuilds (section 4, "The tag"); on Linux it writes none.
 
-**Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
-notifications.
+On Windows the index also follows each NTFS volume's change journal between passes (section 4, "Change
+notifications"). **Proposed (ADR-3019 D1 and D6, not built):** change notification on macOS and Linux.
 
 | It is | It is not |
 |---|---|
@@ -68,27 +68,28 @@ A **copied data directory carries the settings and the index with it**: copying 
 device brings that device's switch, budget and floor along.
 
 An open that fails for a reason other than corruption (the file is busy, the disk errors, a permission is
-refused, the schema version is not 3) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
+refused, the schema version is not 4) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
 and nothing is moved or recreated. A file that fails SQLite's integrity check, or is not a database, is set
 aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built.
 
-A store whose schema version is not 3 is refused as above and is never converted or moved aside: delete
+A store whose schema version is not 4 is refused as above and is never converted or moved aside: delete
 `imprint.db` to start from an empty index.
 
 ## 3. The store
 
 The tables below are this build's design, not text of the ADR (the ADR names the four kinds of record in
-prose and gives no schema). The schema version is 3.
+prose and gives no schema). The schema version is 4.
 
 | Table | Holds |
 |---|---|
 | `config` | the schema version and the five settings |
-| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position, the last pass that ended clean (the coverage generation) and when the last pass ended |
+| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position (on Windows the journal's id and the next record to read), the last pass that ended clean (the coverage generation) and when the last pass ended |
 | `dirs` | one row per directory that holds or held entries, so a subtree can be evicted whole and named in coverage, and a mark on the top of a subtree whose removal is under way |
 | `files` | one row per file content stream: a 16-byte file id, the incarnation, size, times, the SHA-256 and its state, and, on a file waiting for a hash, the digest its tag leads to |
 | `paths` | one row per name of a file, so a hard-linked file has several |
 | `coverage` | one row per scope, kind and reason not covered (excluded, evicted, unadmitted, gap or failed), with the pass that wrote it: 0 for a row the settings or the plan wrote |
 | `baseline_progress` | one row per volume being indexed: whether its walk is under way, the position it resumes from, the exclusion list it was planned under, the pass it belongs to (1 is the baseline) and how many slices of that pass moved nothing |
+| `held_names` | the names a change batch's listings lack, held until every listing of the batch is stored (section 4) |
 
 A volume is in one of six states (ADR-3019 D6): `building`, `current`, `reconciling`, `capped`,
 `unsupported` or `detached`. `partial` is never a volume state: it is a verdict on an answer. A file id of
@@ -170,7 +171,7 @@ nor the digests.
   view of cloud files that shows a placeholder as one before it opens anything, and a worker that could not be
   given it reads nothing and answers `unsupported`.
 - **Retries.** A pass that ends with files still pending (a timeout, a file another process holds open, a
-  file that changed) is not begun again for an hour, unless a slice has stored entries since.
+  file that changed) is not begun again for an hour, unless a walk slice or a directory the change journal names has found entries since that pass began; it then begins at the next tick.
 
 **Pace.** The baseline yields to the device. Before a step lists anything it reads the device's load, and a
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
@@ -189,7 +190,8 @@ overtook is refused.
 
 **Reconciliation.** A volume whose pass has ended is walked again once a day: when 24 hours have passed
 since the pass ended (`kReconcileIntervalSeconds`, a choice of this build, not ADR text), or at once when the
-clock reads behind that time. The wall clock only schedules a pass. What is current is decided by counters the
+clock reads behind that time. Lost change records (below) also start a pass, at most one a volume an hour. The wall
+clock only schedules a pass. What is current is decided by counters the
 store holds (below). A pass is the same walk as the baseline, started again at the volume's root as pass N+1.
 It takes the same slices, is fenced on the same settings, makes room under the same budget and resumes at its
 last commit after a stop. Each entry a listing returns is judged against the stored row by the evidence
@@ -201,17 +203,59 @@ below:
 - a stored name that a completed directory range does not hold is removed with the file it leaves without a
   name, and a stored child directory it does not hold is marked for removal. At most 500 names go in one
   slice. A directory that lost more is cleared one batch a slice: the slice keeps the removals and nothing
-  else, and the next slice lists the same range again;
+  else, and the next slice lists the same range again (a change listing holds its removals, below);
 - a subtree marked for removal (by a pass, by an exclusion change or by a replaced volume) is removed one
   batch of at most 500 names a step, before any volume is walked again. A volume that holds a marked
   directory is not walked and cannot read `current` until the last mark is gone. The mark is stored with the
   fact that caused it in one transaction, so a stop between batches resumes the removal.
 
 A walk that stalls (its position would not move) ends its pass with a gap row, and the gap keeps the volume
-from reading `current`. A pass keeps its own coverage rows, stamped with its number. Counts add within a pass and are replaced across
-passes, and a pass that is begun again drops the rows it wrote. When a pass reaches its end, the walk rows
+from reading `current`. A pass keeps its own coverage rows, stamped with its number. A directory's counts add across the pages
+of one listing and are replaced when the directory is listed again from its start, by a pass or by a change batch;
+a pass that is begun again drops the rows it wrote. When a pass reaches its end, the walk rows
 and the budget's `evicted` and `unadmitted` rows of every earlier pass are retired; a row the settings or
 the plan wrote (pass 0) stands until the change that disproves it.
+
+**Change notifications (Windows).** For a fixed NTFS volume whose journal the agent can read, the index also
+follows the change journal between passes, so a change is listed without waiting for the next pass. macOS and
+Linux capture no notifications.
+
+- **Capture.** The journal's position is read before the volume is walked, when the volume is first seen and
+  again as each pass begins, and is stored in that transaction, so a change made during a walk is read after
+  it. A capture that fails as a reconcile pass begins leaves the stored position; one that fails as a walk
+  begins again from the volume's root stores none.
+- **A record is a lead.** The directory it names is listed again through the one walker (a directory that was
+  created or renamed into place with everything under it), under the same exclusions, budget, fence and pace as
+  a pass, and its entries are judged by the evidence below. A record that changes only extended attributes (the
+  tag Imprint writes among them), or that lies under Imprint's own store or an excluded directory, lists
+  nothing; an excluded name is dropped in memory and is never stored or logged.
+- **Removed names.** A name a change listing lacks is held in `held_names`, not removed, until every listing of
+  the batch is stored: a file moved between two directories of the batch is stored at its new path before its old
+  name goes, so it keeps its row and digest. The held names are then removed at most 500 a write, and the
+  position goes with the write that removes the last. A stop or a restart part way leaves the position, so the
+  batch is read again, the names still held are dropped and its listings find them again. A listing that starts
+  again drops the names it held, and lost records drop every one of the volume's. Dropped names go at most 500 a
+  write, and all of them go before a batch is read or the listing is listed again.
+- **Position.** The stored position moves only past records whose directories are stored and whose removed names
+  are gone. Records that ask for nothing move it at most once an hour.
+- **Lost records.** A journal that was deleted, made again or wrapped past the position, one that is being
+  deleted or is not active, a refused read, names answered from another volume, a stored position that cannot be
+  decoded (`position_unreadable`), one held for a volume that is not NTFS at a drive letter
+  (`unsupported_volume`), a full read whose first record cannot be placed, and four steps in a row that get no
+  answer or cannot move are each lost records. The volume gets a `gap` coverage row with the reason
+  `notify_gap`, its position is dropped, and a pass is started from a new position: at once when no pass is
+  walking, otherwise when the walking pass ends, and at most one a volume an hour. The volume reads `current`
+  again only after a later pass ends clean. When the store will not take the row, the step ends as a store
+  failure after the other volumes and the walk have had their turn; the volume's next turns write the row first
+  and read no journal and list nothing until it is stored. Until then `find` and `status` show the volume
+  `reconciling` with its volume-wide gap, and the `coverage` row reads `partial` with
+  `loss_unrecorded=<volumes>`. The mark is held in memory: after a restart the stored position is read again.
+- **Not available.** A volume whose journal cannot be read when its position is captured (it has none, or the
+  open of its volume device is refused) is kept by reconciliation only, and `status` says so (section 7.2).
+  Windows decides the volume-device open per volume. Measured 2026-12-30 on one Windows 11 host: a non-elevated
+  token of an administrator account (Administrators deny-only, medium integrity) was refused on the system drive
+  and admitted on a VHDX data volume; no standard user account was used. A volume whose open is refused is
+  `reconcile_only`. Imprint creates and resizes no journal and enables no privilege.
 
 **Evidence that a file is unchanged.** One decision, `judge_unchanged`, is made by the walk, for each entry
 it lists, inside the slice's transaction, and by the digest batch, for the file it is about to hash, so the
@@ -268,8 +312,8 @@ beside the default data stream are not in the index and are not a gap in it: an 
 filesystems keep them states them in one standing `not_indexed` row, and the verdict reads `complete` all the
 same when the default data streams are covered.
 
-**Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk or a plan writes seven reasons,
-each as a `coverage` row that keeps an answer partial:
+**Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk, a plan or the change journal
+reader writes eight reasons, each as a `coverage` row that keeps an answer partial:
 
 | Reason | Kind | What it says |
 |---|---|---|
@@ -280,10 +324,12 @@ each as a `coverage` row that keeps an answer partial:
 | `walk_stalled` | `gap` | A volume's walk moved nothing for three slices in a row without the agent having stopped it, so the pass ended with that volume's work timed out. It is the one gap that reads as failed work; every other gap reads as reconciling. |
 | `no_stable_file_id` | `gap` | The volume's filesystem does not give a file an id that stays the same (the FAT family, or a Windows volume that is not NTFS), so the volume reads `unsupported` and nothing is indexed on it. The row is on the volume's mount. |
 | `coverage_full` | `gap` | The volume holds as many coverage rows as it may, so a scope that would add a row is not written; this one row on the mount says that more scopes went uncovered than the table keeps. |
+| `notify_gap` | `gap` | Change records of the volume were lost ("Change notifications" above), so a pass is owed. The row is on the volume's mount. |
 
 **Volume states.** A volume's state is decided from counts the store holds, never from a clock, and is settled
 in the transaction that changes one of them: the end of a pass, the mark of a directory for removal, the
-removal of the last mark, the store admitting entries again and the end of a digest pass.
+removal of the last mark, a change batch, the write that records lost change records, the store admitting entries
+again and the end of a digest pass.
 
 | State | When |
 |---|---|
@@ -294,9 +340,10 @@ removal of the last mark, the store admitting entries again and the end of a dig
 | `unsupported` | the volume can be named and cannot be indexed |
 | `detached` | the plan listed every volume of the device and this one is not among them |
 
-A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass,
-once a day. `current` says the last pass ended with nothing left out. It does not say the index holds a name
-created after the pass listed its directory. A volume whose root answers with another identity than the one
+A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass:
+once a day, and after lost change records. `current` says the last pass ended with nothing left out. It does not say the index holds a name
+created after the pass listed its directory; on Windows a volume with a journal position lists such a name as
+its records are read (section 4, "Change notifications"). A volume whose root answers with another identity than the one
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
 batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
 
@@ -466,7 +513,10 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 **What one transaction can add.** The page ceiling covers the database file, not the log, and a
 transaction's log is bounded only by what that transaction writes. A slice of the walk is at most 400 names
 or 512 KiB, which wrote at most 14 MiB of log on a measured store of 4 million files, inside the allowance;
-an eviction or removal batch of 500 names wrote 12 MiB. A merge of coverage rows (below) is several transactions of at most 500 names, with the log folded back
+an eviction or removal batch of 500 names wrote 12 MiB. A change batch's removal write also deletes the held
+rows that name its removals, at most 500, which that figure does not include; a write that drops held names
+instead (section 4) deletes at most 500 of them and nothing else. A merge of coverage rows (below) is several
+transactions of at most 500 names, with the log folded back
 between them: the parent's row is stored first, so a merge that is cut short names more as uncovered than it
 removed, never less. Another connection that holds a read open on the store
 keeps the log from being folded back; admission reads the log, and the store reads `capped` while database
@@ -627,7 +677,7 @@ trailer.
 | `volume\|<mount>\|<fstype>\|<state>\|gen=\|reconciled=\|changed=` | One volume the index knows, at most 16 shown, then `volumes_dropped\|<n>`. |
 | `gap\|<scope>\|<reason>\|entries=<n or unknown>` | One scope the answer cannot vouch for, at most 24 shown, then `gaps_dropped\|<n>`. |
 | `not_indexed\|other_streams` | One row, after `gaps_dropped`, when any volume the index stores keeps content streams other than the default data stream. The index holds each file's default data stream and no other. It is a fact about the index, not a gap, so it never makes `coverage` partial. An `ok` answer carries it; a refused or failed answer is the trailer alone. |
-| `coverage\|<complete or partial>\|<reason>=<n>,...` | The verdict, with every reason and its count (`truncated`, `unverified` and `off=1` are the answer's own). |
+| `coverage\|<complete or partial>\|<reason>=<n>,...` | The verdict, with every reason and its count (`truncated`, `unverified`, `off=1` and `loss_unrecorded=<volumes>` are the answer's own). |
 | `find\|<ok, invalid or failed>\|<reason>\|digests=\|matches=\|unverified=\|cut=\|unnamed=\|volumes=\|gaps=\|rows=` | The trailer: last, exactly one, and the counts of the rows before it. |
 
 **Reading an answer.** An answer is whole when its trailer reads `ok` and every count in it equals the rows
@@ -669,6 +719,10 @@ approved; this build declares no continuation parameter for `find`.
 **With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
 the index: the answer has no match row and its `coverage` row reads `partial` with `off=1`.
 
+**With lost records unstored.** A volume whose lost change records the store has not taken reads `reconciling`
+with its volume-wide gap, and the `coverage` row reads `partial` with `loss_unrecorded=<volumes>` (section 4,
+"Lost records").
+
 **Work before the answer.** With no `sizes`, no `rehash` and no pending file led by a tag, the call reads the
 store and returns; it never waits for the background hashing. With `tags_enabled` on, a lookup of digests also asks
 the worker for the pending files whose tag led to one of those digests (a lead, section 4, "The tag"): the worker
@@ -708,14 +762,18 @@ runs, which is later when a tick first spends itself on budget eviction or fails
 excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap`, `not_indexed`
 and `coverage` rows of section 7.1 with the same caps, and the trailer
 `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
-An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
+An answer has at most 116 rows. One `notify|<mount>|<live or reconcile_only>` row for each volume shown says
+whether a change-journal position is stored for the volume (`live`, Windows) or the volume is current only after
+a reconcile pass (`reconcile_only`). `live` does not say the journal is being read now: the `indexing` row and
+the volume's state say that. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
 `unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
 tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
 set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). No line is logged
 for a tag read or write, on either system: these counts are the record. While the switch
-is off the `coverage` row reads `partial` with `off=1`.
+is off the `coverage` row reads `partial` with `off=1`, and while a volume's lost change records are not stored
+that volume reads `reconciling` and the row carries `loss_unrecorded=<volumes>`.
 
 # Part B. How it is built
 
@@ -739,7 +797,7 @@ flowchart LR
 | `imprint_find.hpp` | Pure: the lookup request and its parsing, the answer built from a snapshot of the store, the bounded queue that hands a lookup's work to the worker and the one deadline a lookup is held to; no log call and no filesystem call (`tests/test_imprint_source_tripwire.py`) |
 | `imprint_rows.hpp` | Pure: the row bounds, the volume, gap, coverage and trailer rows, the remainder as scopes, the status answer and the reader's check of an answer against its trailer |
 | `imprint_budget.hpp` | Pure decisions: the ceilings, the admission target, the floor, the minimum budget, the indexing state and which sibling group to coalesce |
-| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 3, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
+| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 4, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
 | `imprint_evidence.hpp` | Pure: the one decision that a file is unchanged since the index last saw it, and what it rested on |
 | `imprint_verdict.hpp` | Pure: when a pass is due, a volume's state from counted facts, and an answer's verdict with its reasons and counts |
 | `imprint_maintenance.hpp`, `imprint_maintenance.cpp` | The worker thread, the tick it runs, the wait a stop request ends, and the containment template `execute_contained` |
@@ -798,7 +856,8 @@ opened only when it can be made so. `find` and `status` answer from it; the answ
 `Forensics:Read` (every imprint catalogue row carries that tier, because the tier is per plugin), `find` needs
 `FileRetrieval:Read` and approval for anyone but an administrator, and nothing but those answers leaves the
 device. The digests of a lookup are never kept, and an answer's paths are written through the one name
-encoding. **Proposed (ADR-3019 D16, not built):** an audited search over the index.
+encoding. On Windows the change journal Imprint reads names every changed file on the volume, excluded ones
+included; an excluded name is dropped in memory and is never stored or logged. **Proposed (ADR-3019 D16, not built):** an audited search over the index.
 
 ## Routed-concern invariants
 
@@ -811,5 +870,6 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a tag is a lead and never a proof: a digest is never stored or answered from a tag, a file whose tag was set is hashed again and only that hash is recorded, and a file whose change time moved since its row was recorded is hashed again; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
 6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
-8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 245 rows (`find`) or 100 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
+8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call), holds at most 245 rows (`find`) or 116 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `find` answers from one store snapshot, and `status` reads its volume, notify, gap and coverage rows from one snapshot and then the indexing state, the store's bytes and the entry count in three further calls, so those figures can be from a later moment than the rows; they are counters about the store and no verdict is derived from them; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
 9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
+10. the Windows change journal is a lead to list a directory again, never evidence about a file; the stored position is written only in a fenced transaction: taken before a walk's first listing, or moved past records once every listing they call for is stored in that transaction or an earlier one and the names those listings lack are removed (an extended-attribute change, and a change under an excluded or too-deep scope, calls for none); lost records are a `notify_gap` coverage row, a dropped position and a pass, and while the store will not take that row the volume reads `reconciling` in answers, with `loss_unrecorded`, and is neither read nor listed; an excluded name is dropped in memory, never stored or logged; no journal is created or resized and no privilege is enabled, so an agent that cannot open the volume device reconciles only (`dispose_notify`, `ImprintDb::apply_enumeration`, `ImprintDb::record_notify_gap`, `show_unrecorded_loss`)

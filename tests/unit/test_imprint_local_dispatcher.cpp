@@ -1044,6 +1044,7 @@ TEST_CASE("imprint plugin: status answers the state, the store and the volumes w
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("tags|key|", 0) == 0; }) == 1);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("volume|", 0) == 0; }) >= 1);
+    CHECK(std::ranges::count(rows, "notify|vol/status|reconcile_only") == 1); // no position is stored for it
     CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("status|", 0) == 0; }) == 1);
     CHECK(rows.back().rfind("status|ok|-|volumes=", 0) == 0);
     CHECK(rows.back().ends_with("|rows=" + std::to_string(rows.size() - 1)));

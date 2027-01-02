@@ -6,7 +6,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       in their unsuffixed, A, W and Ex spellings, every WLAN service call: Wlan[A-Z]*, the Windows Update Agent history
       reads QueryHistory and GetTotalHistoryCount, and GetComputerObjectName and
       DsGetSiteName in their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
-      no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
+      no spelling at all of the five NTFS-only control codes the NTFS reads use or could use and of the
       volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp or of agents/core/src/
@@ -198,6 +198,7 @@ BANNED = (
     "GetComputerObjectName[AW]?", "DsGetSiteName[AW]?",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
+                "FSCTL_READ_USN_JOURNAL", "FSCTL_READ_UNPRIVILEGED_USN_JOURNAL",
                 "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
@@ -218,6 +219,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the descriptor hash and of its digest-cache token: the processes plugin's `open_files`
            ("processes/src/processes_plugin.cpp", "hash_open_descriptor"),
            ("processes/src/processes_plugin.cpp", "new_descriptor_hash_action_token"),
+           # the one consumer of the bounded change-journal reads: the Windows shell of Imprint
+           ("imprint/src/imprint_fs_win.cpp", "read_usn_journal"),
+           ("imprint/src/imprint_fs_win.cpp", "read_usn_journal_position"),
            # and the one consumer of the mapped-file listing and its hash: `open_files` with kind=mapped
            ("processes/src/processes_plugin.cpp", "read_mapped_files"),
            ("processes/src/processes_plugin.cpp", "hash_mapped_file"),
@@ -372,7 +376,8 @@ CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
 WRITE_ACTIONS = "files/src/files_actions.cpp"
 DIRECT_WRITE = re.compile(
     r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
-ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
+ONE_CALLER_READ = re.compile(
+    r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks|read_usn_journal|read_usn_journal_position)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor|"
                          r"new_descriptor_hash_action_token)\b")
 MAPPED_FILES = re.compile(r"\b(read_mapped_files|hash_mapped_file)\b")
@@ -636,7 +641,7 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
                          "files in ALLOWED here may (the Linux shell of the certificates `discover` action for the "
                          "firmware variable read, the Windows shells of file_search and of the certificates scan for the volume names, the POSIX shell of "
-                         "file_search for the macOS firmlinks); a new "
+                         "file_search for the macOS firmlinks, the Windows shell of Imprint for the change journal); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     for m in HANDLE_HASH.finditer(code):
         if (name, m[1]) not in ALLOWED:
@@ -960,6 +965,12 @@ def core_problems(core_srcs):
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def wired_counts(code, site, then):
+    """(sites, handled) for one WIRED row. Cached: every self-test edit reruns the whole gate."""
+    return tuple(len(re.findall(p, code)) for p in (site, site + then))
+
+
 def problems(srcs, table, seam_names):
     found, counts = [], {}
     seam = re.compile(r"\b(" + "|".join(sorted(seam_names)) + r")\b")
@@ -978,7 +989,7 @@ def problems(srcs, table, seam_names):
                          "GRANDFATHERED (and the table in ADR-3008)")
     for name, site, then, expected in WIRED:
         code = blank(srcs.get(name, ""))
-        sites, handled = (len(re.findall(p, code)) for p in (site, site + then))
+        sites, handled = wired_counts(code, site, then)
         if (sites, handled) != (expected, expected):
             found.append(f"{name}: {handled} of {sites} `{site}` sites are handled, {expected} "
                          "expected: keep the bounded-answer wiring (ADR-3008)")
@@ -1049,6 +1060,8 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
+        self.assertIn("read_usn_journal_for_test", self.seams)
+        self.assertIn("read_usn_journal_position_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
         self.assertIn("hash_open_descriptor_for_test", self.seams)
         self.assertIn("hash_pinned_source_for_test", self.seams)
@@ -1327,6 +1340,20 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(file=allowed):
                 self.assert_flagged(allowed, "seam for test binaries",
                                     edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
+
+    def test_selftest_the_journal_reads_have_one_allowed_caller(self):
+        win = "imprint/src/imprint_fs_win.cpp"
+        self.assertIn(win, self.srcs)  # else the allowance below is vacuous
+        for read in ("read_usn_journal", "read_usn_journal_position"):
+            line = f"auto r = yuzu::agent::win::{read}(v, d);"
+            with self.subTest(read=read):
+                self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
+                for other in ("imprint/src/imprint_fs_posix.cpp", "files/src/file_search_win.cpp"):
+                    self.assert_flagged(other, f"names {read}", edits=self.append(other, line))
+                self.assert_flagged(win, "seam for test binaries",
+                                    edits=self.append(win, f"auto r = yuzu::agent::win::{read}_for_test(v, d, f);"))
+        for code in ("FSCTL_READ_USN_JOURNAL", "FSCTL_READ_UNPRIVILEGED_USN_JOURNAL"):
+            self.assert_flagged(win, f"spells {code}", edits=self.append(win, f"auto c = {code};"))
 
     def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
         posix = "files/src/file_search_posix.cpp"

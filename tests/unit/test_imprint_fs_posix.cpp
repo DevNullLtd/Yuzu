@@ -242,6 +242,8 @@ TEST_CASE("imprint fs posix: the boundary plans this device and carries its own 
     CHECK(b.store_dirs == std::vector<std::string>{"/store"});
     CHECK(static_cast<bool>(b.load));
     CHECK(static_cast<bool>(b.fs_scope));
+    CHECK_FALSE(static_cast<bool>(b.notify_capture)); // no change notifications are read on this OS
+    CHECK_FALSE(static_cast<bool>(b.notify_read));
     CHECK(b.free_disk().value_or(0) == 1);
     CHECK(b.now() <= b.now() + 1ms);
     for (const auto& u : plan.units) { // a unit is walked from a mount of this device, in the walk's spelling

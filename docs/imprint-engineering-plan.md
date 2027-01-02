@@ -15,7 +15,8 @@ not read as a result.
 One pure decision, `judge_unchanged` (`imprint_evidence.hpp`), serves the walk and the digest batch. It
 compares the device the file was read from, the file id, the incarnation where there is one, and the
 continuity: size, modification time and change time (`continuity_of`, `imprint_baseline.hpp`, layout version 1).
-This build keeps no change notification, so nothing else can say a file is unchanged.
+A change-journal record (Windows) is only a lead to list a directory again, and macOS and Linux read no
+change notification, so nothing else can say a file is unchanged.
 
 | | Linux | macOS | Windows (NTFS) |
 |---|---|---|---|
@@ -33,8 +34,9 @@ This build keeps no change notification, so nothing else can say a file is uncha
 - **A row with no incarnation** whose file reports one is judged `changed`, so the row is stamped again and
   carries one from then on.
 - **Evidence the code does not have.** A content hash is never compared in the walk: a digest is recorded only by
-  the digest pass, from a stable read of the row's own file. Notification streams, USN journals and
-  filesystem events are proposed (ADR-3019 D6, roadmap PR12 and PR13) and are not read.
+  the digest pass, from a stable read of the row's own file. A change-journal record is never evidence about a
+  file. macOS file events (ADR-3019 D6, roadmap PR13) and Linux filesystem-wide notification (D6) are proposed
+  and are not read.
 
 ## 2. SQLite space accounting inside the byte budget (ADR-3019 D8)
 
@@ -112,13 +114,18 @@ The plan reads the mount table (Linux and macOS) or the volume list (Windows) at
 | Walk-read slots | 384 (read, root) pairs: 96 roots on Windows, 128 elsewhere | ADR-3008 D6 |
 | Excluded directories | 256 entries of at most 4096 bytes | `kMaxExcludedDirs`, `kMaxExcludedDirBytes` |
 | Names a directory loses per slice | 500 | `kPurgeBatchRows` |
+| Change-journal read deadline | 5 s for each of the two journal reads | `kUsnJournalDeadline`, `win_ntfs_enum.hpp` |
+| Change-journal drain steps with no progress | 4 in a row, then records are taken as lost | `kNotifyStuckSteps`, `imprint_notify.hpp` |
+| Passes started for lost change records | at most one a volume an hour | `kNotifyGapPassInterval`, `imprint_baseline.hpp` |
+| Position written with nothing to list | at most once a volume an hour | `kNotifyPersistInterval`, `imprint_baseline.hpp` |
 
 The slice, stall, load, duty and back-off values are reasoned defaults and are **unmeasured** on a saturated
 disk (`file_search_governor.hpp`). The handle-hash figures were measured on one Windows host as that header
 states; a release build, a rotating disk, a network share and ReFS are **unmeasured**. The walk and hash deadlines on
 a real rotating disk and on a Windows cold cache are **unmeasured** (owner ruling 2026-12-18, ADR-3008 D6).
 The store-call deadline on a store at the default budget and the length of a reconcile pass on a large volume
-are **unmeasured**.
+are **unmeasured**. The two change-journal reads are measured on one SSD host only (ADR-3008 D6); a rotating disk, the
+first read after a restart and a release build are **unmeasured**.
 
 ## 5. Fleet latency targets
 
@@ -164,7 +171,7 @@ catalogue or the user guide ([imprint.md](imprint.md)) relies on any of them.
 
 | Marker | What is not built | Where it is to be built |
 |---|---|---|
-| Proposed (ADR-3019 D10, not built) | Skipping the confirming hash of a file whose tag was set by reading the volume's change-journal record. This build hashes such a file a second time on the same handle. | The change-journal pull request (PR12) |
+| Proposed (ADR-3019 D10, not built) | Skipping the confirming hash of a file whose tag was set by reading the volume's change-journal record. This build hashes such a file a second time on the same handle. | No pull request is assigned: this build keeps the confirming hash |
 | Proposed (ADR-3019 D14, not built) | The tag-removal action: removing the tags Imprint wrote, with its own permission, targeting, confirmation and audit. This build's switch only stops reading and writing tags and removes none. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D14, not built) | The purge action: its own permission, targeting, confirmation and audit. This build has no operator action that deletes retained entries; they leave the store only through the settings, exclusions and the byte budget. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D3, not built) | The label "historical" on the retained entries of a detached volume. A volume the plan does not name, while the plan lists every volume of the device, reads `detached` and keeps its entries (an answer that covers it stays partial), but no entry carries a label of its own. | The controls pull request (PR14) |

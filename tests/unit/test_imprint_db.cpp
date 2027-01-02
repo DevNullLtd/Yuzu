@@ -7,6 +7,7 @@
  * smallest workable budget and padded names, so a full store is a few thousand rows.
  */
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
@@ -131,7 +132,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, owner-only",
+TEST_CASE("imprint db: a fresh open creates schema v4 with the ruled defaults, owner-only",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_open_"};
     const auto path = dir.path / "imprint.db";
@@ -147,7 +148,7 @@ TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, o
         CHECK(s->free_disk_floor_bytes == 1073741824LL);
     }
     auto d = raw_open(path);
-    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "4");
 #ifndef _WIN32
     // POSIX mode 0600: the owner reads and writes, nobody else does.
     struct stat st {};
@@ -986,7 +987,7 @@ TEST_CASE("imprint db: a store without the progress table gains it on open and k
     CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
     CHECK_FALSE(kept.enabled);
     auto raw = raw_open(path);
-    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "4");
 }
 
 TEST_CASE("imprint db: coverage rows are one per volume, scope, kind and reason", "[imprint][db][schema]") {
@@ -1739,6 +1740,81 @@ TEST_CASE("imprint db: absent_in_range answers the stored names and directories 
     REQUIRE(doomed.size() == 1);
     REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed, 1) == FencedWrite::stored);
     CHECK(absent({}, {a, c, sub}) == "b,dir:linked");
+}
+
+TEST_CASE("imprint db: a removal held while its row id went to another directory's entry removes nothing",
+          "[imprint][db][enumeration][notify]") {
+    Store s{"yuzu_test_imprint_reused_row_"};
+    const auto fence = fence_now(*s.db);
+    const bool dir = GENERATE(false, true);
+    const auto store = [&](std::vector<EnumeratedFile> entries, std::span<const AbsentName> removals = {}) {
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100, removals) ==
+                EnumerationStore::stored);
+    };
+    // The entry under `z` is stored last, so it holds the highest row of its table.
+    store({enumerated("a", "x", 1, 1)});
+    store({enumerated(dir ? "z/d" : "z", "f", 2, 1)});
+    const auto held = s.db->absent_in_range(s.volume, "z", {}, {}, 10);
+    REQUIRE(held.has_value());
+    REQUIRE(held->size() == 1);
+    const std::string row_of = dir ? "SELECT dir_row FROM dirs WHERE name = 'd'"
+                                   : "SELECT path_row FROM paths WHERE name = 'f'";
+    const std::string freed = count_of(s, row_of);
+    if (dir)
+        REQUIRE(s.db->purge_dir(fence, s.volume, held->front().row, false, 10)->done);
+    else
+        REQUIRE(s.db->remove_path(held->front().row).has_value());
+    // Another directory's entry of the same name takes the freed row.
+    store({enumerated(dir ? "a/d" : "a", "f", 3, 1)});
+    REQUIRE(count_of(s, row_of) == freed);
+
+    store({}, *held);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE name = 'f'") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "0");
+}
+
+TEST_CASE("imprint db: held names are dropped at most a batch a write, of one listing or of the volume",
+          "[imprint][db][enumeration][notify]") {
+    Store s{"yuzu_test_imprint_drop_held_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    std::vector<EnumeratedFile> entries;
+    for (uint8_t i = 1; i <= 5; ++i)
+        entries.push_back(enumerated("d", "n" + std::to_string(i), i, 1));
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+            EnumerationStore::stored);
+    const auto absent = s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(absent.has_value());
+    REQUIRE(absent->size() == 5);
+    const auto hold = [&](int64_t listing, std::span<const AbsentName> names) {
+        NotifyWrite write;
+        write.hold_for = listing;
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 100, names, {}, {}, &write) ==
+                EnumerationStore::stored);
+    };
+    hold(0, std::span{*absent}.first(3));
+    hold(1, std::span{*absent}.subspan(3));
+    const auto held = [&] {
+        return count_of(s, "SELECT coalesce(group_concat(listing, ''), '') FROM (SELECT listing FROM held_names "
+                           "ORDER BY listing)");
+    };
+    REQUIRE(held() == "00011");
+    CHECK(s.db->drop_held(stale, s.volume, 2)->stale);
+    CHECK(held() == "00011");
+    const auto drop = [&](std::optional<int64_t> listing) {
+        const auto step = s.db->drop_held(fence, s.volume, 2, listing);
+        REQUIRE(step.has_value());
+        return std::pair<int64_t, bool>{step->removed, step->done};
+    };
+    CHECK(drop(0) == std::pair<int64_t, bool>{2, false});
+    CHECK(drop(0) == std::pair<int64_t, bool>{1, true});
+    CHECK(held() == "11");
+    CHECK(drop(std::nullopt) == std::pair<int64_t, bool>{2, false}); // a full batch: the next call finds none
+    CHECK(drop(std::nullopt) == std::pair<int64_t, bool>{0, true});
+    CHECK(held().empty());
 }
 
 TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
@@ -4434,4 +4510,199 @@ TEST_CASE("imprint db: a store that cannot be read answers an error, never an em
     const auto snap = s.db->answer_snapshot(asked({1}), {.quota = 1});
     REQUIRE_FALSE(snap.has_value());
     CHECK(snap.error().find("refused") != std::string::npos);
+}
+
+TEST_CASE("imprint db: a change position is stored with the pass or the sync that captured it",
+          "[imprint][db][notify]") {
+    ScratchDir dir{"yuzu_test_imprint_position_"};
+    const auto path = dir.path / "imprint.db";
+    const std::string zeroes(17, '\0'); // every byte zero is a position like any other
+    int64_t id = 0;
+    {
+        auto db = ImprintDb::open(path);
+        REQUIRE(db.has_value());
+        id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+        const auto stale = fence_now(**db);
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE((*db)->update_settings(list).has_value());
+        CHECK_FALSE((*db)->volume(id)->notify_position_set);
+
+        // A stale fence stores neither the pass nor the position.
+        CHECK(*(*db)->begin_pass(stale, id, "ident", 10, zeroes) == FencedWrite::stale);
+        CHECK_FALSE((*db)->volume(id)->notify_position_set);
+        CHECK_FALSE((*db)->progress(id)->has_value());
+
+        const auto fence = fence_now(**db);
+        REQUIRE(*(*db)->begin_pass(fence, id, "ident", 10, zeroes) == FencedWrite::stored);
+        CHECK((*db)->volume(id)->notify_position_set);
+        CHECK((*db)->volume(id)->notify_position == zeroes);
+        CHECK((**(*db)->progress(id)).pass == 1);
+        // A pass begun with no position leaves the stored one.
+        REQUIRE(*(*db)->begin_pass(fence, id, "ident", 20) == FencedWrite::stored);
+        CHECK((*db)->volume(id)->notify_position == zeroes);
+    }
+    auto db = ImprintDb::open(path);
+    REQUIRE(db.has_value());
+    CHECK((*db)->volumes()->front().notify_position == zeroes); // survives a reopen
+
+    VolumeSync sync;
+    sync.volume_key = "vol-a";
+    sync.mount_path = "/vol/a";
+    sync.fs_type = "ext4";
+    sync.notify_position = "p2";
+    REQUIRE((*db)->apply_volume_sync(fence_now(**db), sync, 30).has_value());
+    CHECK((*db)->volume(id)->notify_position == "p2");
+    sync.notify_position = "";
+    REQUIRE((*db)->apply_volume_sync(fence_now(**db), sync, 31).has_value());
+    CHECK_FALSE((*db)->volume(id)->notify_position_set);
+    CHECK((*db)->volume(id)->notify_position.empty());
+}
+
+TEST_CASE("imprint db: a notification gap is a row only a later clean pass retires",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_notify_gap_"};
+    const auto fence = fence_now(*s.db);
+    const auto walk = [&](int64_t pass, const NotifyWrite* notify = nullptr) {
+        auto at = position(fence, "");
+        at.phase = BaselinePhase::enumerated;
+        at.pass = pass;
+        return *s.db->apply_enumeration(fence, s.volume, {}, {}, at, 100 * pass, {}, {}, {}, notify);
+    };
+    const auto gap_rows = [&] {
+        return count_of(s, "SELECT group_concat(reason || ' p' || pass) FROM coverage");
+    };
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 5, "at") == FencedWrite::stored);
+    CHECK(walk(1) == EnumerationStore::stored); // the baseline ends
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 10, "at") == FencedWrite::stored);
+    CHECK(walk(2) == EnumerationStore::stored);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+
+    REQUIRE(*s.db->record_notify_gap(fence, s.volume, "/vol/a", 150) == FencedWrite::stored);
+    CHECK(gap_rows() == "notify_gap p2");
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    CHECK_FALSE(s.db->volume(s.volume)->notify_position_set);
+
+    // The end of the pass it was stamped with keeps it, and a change batch ends no pass at all.
+    CHECK(walk(2) == EnumerationStore::stored);
+    CHECK(gap_rows() == "notify_gap p2");
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 250, "again") == FencedWrite::stored);
+    const auto reconciled = s.db->volume(s.volume)->last_reconcile_at;
+    const NotifyWrite batch{"next"};
+    CHECK(walk(3, &batch) == EnumerationStore::stored);
+    CHECK(gap_rows() == "notify_gap p2");
+    CHECK(s.db->volume(s.volume)->notify_position == "next");
+    CHECK(s.db->volume(s.volume)->last_reconcile_at == reconciled);
+
+    CHECK(walk(3) == EnumerationStore::stored);
+    CHECK(gap_rows().empty());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+}
+
+TEST_CASE("imprint db: a refused change batch write keeps the position, the entries and the counts",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_notify_refused_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 5, "at") == FencedWrite::stored);
+    const std::vector<CoverageNote> counts{{"d", CoverageKind::failed, "entry_unreadable", 3}};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, counts,
+                                     position(fence, "p1"), 10) == EnumerationStore::stored);
+    const auto held = [&] {
+        return s.db->volume(s.volume)->notify_position + " " +
+               count_of(s, "SELECT group_concat(name) FROM paths") + " " +
+               count_of(s, "SELECT group_concat(entries) FROM coverage");
+    };
+    REQUIRE(held() == "at a 3");
+    // A batch that would remove the name, drop the count and move the position.
+    const auto removals = s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(removals.has_value());
+    REQUIRE(removals->size() == 1);
+    const std::vector<std::string> listed{"d"};
+    const NotifyWrite batch{"next"};
+    const auto write = [&](const WriteFence& under, std::span<const EnumeratedFile> entries) {
+        return *s.db->apply_enumeration(under, s.volume, entries, {}, position(under, "p2"), 20, *removals, {},
+                                        listed, &batch);
+    };
+
+    SECTION("a fence the settings have passed") {
+        CHECK(write(stale, {}) == EnumerationStore::stale);
+    }
+    SECTION("a full store") {
+        REQUIRE(s.db->apply_budget(kMiB).has_value());
+        std::vector<EnumeratedFile> many;
+        for (int i = 0; i < 400; ++i)
+            many.push_back(enumerated("big/" + std::string(200, 'x') + std::to_string(i), std::string(240, 'n'),
+                                      static_cast<uint8_t>(i % 200 + 10), i + 1));
+        CHECK(write(fence, many) == EnumerationStore::no_space);
+    }
+    CHECK(held() == "at a 3");
+}
+
+TEST_CASE("imprint db: held names stay until their removal or their drop, and a gap's write deletes none",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_held_names_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 1), enumerated("d", "b", 2, 1),
+                                                 enumerated("d/e", "c", 3, 1)},
+                                     {}, position(fence, "c"), 10) == EnumerationStore::stored);
+    const auto absent = *s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(absent.size() == 3); // the names a and b, then the directory e
+    const auto hold = [&](const std::vector<AbsentName>& names, int64_t listing) {
+        NotifyWrite write;
+        write.hold_for = listing;
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 20, names, {}, {}, &write) ==
+                EnumerationStore::stored);
+    };
+    hold({absent[0]}, 0);
+    hold({absent[1], absent[2]}, 1);
+    hold({absent[0]}, 1); // held already: it stays the first listing's
+    CHECK(*s.db->entry_count() == 3); // holding removes nothing
+    CHECK(s.db->held_names(s.volume, 10)->size() == 3);
+    CHECK(s.db->held_names(s.volume, 2)->size() == 2);
+    CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10, true)->empty());
+    CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10)->size() == 3); // the walk skips none
+
+    CHECK(s.db->drop_held(stale, s.volume, 10, 1)->stale);
+    CHECK(s.db->drop_held(fence, s.volume, 10, 1)->removed == 2);
+    const auto left = *s.db->held_names(s.volume, 10);
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].name == "a");
+    const NotifyWrite apply{"p"};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 30, left, {}, {}, &apply) ==
+            EnumerationStore::stored);
+    CHECK(*s.db->entry_count() == 2);
+    CHECK(s.db->held_names(s.volume, 10)->empty());
+    CHECK(s.db->volume(s.volume)->notify_position == "p");
+
+    hold({absent[1]}, 0);
+    REQUIRE(*s.db->record_notify_gap(fence, s.volume, "/srv", 40) == FencedWrite::stored);
+    CHECK(s.db->held_names(s.volume, 10)->size() == 1); // the gap's write deletes none: the drop does
+    CHECK(s.db->drop_held(fence, s.volume, 10)->done);
+    CHECK(s.db->held_names(s.volume, 10)->empty());
+}
+
+TEST_CASE("imprint db: a write replaces the counts of each directory it names as listed, and no other",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_notify_counts_"};
+    const auto fence = fence_now(*s.db);
+    const auto write = [&](std::vector<CoverageNote> notes, const std::vector<std::string>& listed,
+                           const NotifyWrite* notify) {
+        return *s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 100, {}, {}, listed, notify);
+    };
+    CHECK(write({{"d", CoverageKind::failed, "entry_unreadable", 3}, {"d/e", CoverageKind::failed, "entry_unreadable", 5}},
+                {}, nullptr) == EnumerationStore::stored);
+    const NotifyWrite batch{};
+    CHECK(write({{"d", CoverageKind::failed, "entry_unreadable", 2}}, {"d"}, &batch) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT group_concat(scope_path || '=' || entries) FROM (SELECT * FROM coverage "
+                      "ORDER BY scope_path)") == "d=2,d/e=5");
+    CHECK_FALSE(s.db->volume(s.volume)->notify_position_set); // an empty position leaves the stored one
 }

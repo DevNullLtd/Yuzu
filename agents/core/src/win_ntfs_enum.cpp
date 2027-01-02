@@ -3,12 +3,12 @@
 //
 // CONTRACT, pinned by tests/test_win_ntfs_enum_lexical.py over this file with line splices undone and
 // comments stripped:
-//   - exactly four control codes: FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
-//     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA. The first three and the fourth go to
+//   - exactly five control codes: FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
+//     IOCTL_STORAGE_QUERY_PROPERTY, FSCTL_ENUM_USN_DATA and FSCTL_READ_USN_JOURNAL. All five go to
 //     ONE volume device handle per call, opened with the one read right this file names and never
-//     read from; the names read sends FSCTL_GET_NTFS_VOLUME_DATA (it needs no access right) to its
-//     root-directory handle, for the volume's serial;
-//   - each control code is sent by one DeviceIoControl( call that names it (four call sites; no code
+//     read from as a file; the names read sends FSCTL_GET_NTFS_VOLUME_DATA (it needs no access
+//     right) to its root-directory handle, for the volume's serial;
+//   - each control code is sent by one DeviceIoControl( call that names it (five call sites; no code
 //     held in a variable or spelled as a number), none of NtFsControlFile, NtDeviceIoControlFile or
 //     their Zw forms is spelled, no Ldr* loader function is spelled, ntdll supplies this file exactly
 //     NtQueryInformationFile and RtlNtStatusToDosError, each by a string literal, and no macro is
@@ -29,16 +29,20 @@
 // it lowers I/O priority, so under disk contention a healthy call would run past a deadline sized
 // at 4x the healthy normal-priority time (ADR-3008 D6); pacing between calls is the caller's.
 //
-// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The two 5000 ms deadlines are over 4x
-// the worst time seen there (ADR-3008 D6): 1.32 ms for the volume facts and, warm, 115.8 ms for
-// 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them in use, ran
-// past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the figures and
-// what stays unbounded. Not measured: HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache
-// cold for the whole MFT, a journal that wraps between two pages.
+// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The 5000 ms deadlines of the volume
+// facts and names reads are over 4x the worst time seen there (ADR-3008 D6): 1.32 ms and, warm,
+// 115.8 ms for 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them
+// in use, ran past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the
+// figures and what stays unbounded. The two journal reads (kUsnJournalDeadline) were timed on one
+// Windows 11 host with one SSD, a debug build, elevated: worst 4.2 ms (position) and 5.5 ms (batch),
+// so 5000 ms is over 4x (ADR-3008 D6). Not measured: a journal read after a restart or in a release
+// build, HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache cold for the whole MFT, a
+// journal that wraps between two pages.
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 
 #include "bounded_run.hpp"
+#include "volume_slots.hpp"
 #include "win_ntfs_names_loop.hpp"
 
 #ifdef _WIN32
@@ -57,7 +61,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstring>
 #include <expected>
 #include <span>
 #include <unordered_map>
@@ -82,6 +85,80 @@ SingleFlightSlot& g_names_slot = bounded_run::new_slot();
 
 constexpr std::uint32_t kInvalidParameter = 87; // ERROR_INVALID_PARAMETER
 
+// The journal codes, spelled without a Windows type (the Windows block proves each against its name).
+constexpr std::uint32_t kAccessDenied = 5;
+constexpr std::uint32_t kInvalidData = 13;
+constexpr std::uint32_t kJournalDeleteInProgress = 1178;
+constexpr std::uint32_t kJournalNotActive = 1179;
+constexpr std::uint32_t kJournalEntryDeleted = 1181;
+
+UsnJournalEnd journal_end_of(std::uint32_t code) noexcept {
+    switch (code) {
+    case 0:
+        return UsnJournalEnd::ok;
+    case kAccessDenied:
+        return UsnJournalEnd::access_denied;
+    case kJournalDeleteInProgress:
+        return UsnJournalEnd::delete_in_progress;
+    case kJournalNotActive:
+        return UsnJournalEnd::not_active;
+    case kJournalEntryDeleted:
+        return UsnJournalEnd::entry_deleted;
+    default:
+        return UsnJournalEnd::failed;
+    }
+}
+
+/// The position read over its one call: `query(at)` fills `at` and returns a win_error.
+template <typename Query> UsnJournalPosition journal_position_of(Query query) {
+    UsnJournalPosition at;
+    at.win_error = query(at);
+    at.end = journal_end_of(at.win_error);
+    return at;
+}
+
+/// One FSCTL_READ_USN_JOURNAL output buffer. It is never resized.
+constexpr std::size_t kUsnJournalBufferBytes = 64 * 1024;
+
+/// The batch read over its two calls: `query(at)` as in journal_position_of, then
+/// `read(journal_id, start_usn, out, got)`, made only for the caller's own journal and a start it
+/// still holds. A refused page gives no records.
+template <typename Query, typename Read>
+UsnJournalBatch journal_batch_of(std::uint64_t journal_id, std::uint64_t start_usn, Query query,
+                                 Read read) {
+    const UsnJournalPosition at = journal_position_of(query);
+    UsnJournalBatch out;
+    out.win_error = at.win_error;
+    out.end = at.end;
+    if (at.end != UsnJournalEnd::ok)
+        return out;
+    if (at.journal_id != journal_id) {
+        out.end = UsnJournalEnd::id_mismatch;
+        return out;
+    }
+    if (start_usn < at.first_usn || start_usn > at.next_usn) {
+        out.end = UsnJournalEnd::entry_deleted;
+        return out;
+    }
+    std::vector<std::byte> buf(kUsnJournalBufferBytes);
+    std::uint32_t got = 0;
+    out.win_error = read(journal_id, start_usn, std::span<std::byte>{buf}, got);
+    out.end = journal_end_of(out.win_error);
+    if (out.end != UsnJournalEnd::ok)
+        return out;
+    if (got <= buf.size()) {
+        if (auto page = ntfs::parse_usn_journal_output(std::span<const std::byte>{buf.data(), got})) {
+            out.next_usn = page->next_usn;
+            out.more = page->next_usn < at.next_usn;
+            out.records = std::move(page->records);
+            return out;
+        }
+    }
+    out.win_error = kInvalidData;
+    out.end = UsnJournalEnd::failed;
+    return out;
+}
+
 #ifdef _WIN32
 
 /// One FSCTL_ENUM_USN_DATA output buffer: far above the 16,384 smallest records it can hold.
@@ -99,6 +176,16 @@ static_assert(sizeof(wchar_t) == sizeof(char16_t)); // widen() and parent_path()
 static_assert(kInvalidParameter == static_cast<std::uint32_t>(ERROR_INVALID_PARAMETER));
 static_assert(detail::kNamesSizeCapCode == static_cast<std::uint32_t>(ERROR_MORE_DATA));
 static_assert(detail::kNamesTimeBudgetCode == static_cast<std::uint32_t>(ERROR_TIMEOUT));
+static_assert(kAccessDenied == static_cast<std::uint32_t>(ERROR_ACCESS_DENIED));
+static_assert(kInvalidData == static_cast<std::uint32_t>(ERROR_INVALID_DATA));
+static_assert(kJournalDeleteInProgress == static_cast<std::uint32_t>(ERROR_JOURNAL_DELETE_IN_PROGRESS));
+static_assert(kJournalNotActive == static_cast<std::uint32_t>(ERROR_JOURNAL_NOT_ACTIVE));
+static_assert(kJournalEntryDeleted == static_cast<std::uint32_t>(ERROR_JOURNAL_ENTRY_DELETED));
+static_assert(ntfs::kUsnReasonFileCreate == static_cast<std::uint32_t>(USN_REASON_FILE_CREATE));
+static_assert(ntfs::kUsnReasonFileDelete == static_cast<std::uint32_t>(USN_REASON_FILE_DELETE));
+static_assert(ntfs::kUsnReasonEaChange == static_cast<std::uint32_t>(USN_REASON_EA_CHANGE));
+static_assert(ntfs::kUsnReasonRenameNewName == static_cast<std::uint32_t>(USN_REASON_RENAME_NEW_NAME));
+static_assert(ntfs::kUsnReasonClose == static_cast<std::uint32_t>(USN_REASON_CLOSE));
 
 // NtQueryInformationFile(FileHardLinkInformation) fills FILE_LINKS_INFORMATION, which the SDK
 // headers do not declare (the WDK does). This mirror pins the layout the decoder reads.
@@ -128,6 +215,8 @@ static_assert(offsetof(USN_RECORD, FileAttributes) == ntfs::kUsnV2AttributesOffs
 static_assert(offsetof(USN_RECORD, FileNameLength) == ntfs::kUsnV2NameLengthOffset);
 static_assert(offsetof(USN_RECORD, FileNameOffset) == ntfs::kUsnV2NameOffsetOffset);
 static_assert(offsetof(USN_RECORD, FileName) == ntfs::kUsnV2HeaderSize);
+static_assert(offsetof(USN_RECORD, Usn) == ntfs::kUsnV2UsnOffset);
+static_assert(offsetof(USN_RECORD, Reason) == ntfs::kUsnV2ReasonOffset);
 static_assert(sizeof(FILE_ID_128) == 2 * ntfs::kUsnIdHalf);
 #ifdef _MSC_VER
 static_assert(offsetof(USN_RECORD_V3, RecordLength) == ntfs::kUsnLengthOffset);
@@ -138,6 +227,8 @@ static_assert(offsetof(USN_RECORD_V3, FileAttributes) == ntfs::kUsnV3AttributesO
 static_assert(offsetof(USN_RECORD_V3, FileNameLength) == ntfs::kUsnV3NameLengthOffset);
 static_assert(offsetof(USN_RECORD_V3, FileNameOffset) == ntfs::kUsnV3NameOffsetOffset);
 static_assert(offsetof(USN_RECORD_V3, FileName) == ntfs::kUsnV3HeaderSize);
+static_assert(offsetof(USN_RECORD_V3, Usn) == ntfs::kUsnV3UsnOffset);
+static_assert(offsetof(USN_RECORD_V3, Reason) == ntfs::kUsnV3ReasonOffset);
 #endif
 
 // MFT_ENUM_DATA_V1, which only newer SDK headers declare.
@@ -150,6 +241,19 @@ struct MftEnumDataV1 {
 };
 static_assert(sizeof(MftEnumDataV1) == 32);
 
+// READ_USN_JOURNAL_DATA_V1, which only newer SDK headers declare.
+struct ReadUsnJournalDataV1 {
+    LONGLONG StartUsn;
+    DWORD ReasonMask;
+    DWORD ReturnOnlyOnClose;
+    DWORDLONG Timeout;
+    DWORDLONG BytesToWaitFor;
+    DWORDLONG UsnJournalID;
+    USHORT MinMajorVersion;
+    USHORT MaxMajorVersion;
+};
+static_assert(sizeof(ReadUsnJournalDataV1) == 48);
+
 constexpr ULONG kFileHardLinkInformation = 46; // FILE_INFORMATION_CLASS
 // A warning that comes with partial data: the link list did not fit the buffer.
 constexpr NTSTATUS kStatusBufferOverflow = static_cast<NTSTATUS>(0x80000005);
@@ -159,7 +263,7 @@ std::wstring widen(const std::string& ascii) { // the name has passed valid_volu
     return std::wstring(ascii.begin(), ascii.end());
 }
 
-/// The volume device (`\\.\C:`), for the four control codes. Full sharing; never read from.
+/// The volume device (`\\.\C:`), for the five control codes. Full sharing; never read from.
 /// `err` is the failing GetLastError(), captured here before anything can overwrite it.
 FileHandle open_volume_device(const std::string& volume, DWORD& err) {
     const std::wstring path = L"\\\\.\\" + widen(volume);
@@ -244,6 +348,37 @@ const NtApi* nt_api() {
     return resolved.query != nullptr && resolved.to_dos != nullptr ? &resolved : nullptr;
 }
 
+/// FSCTL_QUERY_USN_JOURNAL on a volume device handle: the journal's id, first USN and next USN.
+/// The one place the control call is made. Returns 0, or the failing code.
+std::uint32_t query_usn_journal(HANDLE h, UsnJournalPosition& at) {
+    alignas(8) std::array<BYTE, 128> reply{};
+    DWORD got = 0;
+    if (!::DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, reply.data(),
+                           static_cast<DWORD>(reply.size()), &got, nullptr))
+        return ::GetLastError();
+    // The id, the first USN and the next USN lead every version of USN_JOURNAL_DATA.
+    if (got < offsetof(USN_JOURNAL_DATA, NextUsn) + sizeof(USN))
+        return ERROR_INVALID_DATA;
+    const auto* d = reinterpret_cast<const USN_JOURNAL_DATA*>(reply.data());
+    at.journal_id = d->UsnJournalID;
+    at.first_usn = static_cast<std::uint64_t>(d->FirstUsn);
+    at.next_usn = static_cast<std::uint64_t>(d->NextUsn);
+    return 0;
+}
+
+/// FSCTL_READ_USN_JOURNAL on a volume device handle: every reason, versions 2 and 3, and no wait
+/// (no timeout, no bytes to wait for). The one place the control call is made.
+std::uint32_t read_usn_records(HANDLE h, std::uint64_t journal_id, std::uint64_t start_usn,
+                               std::span<std::byte> out, std::uint32_t& got) {
+    ReadUsnJournalDataV1 in{static_cast<LONGLONG>(start_usn), 0xFFFFFFFF, 0, 0, 0, journal_id, 2, 3};
+    DWORD bytes = 0;
+    if (!::DeviceIoControl(h, FSCTL_READ_USN_JOURNAL, &in, sizeof in, out.data(),
+                           static_cast<DWORD>(out.size()), &bytes, nullptr))
+        return ::GetLastError();
+    got = bytes;
+    return 0;
+}
+
 NtfsVolume read_volume_raw(const std::string& volume) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     NtfsVolume out;
@@ -266,21 +401,13 @@ NtfsVolume read_volume_raw(const std::string& volume) {
     out.mft_valid_bytes = facts->mft_valid_bytes;
     out.bytes_per_file_record = facts->bytes_per_file_record;
 
-    // UsnJournalID is the first member of every version of USN_JOURNAL_DATA.
-    alignas(8) std::array<BYTE, 128> journal{};
-    if (::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr, 0, journal.data(),
-                          static_cast<DWORD>(journal.size()), &got, nullptr)) {
-        if (got >= sizeof out.journal_id) {
-            out.journal_active = true;
-            std::memcpy(&out.journal_id, journal.data(), sizeof out.journal_id);
-        } else if (out.win_error == 0) {
-            out.win_error = ERROR_INVALID_DATA;
-        }
-    } else {
-        const DWORD e = ::GetLastError();
-        if (e != ERROR_JOURNAL_NOT_ACTIVE && e != ERROR_JOURNAL_DELETE_IN_PROGRESS &&
-            out.win_error == 0)
-            out.win_error = e;
+    UsnJournalPosition journal;
+    if (const std::uint32_t e = query_usn_journal(dev.get(), journal); e == 0) {
+        out.journal_active = true;
+        out.journal_id = journal.journal_id;
+    } else if (e != ERROR_JOURNAL_NOT_ACTIVE && e != ERROR_JOURNAL_DELETE_IN_PROGRESS &&
+               out.win_error == 0) {
+        out.win_error = e;
     }
 
     // Storage facts: a device that will not answer leaves its field unknown, never guessed.
@@ -442,6 +569,30 @@ FileNames read_names_raw(const std::string& volume, const std::vector<NtfsFileId
     return out;
 }
 
+UsnJournalPosition read_journal_position_raw(const std::string& volume) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    DWORD err = 0;
+    const FileHandle dev = open_volume_device(volume, err);
+    return journal_position_of([&](UsnJournalPosition& at) {
+        return dev ? query_usn_journal(dev.get(), at) : static_cast<std::uint32_t>(err);
+    });
+}
+
+UsnJournalBatch read_journal_batch_raw(const std::string& volume, std::uint64_t journal_id,
+                                       std::uint64_t start_usn) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    DWORD err = 0;
+    const FileHandle dev = open_volume_device(volume, err);
+    return journal_batch_of(
+        journal_id, start_usn,
+        [&](UsnJournalPosition& at) {
+            return dev ? query_usn_journal(dev.get(), at) : static_cast<std::uint32_t>(err);
+        },
+        [&](std::uint64_t id, std::uint64_t from, std::span<std::byte> out, std::uint32_t& got) {
+            return read_usn_records(dev.get(), id, from, out, got);
+        });
+}
+
 #else
 
 constexpr std::uint32_t kNotImplemented = 120; // ERROR_CALL_NOT_IMPLEMENTED
@@ -463,6 +614,19 @@ FileNames read_names_raw(const std::string&, const std::vector<NtfsFileId>& ids,
     return detail::whole_call_failed(ids.size(), kNotImplemented);
 }
 
+UsnJournalPosition read_journal_position_raw(const std::string&) {
+    return journal_position_of([](UsnJournalPosition&) { return kNotImplemented; });
+}
+
+UsnJournalBatch read_journal_batch_raw(const std::string&, std::uint64_t journal_id,
+                                       std::uint64_t start_usn) {
+    return journal_batch_of(
+        journal_id, start_usn, [](UsnJournalPosition&) { return kNotImplemented; },
+        [](std::uint64_t, std::uint64_t, std::span<std::byte>, std::uint32_t&) {
+            return kNotImplemented;
+        });
+}
+
 #endif
 
 /// The answer for a refused argument: Completed, win_error 87, no call (87 is not reserved to it).
@@ -482,6 +646,33 @@ std::optional<FileNames> names_refusal(std::string_view volume,
     if (ntfs::valid_volume_name(volume) && ids.size() <= kMaxFileNameIds)
         return std::nullopt;
     return detail::whole_call_failed(ids.size(), kInvalidParameter);
+}
+
+enum class JournalRead : unsigned { position, batch };
+
+/// One journal read of each kind in flight PER VOLUME, so a parked read holds up no other volume, no
+/// enumeration and no file search. nullptr when the slot could not be made (the read is Rejected).
+SingleFlightSlot* journal_slot(JournalRead read, std::string_view volume) noexcept {
+    const auto slot = bounded_run::contained_setup([&] {
+        static auto* const slots = new ::yuzu::agent::detail::VolumeSlots{
+            ::yuzu::agent::detail::kMaxVolumeSlots};
+        return slots->get(static_cast<unsigned>(read), std::string(volume));
+    });
+    return slot.value_or(nullptr);
+}
+
+/// One journal read on its volume's slot. `make_work(volume)` builds the worker's own callable; a
+/// setup that cannot be made (no slot, a copy that throws) answers Rejected.
+template <typename Result, typename MakeWork>
+Result journal_read(JournalRead read, const char* what, std::string_view volume,
+                    std::chrono::milliseconds deadline, MakeWork make_work) {
+    if (!ntfs::valid_volume_name(volume))
+        return refused<Result>();
+    SingleFlightSlot* const slot = journal_slot(read, volume);
+    auto work = bounded_run::contained_setup([&] { return make_work(std::string(volume)); });
+    if (slot == nullptr || !work)
+        return Result{};
+    return bounded_run::run_bounded_read<Result>(*slot, deadline, what, std::move(*work));
 }
 
 } // namespace
@@ -516,6 +707,53 @@ FileNames read_file_names_by_id(std::string_view volume, const std::vector<NtfsF
         g_names_slot, deadline, "ntfs_file_names",
         [vol = std::string(volume), copy = ids, started, deadline] {
             return read_names_raw(vol, copy, started, deadline);
+        });
+}
+
+UsnJournalPosition read_usn_journal_position(std::string_view volume,
+                                             std::chrono::milliseconds deadline) {
+    return journal_read<UsnJournalPosition>(
+        JournalRead::position, "ntfs_usn_position", volume, deadline, [](std::string vol) {
+            return [vol = std::move(vol)] { return read_journal_position_raw(vol); };
+        });
+}
+
+UsnJournalPosition read_usn_journal_position_for_test(
+    std::string_view volume, std::chrono::milliseconds deadline,
+    const std::function<std::uint32_t(const std::string&, UsnJournalPosition&)>& query) {
+    return journal_read<UsnJournalPosition>(
+        JournalRead::position, "ntfs_usn_position", volume, deadline, [&](std::string vol) {
+            return [owned = query, vol = std::move(vol)] {
+                return journal_position_of(
+                    [&](UsnJournalPosition& at) { return owned(vol, at); });
+            };
+        });
+}
+
+UsnJournalBatch read_usn_journal(std::string_view volume, std::uint64_t journal_id,
+                                 std::uint64_t start_usn, std::chrono::milliseconds deadline) {
+    return journal_read<UsnJournalBatch>(
+        JournalRead::batch, "ntfs_usn_journal", volume, deadline,
+        [journal_id, start_usn](std::string vol) {
+            return [vol = std::move(vol), journal_id, start_usn] {
+                return read_journal_batch_raw(vol, journal_id, start_usn);
+            };
+        });
+}
+
+UsnJournalBatch read_usn_journal_for_test(
+    std::string_view volume, std::uint64_t journal_id, std::uint64_t start_usn,
+    std::chrono::milliseconds deadline,
+    const std::function<std::uint32_t(const std::string&, UsnJournalPosition&)>& query,
+    const std::function<std::uint32_t(std::uint64_t, std::uint64_t, std::span<std::byte>,
+                                      std::uint32_t&)>& read) {
+    return journal_read<UsnJournalBatch>(
+        JournalRead::batch, "ntfs_usn_journal", volume, deadline, [&](std::string vol) {
+            return [vol = std::move(vol), journal_id, start_usn, q = query, r = read] {
+                return journal_batch_of(
+                    journal_id, start_usn,
+                    [&](UsnJournalPosition& at) { return q(vol, at); }, r);
+            };
         });
 }
 

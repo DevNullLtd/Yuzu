@@ -258,6 +258,7 @@ using RehashStatus = std::map<int64_t, std::string>;
     AnswerBuilder out;
     AnswerReasons reasons;
     reasons.off = !snap.settings.enabled;
+    reasons.loss_unrecorded = snap.loss_unrecorded;
     int64_t cut = 0;
     int64_t unnamed = 0;
     int64_t matches = 0;
