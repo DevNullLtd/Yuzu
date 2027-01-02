@@ -1,0 +1,4 @@
+- **`processes.inspect` on Windows answers `identity_unreadable` when the opened handle names no pid**, and reserves `no_such_process` for a pid that does not name the process (#9095).
+- **The agent logs a process snapshot read it abandons at its deadline, and that read's late return**, with the read's name and the time taken and no process id (#8726).
+- **The declared macOS mechanism of `processes.inspect` names both libproc calls**, `proc_pidinfo` and `proc_pid_rusage`, in the capability matrix and the plugin documents (#8727).
+- **`processes.inspect` documents an unanswered macOS libproc call as `deadline_exceeded`**, the answer the action gives (#9052).

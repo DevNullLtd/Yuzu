@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder · leg-hash 53a56c454793
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder; the inspect block: macOS 27.3.1 arm64, bare-metal, 2027-01-01, euid 501 · leg-hash fc0aa21a90fa
 == action=list
 proc|1|/sbin/launchd
 proc|399|/usr/libexec/logd
@@ -2477,3 +2477,9 @@ descriptor|4466|2|file|/Users/jsmith/work/capture.log|linked|9a65281174e7c4d34f0
 descriptor|4466|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
 summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=inspect pid=98256 facet=sched
+status|inspect|constrained|macos:processes:inspect:sched:nice_only
+target|98256|774e1a60.214998440821622051|sched
+sched|-|0|-|-
+[result_status] CONSTRAINED / PARTIAL / macos:processes:inspect:sched:nice_only

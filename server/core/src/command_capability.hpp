@@ -396,7 +396,7 @@ public:
     /// prior ceiling with zero headroom. 32 restores real headroom rather
     /// than bumping to the bare minimum again.
     /// Raised 32 to 48 (2026-11-17): dev already composed exactly 32 sources, so
-    /// the ceiling had zero headroom again, and process_introspect's fragment
+    /// the ceiling had zero headroom again, and one more per-plugin fragment
     /// made the 33rd. The constructor threw and the server could not start. No
     /// compile caught it, because an overflow is a runtime throw. It surfaced
     /// only on the first Linux server run of that change (the server is Linux-only,

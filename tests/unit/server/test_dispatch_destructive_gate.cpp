@@ -66,7 +66,6 @@
 #include "capability_decls/plugin_action_catalogue_shares.hpp"
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
-#include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "command_capability.hpp"
@@ -478,31 +477,26 @@ TEST_CASE(
               .verdict == DestructiveTargetingVerdict::NotDestructive);
 }
 
-TEST_CASE("process_introspect: the REAL catalogue fragment is Forensics-securable and gates "
-          "as single-target — one agent id is Targeted; zero or two are refused — so a drift in "
-          "the shipped securable string (the Forensics literal the gate keys on) fails here",
+TEST_CASE("processes.inspect: the REAL catalogue row is not single-target and needs no approval, "
+          "so a broadcast is admitted and so is a non-admin caller holding Inventory:Read",
           "[server][dispatch][security]") {
-    CommandCapabilityRegistry registry{
-        yuzu::server::capdecls::plugin_action_catalogue_process_introspect()};
-    auto classified = registry.classify("process_introspect", "inspect");
+    CommandCapabilityRegistry registry{yuzu::server::capdecls::plugin_action_catalogue_b()};
+    auto classified = registry.classify("processes", "inspect");
     REQUIRE(classified.has_value());
-    CHECK(classified->securable == kForensicsSecurable);
-    CHECK(requires_explicit_targets(*classified));
+    CHECK(classified->securable != kForensicsSecurable);
+    CHECK_FALSE(requires_explicit_targets(*classified));
+    CHECK(evaluate_destructive_targeting(classified, /*valid_nonempty_agent_ids=*/false,
+                                         /*scope_key_present=*/true, /*agent_id_count=*/0)
+              .verdict == DestructiveTargetingVerdict::NotDestructive);
 
-    const auto targeted = evaluate_destructive_targeting(classified,
-                                                          /*valid_nonempty_agent_ids=*/true,
-                                                          /*scope_key_present=*/false,
-                                                          /*agent_id_count=*/1);
-    CHECK(targeted.verdict == DestructiveTargetingVerdict::Targeted);
-    for (const std::size_t n : {std::size_t{0}, std::size_t{2}}) {
-        const auto refused = evaluate_destructive_targeting(classified,
-                                                             /*valid_nonempty_agent_ids=*/n != 0,
-                                                             /*scope_key_present=*/false,
-                                                             /*agent_id_count=*/n);
-        CHECK(refused.verdict == DestructiveTargetingVerdict::RefuseUntargeted);
-        CHECK(refused.refusal_reason == kReasonForensicUntargeted);
-        CHECK(refused.refusal_message == kForensicUntargetedMessage);
-    }
+    // Not an administrator and no approval provenance: ExecuteGate::None admits the grant alone.
+    const yuzu::server::DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
+    const auto admitted = yuzu::server::detail::classify_and_authorize_dispatch(
+        registry, caller, "processes", "inspect",
+        [](std::string_view, std::string_view securable, yuzu::server::authz::Operation op) {
+            return securable == "Inventory" && op == yuzu::server::authz::Operation::Read;
+        });
+    CHECK(admitted.has_value());
 }
 
 TEST_CASE("Inventory ReadOnly row stays NotDestructive — the single-target rule does not leak "

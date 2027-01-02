@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lexical tripwire: the process_introspect plugin must never request a task port, and on Windows
+"""Lexical tripwire: the processes inspect sources must never request a task port, and on Windows
 never more than one limited-rights process handle.
 
 A Mach task port is a write-capable handle on the target process. The macOS leg reads another
@@ -9,13 +9,13 @@ the monotonic start stamp) and the boot identity through one sysctlbyname name. 
 opens ONE process handle, in the same agent-core unit, with
 PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE and never inheritable. Nothing in the plugin may
 widen either without a new design note
-(.claude/routed-concerns-software-estate.md, process_introspect row, clause 6).
+(.claude/routed-concerns-software-estate.md, `processes` `inspect` row, clause 6).
 
 Best-effort text pins over the plugin's C/C++ sources and agent-core's proc_snapshot_read.cpp
 (the libproc TU), read through cpp_lex_helper.lex (comments
 removed, adjacent string literals joined): a name built at run time or reached by indirection is
-not caught. Checks, over every regular file under agents/plugins/process_introspect/src (no
-extension list: any list is a bypass list):
+not caught. Checks, over each file named in SOURCES below (the plugin's sources, by name, plus
+proc_snapshot_read.cpp; a missing file or an empty list fails, and a new source joins the list):
   1. no whole-word task or Mach VM call (task_for_pid and its variants, every (mach_)vm_*
      identifier, task_threads, task_info, processor_set_tasks*, ...);
   2. no #include <mach/...>, no dlsym or dlopen, no ptrace, no ReadProcessMemory, no subprocess
@@ -36,8 +36,8 @@ extension list: any list is a bypass list):
      (uncalled) sysctlbyname, no MIB-form sysctl( call, no sysctlnametomib, no KERN_PROC* /
      KERN_ARGMAX token (the argv and environment read);
   5. non-vacuity: proc_snapshot_read.cpp exists and contains proc_pidinfo, PROC_PIDTBSDINFO,
-     proc_pid_rusage, RUSAGE_INFO_V0 and OpenProcess, and process_introspect_macos.cpp and
-     process_introspect_windows.cpp exist and call read_proc_snapshot_bounded, so a rename cannot
+     proc_pid_rusage, RUSAGE_INFO_V0 and OpenProcess, and processes_inspect_macos.cpp and
+     processes_inspect_windows.cpp exist and call read_proc_snapshot_bounded, so a rename cannot
      make the gate pass on nothing;
   6. in the agent-core TU (proc_snapshot_read.cpp) only: the include set stays within
      LIBPROC_INCLUDES and proc_pidinfo and proc_pid_rusage are each called exactly once; in the
@@ -51,8 +51,8 @@ extension list: any list is a bypass list):
   8. Windows calls: in the agent-core TU OpenProcess, GetProcessId, GetProcessTimes,
      GetPriorityClass, GetProcessAffinityMask and WaitForSingleObject each appear exactly once, and OpenProcess only
      as OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, <pid>) (the pid
-     argument holds no comma or parenthesis); in the plugin directory none of the six appears
-     outside a string. In the agent-core TU every call of an uppercase-initial name (the Win32
+     argument holds no comma or parenthesis); in the plugin sources named in SOURCES none of the
+     six appears outside a string. In the agent-core TU every call of an uppercase-initial name (the Win32
      spelling, with or without ::) is one of the six, GetLastError or the ProcSnapshot type, so
      a direct `Name(` call of any other uppercase-initial name fails here. Best-effort: a
      lowercase-initial, templated or indirect call is not seen.
@@ -65,11 +65,20 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
 
-PLUGIN = ROOT / "agents/plugins/process_introspect/src"
-MACOS_TU = "process_introspect_macos.cpp"
-WINDOWS_TU = "process_introspect_windows.cpp"
+PLUGIN = ROOT / "agents/plugins/processes/src"
+MACOS_TU = "processes_inspect_macos.cpp"
+WINDOWS_TU = "processes_inspect_windows.cpp"
 LIBPROC_TU_PATH = ROOT / "agents/core/src/proc_snapshot_read.cpp"
 LIBPROC_TU = LIBPROC_TU_PATH.name
+# The files scanned. A named list, not a directory walk: the directory may hold sources this
+# gate does not govern.
+SOURCES = tuple(PLUGIN / n for n in (
+    "processes_inspect_parsers.hpp",
+    "processes_inspect_legs.hpp",
+    "processes_inspect_linux.cpp",
+    MACOS_TU,
+    WINDOWS_TU,
+)) + (LIBPROC_TU_PATH,)
 
 TASK_CALLS = re.compile(
     r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
@@ -95,12 +104,12 @@ SYSCTLBYNAME_BARE = re.compile(r"\bsysctlbyname\b(?!\s*\()")
 SYSCTL_ALLOWED = '"kern.bootsessionuuid"'
 SYSCTL_BANS = re.compile(r"\bsysctl\s*\(|\bsysctlnametomib\b|\bKERN_PROC\w*|\bKERN_ARGMAX\b")
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*([<\"][^>\"\n]+[>\"])")
-MACOS_INCLUDES = {'"process_introspect_legs.hpp"', "<sys/sysctl.h>",
+MACOS_INCLUDES = {'"processes_inspect_legs.hpp"', "<sys/sysctl.h>",
                   "<yuzu/agent/proc_snapshot_read.hpp>", "<cerrno>", "<cstring>"}
-WINDOWS_INCLUDES = {'"process_introspect_legs.hpp"', "<yuzu/agent/proc_snapshot_read.hpp>"}
+WINDOWS_INCLUDES = {'"processes_inspect_legs.hpp"', "<yuzu/agent/proc_snapshot_read.hpp>"}
 LIBPROC_INCLUDES = {"<yuzu/agent/proc_snapshot_read.hpp>", "<cerrno>", "<libproc.h>",
                     "<sys/proc_info.h>", "<sys/resource.h>", "<cstring>", "<windows.h>",
-                    '"guard_win_handle.hpp"'}
+                    '"guard_win_handle.hpp"', '"bounded_run.hpp"'}
 TU_INCLUDES = {MACOS_TU: MACOS_INCLUDES, WINDOWS_TU: WINDOWS_INCLUDES,
                LIBPROC_TU: LIBPROC_INCLUDES}
 WIN_BANS = re.compile(
@@ -194,6 +203,24 @@ def findings(name: str, src: str) -> list[str]:
     return out
 
 
+def read_source(path: pathlib.Path) -> str | None:
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+
+
+def scan(sources, read=read_source) -> list[str]:
+    """Violations over the named sources; a missing file or an empty list is one."""
+    if not sources:
+        return ["no sources named: the gate would pass vacuously"]
+    out = []
+    for path in sources:
+        text = read(path)
+        if text is None:
+            out.append(f"{path.name}: named source not found")
+        else:
+            out += findings(path.name, text)
+    return out
+
+
 def self_check() -> list[str]:
     """The matcher must flag the bad shapes and pass the good ones, or the gate is a no-op."""
     errs = []
@@ -244,7 +271,7 @@ def self_check() -> list[str]:
     libproc_good = ('#include <yuzu/agent/proc_snapshot_read.hpp>\n#include <cerrno>\n'
                     '#include <libproc.h>\n#include <sys/proc_info.h>\n'
                     '#include <sys/resource.h>\n#include <cstring>\n#include <windows.h>\n'
-                    '#include "guard_win_handle.hpp"\n' + macos_call + rusage_call + win_calls)
+                    '#include "guard_win_handle.hpp"\n#include "bounded_run.hpp"\n' + macos_call + rusage_call + win_calls)
     core_bad = [
         '#include <unistd.h>\n' + libproc_good,
         '#include "macos_socket_walk.hpp"\n' + libproc_good,
@@ -273,7 +300,7 @@ def self_check() -> list[str]:
     for bad in core_bad:
         if bad == libproc_good or not findings(LIBPROC_TU, bad):
             errs.append(f"self-check: did not flag {bad!r} as the agent-core TU")
-    # The plugin directory never makes any of the six calls, and names no other process right.
+    # A scanned plugin source never makes any of the six calls, and names no other process right.
     for bad in (open_call, *queries, 'int m = PROCESS_VM_READ;', 'int m = PROCESS_DUP_HANDLE;',
                 'int m = PROCESS_QUERY_INFORMATION;', 'int m = PROCESS_ALL_ACCESS;',
                 'auto n = L"SeDebugPrivilege";'):
@@ -335,18 +362,26 @@ def self_check() -> list[str]:
     got = findings(LIBPROC_TU, libproc_good)
     if got:
         errs.append(f"self-check: flagged the agent-core TU's own shape: {got}")
-    macos_good = ('#include "process_introspect_legs.hpp"\n#include <sys/sysctl.h>\n'
+    macos_good = ('#include "processes_inspect_legs.hpp"\n#include <sys/sysctl.h>\n'
                   '#include <yuzu/agent/proc_snapshot_read.hpp>\n#include <cerrno>\n'
                   '#include <cstring>\nread_proc_snapshot_bounded(pid, d);\n')
     got = findings(MACOS_TU, macos_good)
     if got:
         errs.append(f"self-check: flagged the macOS shell's own shape: {got}")
-    windows_good = ('#include "process_introspect_legs.hpp"\n'
+    windows_good = ('#include "processes_inspect_legs.hpp"\n'
                     '#include <yuzu/agent/proc_snapshot_read.hpp>\n'
                     'read_proc_snapshot_bounded(pid, d);\n')
     got = findings(WINDOWS_TU, windows_good)
     if got:
         errs.append(f"self-check: flagged the Windows shell's own shape: {got}")
+    # Only the named files are scanned: the same banned call is reported in one and not outside.
+    texts = {pathlib.Path("named.cpp"): "int x;", pathlib.Path("outside.cpp"): "dlopen(x);"}
+    if scan([pathlib.Path("named.cpp")], texts.get):
+        errs.append("self-check: reported a file outside the named set")
+    if not scan([pathlib.Path("outside.cpp")], texts.get):
+        errs.append("self-check: did not report a banned call in a named file")
+    if not scan([], texts.get) or not scan([pathlib.Path("absent.cpp")], texts.get):
+        errs.append("self-check: an empty or missing source set passed")
     return errs
 
 
@@ -356,17 +391,12 @@ def main() -> int:
         for e in errs:
             print("FAIL:", e)
         return 1
-    files = sorted(f for f in PLUGIN.rglob("*") if f.is_file())
-    if not files:
-        print(f"FAIL: no sources under {PLUGIN}")
+    if not all(p.is_file() for p in SOURCES):
+        for e in scan(SOURCES):
+            print("FAIL:", e)
         return 1
-    shells = {n: next((f for f in files if f.name == n), None) for n in (MACOS_TU, WINDOWS_TU)}
-    if None in shells.values() or not LIBPROC_TU_PATH.is_file():
-        print(f"FAIL: {MACOS_TU}, {WINDOWS_TU} or {LIBPROC_TU} not found: the gate would pass "
-              "vacuously")
-        return 1
-    for name, shell in shells.items():
-        code = lexh.lex(shell.read_text(encoding="utf-8", errors="replace"), keep_strings=False)
+    for name in (MACOS_TU, WINDOWS_TU):
+        code = lexh.lex((PLUGIN / name).read_text(encoding="utf-8", errors="replace"), keep_strings=False)
         if "read_proc_snapshot_bounded" not in code:
             errs.append(f"{name}: no longer calls read_proc_snapshot_bounded: the gate would "
                         "pass vacuously")
@@ -376,8 +406,7 @@ def main() -> int:
                    "OpenProcess"):
         if needed not in libproc_code:
             errs.append(f"{LIBPROC_TU}: no longer contains {needed}: the gate would pass vacuously")
-    for f in [*files, LIBPROC_TU_PATH]:
-        errs += findings(f.name, f.read_text(encoding="utf-8", errors="replace"))
+    errs += scan(SOURCES)
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0

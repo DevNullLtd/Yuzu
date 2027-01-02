@@ -1,5 +1,5 @@
 /**
- * test_process_introspect_parsers.cpp -- the pure core of the process_introspect plugin: request
+ * test_processes_inspect_parsers.cpp -- the pure core of the processes inspect action: request
  * grammar, start-time token, /proc/<pid>/stat, the /proc mount-table hidepid check,
  * /proc/<pid>/status, /proc/<pid>/limits, the oom values and the row formatters, plus the macOS
  * pure functions (the per-facet answer, boot-session prefix, start number, nice, sched row).
@@ -15,15 +15,15 @@
  *   LABELLED FIXTURE -- written to the documented kernel layout (proc(5), kernel 6.x) for the
  *                       cases a healthy host never prints (every hidepid value, short, malformed,
  *                       hostile or oversized input); none of these was captured.
- * The plugin's own end-to-end capture is the plugin-capture sample
- * (agents/plugins/process_introspect/docs/samples/linux.txt). No host is read and nothing is
+ * The end-to-end capture is the inspect block of the plugin-capture sample
+ * (agents/plugins/processes/docs/samples/linux.txt). No host is read and nothing is
  * spawned here.
  *
- * Tagged [process_introspect] ONLY: a carved tag would move a case to another shard.
+ * Tagged [processes_inspect] ONLY: a carved tag would move a case to another shard.
  */
 #include <catch2/catch_test_macros.hpp>
 
-#include "process_introspect_parsers.hpp"
+#include "processes_inspect_parsers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::process_introspect;
+using namespace yuzu::processes::inspect;
 
 namespace {
 
@@ -236,7 +236,7 @@ std::string proc_line_with(const std::string& super_opts, const std::string& fst
 
 } // namespace
 
-TEST_CASE("process_introspect parse_pid accepts the grammar and nothing else", "[process_introspect]") {
+TEST_CASE("processes inspect parse_pid accepts the grammar and nothing else", "[processes_inspect]") {
     CHECK(parse_pid("1") == 1u);
     CHECK(parse_pid("2147483647") == 2147483647u);
     for (const char* bad : {"", "0", "01", "+1", "-1", " 1", "1 ", "0x10", "2147483648",
@@ -244,8 +244,8 @@ TEST_CASE("process_introspect parse_pid accepts the grammar and nothing else", "
         CHECK_FALSE(parse_pid(bad).has_value());
 }
 
-TEST_CASE("process_introspect parse_facet round-trips the six names and nothing else",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_facet round-trips the six names and nothing else",
+          "[processes_inspect]") {
     for (std::size_t i = 0; i < kFacetNames.size(); ++i) {
         const auto f = parse_facet(kFacetNames[i]);
         REQUIRE(f.has_value());
@@ -256,7 +256,7 @@ TEST_CASE("process_introspect parse_facet round-trips the six names and nothing 
         CHECK_FALSE(parse_facet(bad).has_value());
 }
 
-TEST_CASE("process_introspect start-time token grammar", "[process_introspect]") {
+TEST_CASE("processes inspect start-time token grammar", "[processes_inspect]") {
     CHECK(boot_prefix("0123abcd-0000-0000-0000-000000000000") == "0123abcd");
     CHECK_FALSE(boot_prefix("0123abc").has_value());
     CHECK_FALSE(boot_prefix("0123ABCD-").has_value());
@@ -276,7 +276,7 @@ TEST_CASE("process_introspect start-time token grammar", "[process_introspect]")
     CHECK_FALSE(valid_start_time_token(""));
 }
 
-TEST_CASE("process_introspect parse_stat reads the four fields", "[process_introspect]") {
+TEST_CASE("processes inspect parse_stat reads the four fields", "[processes_inspect]") {
     const auto st = parse_stat(make_stat("sleep", -5, 987654, 10, 2));
     REQUIRE(st.has_value());
     CHECK(st->starttime == 987654u);
@@ -285,8 +285,8 @@ TEST_CASE("process_introspect parse_stat reads the four fields", "[process_intro
     CHECK(st->policy == 2u);
 }
 
-TEST_CASE("process_introspect parse_stat reads the REAL CAPTURE at the proc(5) positions",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_stat reads the REAL CAPTURE at the proc(5) positions",
+          "[processes_inspect]") {
     // Counted by hand from kRealStat, not through make_stat. After `(sleep)` the tokens are fields
     // 3 onward: 3 `S`, 18 priority `25`, 19 nice `5` (priority is 20 + nice), 20 num_threads `1`,
     // 22 starttime `15539926`, 40 rt_priority `0`, 41 policy `0`. The line has 52 fields. This
@@ -299,8 +299,8 @@ TEST_CASE("process_introspect parse_stat reads the REAL CAPTURE at the proc(5) p
     CHECK(st->policy == 0u);
 }
 
-TEST_CASE("process_introspect parse_stat reads the REAL CAPTURE whose comm is `(a) (b)`",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_stat reads the REAL CAPTURE whose comm is `(a) (b)`",
+          "[processes_inspect]") {
     // Same positions, counted by hand from kRealStatParens after its closing `)`: 19 nice `5`,
     // 22 starttime `15558638`, 40 `0`, 41 `0`. The comm's own spaces and parentheses must not
     // shift any index: a split at the first `)` or at spaces would read another token.
@@ -312,8 +312,8 @@ TEST_CASE("process_introspect parse_stat reads the REAL CAPTURE whose comm is `(
     CHECK(st->policy == 0u);
 }
 
-TEST_CASE("process_introspect parse_stat survives a comm with spaces and parentheses",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_stat survives a comm with spaces and parentheses",
+          "[processes_inspect]") {
     for (const char* comm : {"a b", "x) S 1 2 3", "(((", "))) (", "a (b) c"}) {
         INFO("comm: " << comm);
         const auto st = parse_stat(make_stat(comm, 3, 55, 0, 0));
@@ -323,8 +323,8 @@ TEST_CASE("process_introspect parse_stat survives a comm with spaces and parenth
     }
 }
 
-TEST_CASE("process_introspect parse_stat refuses short, non-numeric and out-of-range input",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_stat refuses short, non-numeric and out-of-range input",
+          "[processes_inspect]") {
     // proc(5) field 41 (policy) is the 39th token after comm; one field fewer is short.
     CHECK_FALSE(parse_stat(make_stat("x", 0, 1, 0, 0, 40)).has_value());
     CHECK(parse_stat(make_stat("x", 0, 1, 0, 0, 41)).has_value());
@@ -337,7 +337,7 @@ TEST_CASE("process_introspect parse_stat refuses short, non-numeric and out-of-r
     CHECK_FALSE(parse_stat(") (").has_value());
 }
 
-TEST_CASE("process_introspect policy_token", "[process_introspect]") {
+TEST_CASE("processes inspect policy_token", "[processes_inspect]") {
     CHECK(policy_token(0) == "other");
     CHECK(policy_token(1) == "fifo");
     CHECK(policy_token(2) == "rr");
@@ -349,27 +349,27 @@ TEST_CASE("process_introspect policy_token", "[process_introspect]") {
     CHECK(policy_token(99) == "unknown");
 }
 
-TEST_CASE("process_introspect proc_visibility: no hidepid is visible", "[process_introspect]") {
+TEST_CASE("processes inspect proc_visibility: no hidepid is visible", "[processes_inspect]") {
     CHECK(proc_visibility(kProcLine) == ProcVisibility::visible); // LABELLED FIXTURE
     for (const char* v : {"rw,hidepid=0", "rw,hidepid=off", "rw,hidepid=1", "rw,hidepid=noaccess"})
         CHECK(proc_visibility(proc_line_with(v)) == ProcVisibility::visible);
 }
 
-TEST_CASE("process_introspect proc_visibility: the REAL CAPTURE with nested proc mounts is visible",
-          "[process_introspect]") {
+TEST_CASE("processes inspect proc_visibility: the REAL CAPTURE with nested proc mounts is visible",
+          "[processes_inspect]") {
     // Two counting lines, the second covering the first; neither carries hidepid.
     CHECK(proc_visibility(kRealMountinfo) == ProcVisibility::visible);
 }
 
-TEST_CASE("process_introspect proc_visibility: hidepid 2 and above, and unknown values, hide",
-          "[process_introspect]") {
+TEST_CASE("processes inspect proc_visibility: hidepid 2 and above, and unknown values, hide",
+          "[processes_inspect]") {
     for (const char* v : {"rw,hidepid=2", "rw,hidepid=invisible", "rw,hidepid=4",
                           "rw,hidepid=ptraceable", "rw,hidepid=something_new", "rw,gid=1,hidepid=2",
                           "hidepid=2,rw"})
         CHECK(proc_visibility(proc_line_with(v)) == ProcVisibility::hidden);
 }
 
-TEST_CASE("process_introspect hidepid_visibility: the super-options value table", "[process_introspect]") {
+TEST_CASE("processes inspect hidepid_visibility: the super-options value table", "[processes_inspect]") {
     CHECK(yuzu::shared::hidepid_visibility("") == ProcVisibility::visible);
     CHECK(yuzu::shared::hidepid_visibility("rw,relatime") == ProcVisibility::visible);
     for (const char* v : {"hidepid=0", "hidepid=off", "hidepid=1", "hidepid=noaccess", "rw,gid=1,hidepid=1"})
@@ -379,8 +379,8 @@ TEST_CASE("process_introspect hidepid_visibility: the super-options value table"
         CHECK(yuzu::shared::hidepid_visibility(v) == ProcVisibility::hidden);
 }
 
-TEST_CASE("process_introspect proc_visibility: only a proc filesystem at /proc counts",
-          "[process_introspect]") {
+TEST_CASE("processes inspect proc_visibility: only a proc filesystem at /proc counts",
+          "[processes_inspect]") {
     // A /proc mount point whose filesystem type is not proc is ignored.
     CHECK(proc_visibility(proc_line_with("rw,hidepid=2", "tmpfs")) == ProcVisibility::unknown);
     // binfmt_misc under /proc/sys is a different mount point.
@@ -395,7 +395,7 @@ TEST_CASE("process_introspect proc_visibility: only a proc filesystem at /proc c
     CHECK(proc_visibility("1 2 0:1 / /sys rw - sysfs sysfs rw\n") == ProcVisibility::unknown);
 }
 
-TEST_CASE("process_introspect parse_status reads every key", "[process_introspect]") {
+TEST_CASE("processes inspect parse_status reads every key", "[processes_inspect]") {
     const auto s = parse_status(kStatus);
     CHECK(s.sig_pnd.presence == Presence::ok);
     CHECK(s.shd_pnd.value == "0000000000000001");
@@ -414,8 +414,8 @@ TEST_CASE("process_introspect parse_status reads every key", "[process_introspec
     CHECK(s.cpus_allowed_list.value == "0-15");
 }
 
-TEST_CASE("process_introspect parse_status reads every required key of the REAL CAPTURE",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_status reads every required key of the REAL CAPTURE",
+          "[processes_inspect]") {
     const auto s = parse_status(kRealStatus);
     for (const TextField* f : {&s.sig_pnd, &s.shd_pnd, &s.sig_blk, &s.sig_ign, &s.sig_cgt,
                                &s.cap_inh, &s.cap_prm, &s.cap_eff, &s.cap_bnd, &s.cap_amb,
@@ -439,8 +439,8 @@ TEST_CASE("process_introspect parse_status reads every required key of the REAL 
     CHECK(s.cpus_allowed_list.value == "0-15");
 }
 
-TEST_CASE("process_introspect parse_status: masks are exactly 16 lower-case hex digits",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_status: masks are exactly 16 lower-case hex digits",
+          "[processes_inspect]") {
     for (const char* bad : {"000000000000000", "00000000000000000", "000001FFFFFFFFFF",
                             "00000000000000g0", "", "0x00000000000000"}) {
         const auto s = parse_status(std::string{"SigBlk:\t"} + bad + "\n");
@@ -450,8 +450,8 @@ TEST_CASE("process_introspect parse_status: masks are exactly 16 lower-case hex 
     }
 }
 
-TEST_CASE("process_introspect parse_status reports absent and invalid separately",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_status reports absent and invalid separately",
+          "[processes_inspect]") {
     const auto none = parse_status("Name:\tx\n");
     for (const TextField* f : {&none.sig_pnd, &none.shd_pnd, &none.sig_blk, &none.sig_ign,
                                &none.sig_cgt, &none.cap_inh, &none.cap_prm, &none.cap_eff,
@@ -467,8 +467,8 @@ TEST_CASE("process_introspect parse_status reports absent and invalid separately
     CHECK(bad.no_new_privs.presence == Presence::invalid);
 }
 
-TEST_CASE("process_introspect parse_status: each of the ten mask keys fills its own field only",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_status: each of the ten mask keys fills its own field only",
+          "[processes_inspect]") {
     struct Key {
         const char* name;
         TextField StatusFields::*field;
@@ -506,7 +506,7 @@ TEST_CASE("process_introspect parse_status: each of the ten mask keys fills its 
     }
 }
 
-TEST_CASE("process_introspect parse_status Seccomp values", "[process_introspect]") {
+TEST_CASE("processes inspect parse_status Seccomp values", "[processes_inspect]") {
     CHECK(parse_status("Seccomp:\t0\n").seccomp.value == 0u);
     CHECK(parse_status("Seccomp:\t1\n").seccomp.value == 1u);
     CHECK(parse_status("Seccomp:\t2\n").seccomp.value == 2u);
@@ -516,7 +516,7 @@ TEST_CASE("process_introspect parse_status Seccomp values", "[process_introspect
     CHECK(seccomp_token(2) == "filter");
 }
 
-TEST_CASE("process_introspect parse_status Cpus_allowed_list bound", "[process_introspect]") {
+TEST_CASE("processes inspect parse_status Cpus_allowed_list bound", "[processes_inspect]") {
     const auto at = [](std::size_t n) {
         return parse_status("Cpus_allowed_list:\t" + std::string(n, '1') + "\n").cpus_allowed_list;
     };
@@ -526,7 +526,7 @@ TEST_CASE("process_introspect parse_status Cpus_allowed_list bound", "[process_i
     CHECK(parse_status("Cpus_allowed_list:\t0-3,8,10-11\n").cpus_allowed_list.presence == Presence::ok);
 }
 
-TEST_CASE("process_introspect parse_status: the first occurrence wins", "[process_introspect]") {
+TEST_CASE("processes inspect parse_status: the first occurrence wins", "[processes_inspect]") {
     const auto s = parse_status("SigBlk:\t0000000000000001\nSigBlk:\tffffffffffffffff\n"
                                 "Seccomp:\t0\nSeccomp:\t2\nSigIgn:\tbad\nSigIgn:\t0000000000000002\n");
     CHECK(s.sig_blk.value == "0000000000000001");
@@ -534,8 +534,8 @@ TEST_CASE("process_introspect parse_status: the first occurrence wins", "[proces
     CHECK(s.sig_ign.presence == Presence::invalid); // the first, invalid, line decides
 }
 
-TEST_CASE("process_introspect parse_limits reads the 16 rows with units from the table",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_limits reads the 16 rows with units from the table",
+          "[processes_inspect]") {
     const auto p = parse_limits(kLimits);
     REQUIRE(p.header_seen);
     CHECK(p.unknown_rows == 0);
@@ -554,8 +554,8 @@ TEST_CASE("process_introspect parse_limits reads the 16 rows with units from the
     CHECK(p.rows[15].unit == "microseconds");
 }
 
-TEST_CASE("process_introspect parse_limits reads the REAL CAPTURE: header, 16 rows, none unknown",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_limits reads the REAL CAPTURE: header, 16 rows, none unknown",
+          "[processes_inspect]") {
     const auto p = parse_limits(kRealLimits);
     REQUIRE(p.header_seen);
     CHECK(p.unknown_rows == 0);
@@ -573,8 +573,8 @@ TEST_CASE("process_introspect parse_limits reads the REAL CAPTURE: header, 16 ro
     CHECK(p.rows[15].unit == "microseconds");
 }
 
-TEST_CASE("process_introspect parse_limits counts what it cannot place and echoes none of it",
-          "[process_introspect]") {
+TEST_CASE("processes inspect parse_limits counts what it cannot place and echoes none of it",
+          "[processes_inspect]") {
     const auto p = parse_limits(
         "Limit Soft Limit Hard Limit Units\n"
         "Max cpu time unlimited unlimited seconds\n"
@@ -588,7 +588,7 @@ TEST_CASE("process_introspect parse_limits counts what it cannot place and echoe
         CHECK(format_limit(r).find("invented") == std::string::npos);
 }
 
-TEST_CASE("process_introspect parse_limits: no header means nothing is parsed", "[process_introspect]") {
+TEST_CASE("processes inspect parse_limits: no header means nothing is parsed", "[processes_inspect]") {
     // The kernel returns an EMPTY file for a target being reaped.
     for (const char* in : {"", "\n", "Max cpu time unlimited unlimited seconds\n",
                            "garbage\nMax cpu time unlimited unlimited seconds\n"}) {
@@ -598,7 +598,7 @@ TEST_CASE("process_introspect parse_limits: no header means nothing is parsed", 
     }
 }
 
-TEST_CASE("process_introspect parse_oom_value", "[process_introspect]") {
+TEST_CASE("processes inspect parse_oom_value", "[processes_inspect]") {
     CHECK(parse_oom_value("0\n") == 0);
     CHECK(parse_oom_value("-1000\n") == -1000);
     CHECK(parse_oom_value("1000") == 1000);
@@ -606,7 +606,7 @@ TEST_CASE("process_introspect parse_oom_value", "[process_introspect]") {
         CHECK_FALSE(parse_oom_value(bad).has_value());
 }
 
-TEST_CASE("process_introspect formatters emit only validated shapes", "[process_introspect]") {
+TEST_CASE("processes inspect formatters emit only validated shapes", "[processes_inspect]") {
     const auto st = parse_stat(make_stat("sleep", -5, 987654, 10, 2));
     const auto ss = parse_status(kStatus);
     const auto lp = parse_limits(kLimits);
@@ -643,7 +643,7 @@ TEST_CASE("process_introspect formatters emit only validated shapes", "[process_
     CHECK(format_mask("cap", "effective", "000001ffffffffff") == "cap|effective|000001ffffffffff");
 }
 
-TEST_CASE("process_introspect: a process name never reaches any row", "[process_introspect]") {
+TEST_CASE("processes inspect: a process name never reaches any row", "[processes_inspect]") {
     const std::string comm = "SECRETNAME";
     const auto st = parse_stat(make_stat(comm, 0, 1, 0, 0));
     REQUIRE(st.has_value());
@@ -655,7 +655,7 @@ TEST_CASE("process_introspect: a process name never reaches any row", "[process_
 
 // ---- macOS pure core -----------------------------------------------------------------------
 
-TEST_CASE("process_introspect: mac_facet_answer rules every facet", "[process_introspect]") {
+TEST_CASE("processes inspect: mac_facet_answer rules every facet", "[processes_inspect]") {
     struct Expect {
         std::string_view facet;
         MacFacetAnswer answer;
@@ -678,7 +678,7 @@ TEST_CASE("process_introspect: mac_facet_answer rules every facet", "[process_in
     }
 }
 
-TEST_CASE("process_introspect: boot_session_prefix folds an upper-case UUID", "[process_introspect]") {
+TEST_CASE("processes inspect: boot_session_prefix folds an upper-case UUID", "[processes_inspect]") {
     const std::string upper = "0123ABCD-4567-89AB-CDEF-0123456789AB";
     const auto p = boot_session_prefix(upper);
     REQUIRE(p.has_value());
@@ -692,8 +692,8 @@ TEST_CASE("process_introspect: boot_session_prefix folds an upper-case UUID", "[
     CHECK_FALSE(boot_session_prefix("0123-BCD-4567").has_value());
 }
 
-TEST_CASE("process_introspect: mac_identity_number folds both start stamps",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: mac_identity_number folds both start stamps",
+          "[processes_inspect]") {
     // Golden values from an independent FNV-1a implementation over the little-endian bytes of
     // (sec * 1e6 + usec) and the monotonic stamp.
     CHECK(mac_identity_number(1700000000, 123456, 10088783211851ULL) ==
@@ -714,7 +714,7 @@ TEST_CASE("process_introspect: mac_identity_number folds both start stamps",
     CHECK(std::to_string(*mac_identity_number(1, 0, UINT64_MAX)).size() <= 20);
 }
 
-TEST_CASE("process_introspect: mac_start_number joins sec and usec", "[process_introspect]") {
+TEST_CASE("processes inspect: mac_start_number joins sec and usec", "[processes_inspect]") {
     CHECK(mac_start_number(1700000000, 123456) == std::optional<std::uint64_t>{1700000000123456ULL});
     CHECK(mac_start_number(1, 0) == std::optional<std::uint64_t>{1000000ULL});
     CHECK(mac_start_number(1, 999999) == std::optional<std::uint64_t>{1999999ULL});
@@ -727,15 +727,15 @@ TEST_CASE("process_introspect: mac_start_number joins sec and usec", "[process_i
     CHECK(valid_start_time_token(start_time_token("0123abcd", *n)));
 }
 
-TEST_CASE("process_introspect: mac_nice accepts only -20..20", "[process_introspect]") {
+TEST_CASE("processes inspect: mac_nice accepts only -20..20", "[processes_inspect]") {
     for (const int ok : {0, 20, -5, -20})
         CHECK(mac_nice(ok) == std::optional<int>{ok});
     for (const int bad : {21, -21, 128})
         CHECK_FALSE(mac_nice(bad).has_value());
 }
 
-TEST_CASE("process_introspect: format_sched_nice_only emits dashes for what libproc lacks",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: format_sched_nice_only emits dashes for what libproc lacks",
+          "[processes_inspect]") {
     CHECK(format_sched_nice_only(0) == "sched|-|0|-|-");
     CHECK(format_sched_nice_only(7) == "sched|-|7|-|-");
     CHECK(format_sched_nice_only(-5) == "sched|-|-5|-|-");
@@ -743,7 +743,7 @@ TEST_CASE("process_introspect: format_sched_nice_only emits dashes for what libp
 
 // ---- Windows pure core ---------------------------------------------------------------------
 
-TEST_CASE("process_introspect: win_facet_answer rules every facet", "[process_introspect]") {
+TEST_CASE("processes inspect: win_facet_answer rules every facet", "[processes_inspect]") {
     struct Expect {
         std::string_view facet;
         WinFacetAnswer answer;
@@ -765,8 +765,8 @@ TEST_CASE("process_introspect: win_facet_answer rules every facet", "[process_in
     }
 }
 
-TEST_CASE("process_introspect: win_priority_token maps the six classes only",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: win_priority_token maps the six classes only",
+          "[processes_inspect]") {
     // The Win32 values as numbers, so a wrong mirrored constant fails here on every OS.
     const std::pair<std::uint32_t, std::string_view> known[] = {
         {0x40, "win_idle"},           {0x4000, "win_below_normal"}, {0x20, "win_normal"},
@@ -780,7 +780,7 @@ TEST_CASE("process_introspect: win_priority_token maps the six classes only",
         CHECK_FALSE(win_priority_token(bad).has_value());
 }
 
-TEST_CASE("process_introspect: win_cpu_list writes the Linux list shape", "[process_introspect]") {
+TEST_CASE("processes inspect: win_cpu_list writes the Linux list shape", "[processes_inspect]") {
     CHECK(win_cpu_list(0x1) == "0");
     CHECK(win_cpu_list(0x3) == "0-1");
     CHECK(win_cpu_list(0xFF) == "0-7");
@@ -791,16 +791,16 @@ TEST_CASE("process_introspect: win_cpu_list writes the Linux list shape", "[proc
     CHECK(win_cpu_list(0).empty());
 }
 
-TEST_CASE("process_introspect: a Windows creation FILETIME fits the start-time token",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: a Windows creation FILETIME fits the start-time token",
+          "[processes_inspect]") {
     for (const std::uint64_t ft : {std::uint64_t{1}, std::uint64_t{133000000000000001ULL},
                                    ~std::uint64_t{0}})
         CHECK(valid_start_time_token(start_time_token(kWinBootPart, ft)));
     CHECK(start_time_token(kWinBootPart, 133000000000000001ULL) == "00000000.133000000000000001");
 }
 
-TEST_CASE("process_introspect: format_sched_win emits dashes for what Windows lacks",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: format_sched_win emits dashes for what Windows lacks",
+          "[processes_inspect]") {
     CHECK(format_sched_win("win_normal", "0-7") == "sched|win_normal|-|-|0-7");
     CHECK(format_sched_win("win_idle", "-") == "sched|win_idle|-|-|-");
 }

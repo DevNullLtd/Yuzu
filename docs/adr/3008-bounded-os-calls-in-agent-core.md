@@ -205,8 +205,8 @@ call together.
   `enumerate_hku_subkeys_checked` or `with_user_hive` are `autoruns`, `echo`, `file_search`, `installed_apps`,
   `license_scan`, `msi_packages`, `privacy_permissions`, `registry`, `virtualization` and `vuln_scan`: each moves to
   the bounded read in its own change.
-- One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
-  type, and that header includes the driver. Instantiating the driver there does not compile
+- One transitive exception: the `inspect` sources of `processes` include `proc_snapshot_read.hpp`
+  for its status type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
 - Production functions take no default argument and no `std::function`. The `_for_test` seams are
   for test binaries.

@@ -8,7 +8,7 @@
  * (`yuzu::shared::bounded_call_ex`), and a detached thread whose code lives in a plugin shared
  * object is killed by dlclose() / FreeLibrary() of that plugin (see dism_bounded_call.hpp). A
  * plugin calls the exported agent-core functions and never instantiates the driver. It may still
- * SEE these declarations: proc_snapshot_read.hpp includes this header and the process_introspect
+ * SEE these declarations: proc_snapshot_read.hpp includes this header and the processes
  * plugin includes that one for its status type. Instantiating the driver there does not compile:
  * yuzu_agent_core_dep defines YUZU_AGENT_CORE_CONSUMER, which only a test image may override.
  *

@@ -11,6 +11,12 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: per-process inspection is the `inspect` action of `processes`, on `Inventory:Read` with no approval
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**What this build does.** `inspect` is an action of the `processes` plugin and reads one facet of one process. A dispatch may name one device, a group or every device, and a pid is per device, so each device reads whichever process holds that pid there. Its definition id is `crossplatform.process_introspect.inspect`. It runs on `Inventory:Read` with no approval and is on by default; `PUT /api/v1/plugin-config/processes/kill-switch?action=inspect` with `{"enabled":false}` turns it off. Its stored rows are ordinary rows: a caller with `Response:Read` over the device reads them, and `Forensics:Read` is not asked. With RBAC off, the default, every signed-in user reads them; to limit who reads them, turn RBAC on and give `Response:Read` to those people alone. A read of these rows writes no `response.forensics.read` audit row. Status tokens read `<os>:processes:inspect:<...>`, except the three request-validation tokens `processes:inspect:invalid_pid`, `processes:inspect:invalid_facet` and `processes:inspect:invalid_start_time` and the leg-exception token `<os>:leg:exception`. A process read that does not complete (`deadline_exceeded`, `abandoned_call_pending`, `call_in_progress`) answers `CONSTRAINED`. A result-set column matcher reads `limit` and `sched` rows only. No plugin is named `process_introspect`.
+
 ## ⚠️ Breaking: a collection settings write requires `watched_services`, and the `protection` source reports the services it lists
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.

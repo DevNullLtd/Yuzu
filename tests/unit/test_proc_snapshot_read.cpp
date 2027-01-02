@@ -20,6 +20,7 @@
 
 #include <yuzu/agent/proc_snapshot_read.hpp>
 
+#include "bounded_run.hpp" // agents/core/src
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
@@ -323,8 +324,9 @@ TEST_CASE("a Rejected admission releases the slot", "[proc_snapshot][agent]") {
         REQUIRE(parked.status == yuzu::shared::BoundedCallStatus::TimedOut);
     }
 
-    const auto r = yuzu::agent::detail::bounded_proc_snapshot(
-        slot, 1, 5000ms, [](int) { return ProcSnapshot{}; });
+    const auto r = yuzu::agent::bounded_run::run_bounded_read<yuzu::agent::ProcSnapshotResult>(
+        slot, 5000ms, yuzu::agent::SlotWait::none, "test read",
+        [] { return yuzu::agent::ProcSnapshotResult{}; });
     CHECK(r.status == ProcSnapshotStatus::Rejected);
     // The worker never ran, so the caller released the slot: it is acquirable again.
     CHECK(slot.try_acquire().result == yuzu::agent::ProcSnapshotSlot::Acquire::acquired);
@@ -377,8 +379,9 @@ TEST_CASE("the slot sequences free, busy, abandoned and release", "[proc_snapsho
 TEST_CASE("a throwing reader unwinds through the releaser: never Abandoned afterwards",
           "[proc_snapshot][agent]") {
     static yuzu::agent::ProcSnapshotSlot slot; // outlives any worker
-    const auto r = yuzu::agent::detail::bounded_proc_snapshot(
-        slot, 1, 30000ms, [](int) -> ProcSnapshot { throw 1; });
+    const auto r = yuzu::agent::bounded_run::run_bounded_read<yuzu::agent::ProcSnapshotResult>(
+        slot, 30000ms, yuzu::agent::SlotWait::none, "test read",
+        []() -> yuzu::agent::ProcSnapshotResult { throw 1; });
     CHECK(r.status == ProcSnapshotStatus::TimedOut);
     // The releaser ran during the unwind, before the caller was woken, so the slot is free
     // deterministically (no wait), and the caller's mark_abandoned was a no-op.

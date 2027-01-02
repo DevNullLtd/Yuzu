@@ -308,6 +308,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
     {"processes", "detail", kWin | kLin | kMac},
+    {"processes", "inspect", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
     {"processes", "list_tree", kWin | kLin | kMac},
@@ -348,8 +349,6 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"services", "set_start_mode", kWin | kLin | kMac},
     // remote_access_audit: Linux is constrained, macOS supported, Windows `planned` (applicable).
     {"remote_access_audit", "list", kWin | kLin | kMac},
-    // process_introspect: constrained on Linux, macOS and Windows (applicable on all three).
-    {"process_introspect", "inspect", kWin | kLin | kMac},
     // files: search is constrained on Linux, macOS and Windows; package_files is constrained on
     // Linux, and macOS and Windows are `planned` (applicable on all three: a planned leg is still
     // dispatchable and answers unsupported).

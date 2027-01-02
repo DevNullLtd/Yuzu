@@ -172,7 +172,7 @@ never added for new code.
 
 | Decision | Shipped behaviour that does not meet it | Where |
 |---|---|---|
-| D1, D8 | A direct read of `/proc/mounts`, `/proc/self/mountinfo`, `getmntinfo_r_np` or `getfsstat` with its own bounds and parse. | `agents/core/src/dex_linux_collector.cpp`, `agents/plugins/echo/src/echo_mapdrive_collector.cpp`, `echo_removable_collector.cpp`, `echo_removable_diskarb.mm`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp`, `agents/plugins/process_introspect/src/process_introspect_linux.cpp`, `agents/plugins/vuln_scan/src/config_checks.hpp` |
+| D1, D8 | A direct read of `/proc/mounts`, `/proc/self/mountinfo`, `getmntinfo_r_np` or `getfsstat` with its own bounds and parse. | `agents/core/src/dex_linux_collector.cpp`, `agents/plugins/echo/src/echo_mapdrive_collector.cpp`, `echo_removable_collector.cpp`, `echo_removable_diskarb.mm`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp`, `agents/plugins/processes/src/processes_inspect_linux.cpp`, `agents/plugins/vuln_scan/src/config_checks.hpp` |
 | D4, invariant 2 | A walk that opens candidate paths when the mount table cannot be read. | `agents/plugins/runtimes/src/runtimes_macos_parsers.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher other than the one of D6. | `agents/shared/local_path_policy.hpp`, `agents/shared/fs_walk_posix.hpp`, `agents/core/src/file_content_write.cpp`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/files/src/file_search_request.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher of the plugin's own. | `agents/plugins/components/src/component_fs_posix.cpp` |

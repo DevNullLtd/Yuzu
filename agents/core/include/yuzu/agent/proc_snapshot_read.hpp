@@ -2,7 +2,7 @@
 
 /**
  * proc_snapshot_read.hpp -- bounded, abandonable read of ONE process for the macOS (libproc, SRE-1,
- * UP-3) and Windows (one limited-rights process handle) legs of the process_introspect plugin.
+ * UP-3) and Windows (one limited-rights process handle) legs of the processes plugin's inspect action.
  *
  * WHY THIS LIVES IN AGENT-CORE
  * ----------------------------
@@ -29,7 +29,7 @@
  * WHAT IS READ
  * ------------
  * Numbers and flags only, never process text. The plugin's lexical gate
- * (tests/test_process_introspect_no_task_port_lexical.py) scans this unit's source too.
+ * (tests/test_processes_inspect_no_task_port_lexical.py) scans this unit's source too.
  *
  * macOS: public libproc only: one proc_pidinfo(PROC_PIDTBSDINFO) for the wall-clock start stamp
  * and the nice value, then one proc_pid_rusage(RUSAGE_INFO_V0) for ri_proc_start_abstime, the
@@ -45,7 +45,6 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <utility>
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
@@ -95,25 +94,6 @@ struct ProcSnapshotResult {
 inline constexpr std::chrono::milliseconds kProcSnapshotDeadline{5000};
 
 using ProcSnapshotSlot = SingleFlightSlot;
-
-namespace detail {
-
-/// Header-only so tests can instantiate it in their own image. `reader` is a callable
-/// `ProcSnapshot(int pid)`; `slot` must outlive any abandoned worker (never destroyed).
-template <typename Reader>
-ProcSnapshotResult bounded_proc_snapshot(ProcSnapshotSlot& slot, int pid,
-                                         std::chrono::milliseconds deadline, Reader reader) {
-    const auto flight = bounded_single_flight(
-        slot, deadline, SlotWait::none,
-        [pid, reader = std::move(reader)]() mutable -> ProcSnapshot { return reader(pid); });
-    ProcSnapshotResult out;
-    out.status = flight.status;
-    if (flight.value)
-        out.snap = *flight.value;
-    return out;
-}
-
-} // namespace detail
 
 /// Read one process in ONE bounded call. Linux builds answer Completed with err = ENOSYS.
 /// Out-of-line (agent-core only).

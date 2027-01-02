@@ -1,5 +1,5 @@
 /**
- * test_process_introspect_local_dispatcher.cpp -- loads the ACTUAL built process_introspect plugin
+ * test_processes_inspect_local_dispatcher.cpp -- loads the ACTUAL built processes plugin
  * via PluginHandle::load and drives `inspect` through yuzu::agent::LocalDispatcher, so the real
  * per-OS leg executes on the build host. Modelled on test_remote_access_audit_local_dispatcher.cpp.
  *
@@ -14,7 +14,7 @@
  * The Windows cases use the test's own pid too: sched has the closed shape (no host value
  * pinned), the token links one inspect to the next and one unsupported facet answers one row.
  *
- * Tagged [process_introspect] ONLY: a carved tag would move a case to another shard.
+ * Tagged [processes_inspect] ONLY: a carved tag would move a case to another shard.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -60,10 +60,10 @@ namespace {
 #endif
 void require_plugin_or_skip() {
     if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
-        FAIL("process_introspect plugin library not found under meson test -- the plugin did not "
+        FAIL("processes inspect library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
-    WARN("process_introspect plugin library not found -- skipping the LocalDispatcher round-trip");
+    WARN("processes inspect library not found -- skipping the LocalDispatcher round-trip");
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -78,7 +78,7 @@ constexpr const char* kPluginExt = ".so";
 #endif
 
 fs::path find_plugin() {
-    const std::string lib_name = std::string{"process_introspect"} + kPluginExt;
+    const std::string lib_name = std::string{"processes"} + kPluginExt;
     std::vector<fs::path> candidates;
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -89,12 +89,12 @@ fs::path find_plugin() {
 #pragma warning(pop)
 #endif
     if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "process_introspect" /
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "processes" /
                                 lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "process_introspect" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "process_introspect" / lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "processes" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "processes" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "process_introspect" / lib_name);
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "processes" / lib_name);
     for (const auto& c : candidates)
         if (std::error_code ec; fs::exists(c, ec))
             return c;
@@ -144,26 +144,32 @@ std::string own_pid() {
 
 } // namespace
 
-TEST_CASE("process_introspect plugin: one action, constrained on all three OSes",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: listed by the processes plugin, constrained on all three OSes",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
-    CHECK(std::string_view{plugin->descriptor->name} == "process_introspect");
+    CHECK(std::string_view{plugin->descriptor->name} == "processes");
+    bool listed = false;
+    for (const char* const* a = plugin->descriptor->actions; *a != nullptr; ++a)
+        listed = listed || std::string_view{*a} == "inspect";
+    CHECK(listed);
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 1);
-    const auto& d = plugin->descriptor->action_descriptors[0];
-    CHECK(std::string_view{d.action} == "inspect");
-    CHECK(d.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.windows_leg.rung == 1);
+    const YuzuActionDescriptor* d = nullptr;
+    for (std::size_t n = 0; n < plugin->descriptor->action_descriptor_count; ++n)
+        if (std::string_view{plugin->descriptor->action_descriptors[n].action} == "inspect")
+            d = &plugin->descriptor->action_descriptors[n];
+    REQUIRE(d != nullptr);
+    CHECK(d->linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->windows_leg.rung == 1);
 }
 
-TEST_CASE("process_introspect plugin: an unknown action is refused with one non-status line",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: an unknown action is refused with one non-status line",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -177,8 +183,8 @@ TEST_CASE("process_introspect plugin: an unknown action is refused with one non-
     CHECK(rows[0] == "unknown action: no_such_action");
 }
 
-TEST_CASE("process_introspect plugin: invalid parameters are refused with a typed token on every OS",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: invalid parameters are refused with a typed token on every OS",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -188,11 +194,11 @@ TEST_CASE("process_introspect plugin: invalid parameters are refused with a type
         std::string pid, facet, start_time, token;
     };
     const Case cases[] = {
-        {"abc", "caps", "", "process_introspect:invalid_pid"},
-        {"", "caps", "", "process_introspect:invalid_pid"},
-        {"4242", "", "", "process_introspect:invalid_facet"},
-        {"4242", "all", "", "process_introspect:invalid_facet"},
-        {"4242", "caps", "zz", "process_introspect:invalid_start_time"},
+        {"abc", "caps", "", "processes:inspect:invalid_pid"},
+        {"", "caps", "", "processes:inspect:invalid_pid"},
+        {"4242", "", "", "processes:inspect:invalid_facet"},
+        {"4242", "all", "", "processes:inspect:invalid_facet"},
+        {"4242", "caps", "zz", "processes:inspect:invalid_start_time"},
     };
     for (const auto& c : cases) {
         const auto r = inspect(*plugin, c.pid, c.facet, c.start_time);
@@ -207,8 +213,8 @@ TEST_CASE("process_introspect plugin: invalid parameters are refused with a type
 
 #if defined(__linux__)
 
-TEST_CASE("process_introspect plugin (Linux): each facet of the test's own pid has the closed shape",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): each facet of the test's own pid has the closed shape",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -248,8 +254,8 @@ TEST_CASE("process_introspect plugin (Linux): each facet of the test's own pid h
     }
 }
 
-TEST_CASE("process_introspect plugin (Linux): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -283,12 +289,12 @@ TEST_CASE("process_introspect plugin (Linux): the start_time token from one insp
     CHECK(reused.rc == 0);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|linux:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|linux:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (Linux): a pid that cannot exist answers a typed not-found",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): a pid that cannot exist answers a typed not-found",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -299,16 +305,16 @@ TEST_CASE("process_introspect plugin (Linux): a pid that cannot exist answers a 
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1); // no data rows
     // Host-independent: a CI host may mount /proc with hidepid.
-    CHECK((rows[0] == "status|inspect|unavailable|linux:process_introspect:no_such_process" ||
-           rows[0] == "status|inspect|unavailable|linux:process_introspect:no_such_process_or_hidden"));
+    CHECK((rows[0] == "status|inspect|unavailable|linux:processes:inspect:no_such_process" ||
+           rows[0] == "status|inspect|unavailable|linux:processes:inspect:no_such_process_or_hidden"));
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
 
 #elif defined(__APPLE__)
 
-TEST_CASE("process_introspect plugin (macOS): sched of the test's own pid answers the nice value",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): sched of the test's own pid answers the nice value",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -319,7 +325,7 @@ TEST_CASE("process_introspect plugin (macOS): sched of the test's own pid answer
     CHECK(r.rc == 0);
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 3);
-    CHECK(rows[0] == "status|inspect|constrained|macos:process_introspect:sched:nice_only");
+    CHECK(rows[0] == "status|inspect|constrained|macos:processes:inspect:sched:nice_only");
     const std::string expect_prefix = "target|" + own_pid() + "|";
     CHECK(rows[1].starts_with(expect_prefix));
     CHECK(rows[1].ends_with("|sched"));
@@ -336,8 +342,8 @@ TEST_CASE("process_introspect plugin (macOS): sched of the test's own pid answer
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }
 
-TEST_CASE("process_introspect plugin (macOS): the five unsupported facets answer one status row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): the five unsupported facets answer one status row",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -360,14 +366,14 @@ TEST_CASE("process_introspect plugin (macOS): the five unsupported facets answer
         CHECK(r.rc == 0);
         const auto rows = captured_rows(r.captured);
         REQUIRE(rows.size() == 1);
-        CHECK(rows[0] == std::string{"status|inspect|unsupported|macos:process_introspect:"} + c.token);
+        CHECK(rows[0] == std::string{"status|inspect|unsupported|macos:processes:inspect:"} + c.token);
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
         CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
     }
 }
 
-TEST_CASE("process_introspect plugin (macOS): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -392,12 +398,12 @@ TEST_CASE("process_introspect plugin (macOS): the start_time token from one insp
     const auto reused = inspect(*plugin, own_pid(), "sched", other);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|macos:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|macos:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (macOS): a pid that cannot exist answers no_such_process",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): a pid that cannot exist answers no_such_process",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -407,15 +413,15 @@ TEST_CASE("process_introspect plugin (macOS): a pid that cannot exist answers no
     CHECK(r.rc == 0);
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|macos:process_introspect:no_such_process");
+    CHECK(rows[0] == "status|inspect|unavailable|macos:processes:inspect:no_such_process");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
 
 #else // Windows
 
-TEST_CASE("process_introspect plugin (Windows): sched of the test's own pid has the closed shape",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): sched of the test's own pid has the closed shape",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -426,7 +432,7 @@ TEST_CASE("process_introspect plugin (Windows): sched of the test's own pid has 
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 3);
     CHECK(rows[0] ==
-          "status|inspect|constrained|windows:process_introspect:sched:class_and_affinity");
+          "status|inspect|constrained|windows:processes:inspect:sched:class_and_affinity");
     const std::regex target_shape{R"(^target\|)" + own_pid() +
                                   R"(\|00000000\.[0-9]{1,20}\|sched$)"};
     CHECK(std::regex_match(rows[1], target_shape));
@@ -437,8 +443,8 @@ TEST_CASE("process_introspect plugin (Windows): sched of the test's own pid has 
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }
 
-TEST_CASE("process_introspect plugin (Windows): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -463,12 +469,12 @@ TEST_CASE("process_introspect plugin (Windows): the start_time token from one in
     const auto reused = inspect(*plugin, own_pid(), "sched", other);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|windows:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|windows:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (Windows): an unsupported facet answers one status row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): an unsupported facet answers one status row",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -479,7 +485,7 @@ TEST_CASE("process_introspect plugin (Windows): an unsupported facet answers one
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1);
     CHECK(rows[0] ==
-          "status|inspect|unsupported|windows:process_introspect:caps:no_os_equivalent");
+          "status|inspect|unsupported|windows:processes:inspect:caps:no_os_equivalent");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }

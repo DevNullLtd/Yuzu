@@ -164,7 +164,6 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_mgmt_posture.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_shares.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_remote_access_audit.hpp",
-    "server/core/src/capability_decls/plugin_action_catalogue_process_introspect.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_files.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
@@ -262,8 +261,8 @@ FRAGMENT_FILES = [
 # = 253, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding to a
 # baseline. It ships off through an action-level kill-switch seed, not through its gate (until the
 # on-by-default change removed the seed).
-# process_introspect (inspect, +1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
-# file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (process_introspect + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# A one-action plugin fragment (+1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (that fragment + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # SAM-49 components python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
 # = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
@@ -294,6 +293,7 @@ FRAGMENT_FILES = [
 # certificates.login_keychain (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead): +1 on top of 282 = 283,
 # re-derived by running this test.
 # os_info.support_end and certificates.login_keychain are each +1 on top of 282, and the catalogue holds both: 284.
+# processes.inspect replaces one row of the same weight (net 0): 284.
 EXPECTED_TOTAL_ROWS = 284
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair

@@ -2,18 +2,10 @@
 ## The security posture of ONE process on ONE device: its resource limits, signal masks,
 ## capability sets, seccomp state, OOM scores and scheduling policy. Numbers, masks and fixed
 ## tokens only. Nothing is changed, signalled or attached to.
-## Plugin: process_introspect | Actions: inspect
+## Plugin: processes | Action: inspect
 ##
-## Gated behind the SAME Forensics securable execution_artifacts, privacy_permissions and
-## remote_access_audit use (Forensics:Read + AdminOrApproval: Administrator by default) and
-## SINGLE-TARGET -- exactly one device per dispatch. See this plugin's README
-## (agents/plugins/process_introspect/README.md) and
-## server/core/src/capability_decls/plugin_action_catalogue_process_introspect.hpp.
-##
-## DEFAULT-OFF: gated behind the server-side plugin-config kill switch
-## (`PluginConfigStore::seed_kill_switch_default_off`) -- an operator must explicitly
-## `PUT /api/v1/plugin-config/process_introspect/kill-switch {"enabled":true}` before this
-## action will dispatch.
+## See the plugin's README (agents/plugins/processes/README.md) and the `processes` `inspect` row
+## in server/core/src/capability_decls/plugin_action_catalogue_b.hpp.
 ##
 ## ONE action, one `facet` per request (no `all`, no list). Sources by facet on Linux, all read
 ## through one directory descriptor opened once on /proc/<pid>:
@@ -25,7 +17,7 @@
 ##   sched            /proc/<pid>/stat (policy, nice, rt priority) and status (Cpus_allowed_list)
 ##   macOS:           libproc only (one proc_pidinfo(PROC_PIDTBSDINFO) call, one
 ##                    proc_pid_rusage(RUSAGE_INFO_V0) call and the kern.bootsessionuuid sysctl), never a task port. sched answers the nice
-##                    value only (CONSTRAINED, macos:process_introspect:sched:nice_only, or
+##                    value only (CONSTRAINED, macos:processes:inspect:sched:nice_only, or
 ##                    sched:malformed for a nice value outside -20 to 20);
 ##                    resource_limits, sigmasks and oom answer `unsupported`
 ##                    (not_exposed_by_libproc) and caps and seccomp answer `unsupported`
@@ -34,7 +26,7 @@
 ##                    torn_read.
 ##   Windows:         one process handle with PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE
 ##                    only. sched answers the priority class and the primary processor group's CPU
-##                    list (CONSTRAINED, windows:process_introspect:sched:class_and_affinity, or
+##                    list (CONSTRAINED, windows:processes:inspect:sched:class_and_affinity, or
 ##                    sched:unreadable, sched:malformed or sched:affinity_outside_primary_group);
 ##                    resource_limits answers `unsupported` (not_exposed_for_another_process) and
 ##                    sigmasks, caps, seccomp and oom answer `unsupported` (no_os_equivalent).
@@ -54,8 +46,8 @@ metadata:
     Inspects one process on one device and returns one facet of its security posture:
     resource_limits, sigmasks, caps, seccomp, oom or sched. Only numbers, masks and fixed
     tokens are returned; file or memory contents, environment values, socket payloads and
-    command-line arguments are never read or returned. Reads one process on one device per
-    request and is off until enabled. A pid that has been reused since an earlier inspect, or a
+    command-line arguments are never read or returned. Reads one process per device per
+    request. A pid that has been reused since an earlier inspect, or a
     process that changed during the read, is refused rather than guessed. The first row is a
     status row stating whether the read was complete. On Linux the read is made through
     /proc, and on a host that mounts /proc with hidepid 2 or above a pid that is not found reads
@@ -75,16 +67,15 @@ metadata:
     the process exited during the read.
     Take the pid from crossplatform.process.list; a degraded read is returned as CONSTRAINED,
     never as an empty OK, and no_such_process, no_such_process_or_hidden and pid_reused are
-    terminal while torn_read can be retried. Needs Forensics:Read, and a non-administrator
-    also needs an approval.
-  tags: [process, introspection, security, posture, forensics]
+    terminal while torn_read can be retried.
+  tags: [process, introspection, security, posture]
 
 spec:
   type: question
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: process_introspect
+    plugin: processes
     action: inspect
     concurrency: per-device
 
@@ -122,11 +113,15 @@ spec:
           pattern: "^([0-9a-f]{8}\\.[0-9]{1,20})?$"
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is constrained,
+    # unavailable or permission_denied and satisfies no column matcher is counted in agents_failed.
+    partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string
+        discriminator: true
         values: [status, target, limit, sigmask, cap, seccomp, oom, sched]
-        description: 'Row shape discriminator (field 0). Values: status, target, limit, sigmask, cap, seccomp, oom, sched.'
+        description: 'Row shape discriminator (field 0). Values: status, target, limit, sigmask, cap, seccomp, oom, sched. A result-set column matcher reads limit and sched rows only, and no status, target, seccomp, sigmask, cap or oom row.'
         example: sigmask
         platforms: [windows, linux, darwin]
       - name: field_1
@@ -141,7 +136,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:process_introspect:pid_reused, macos:process_introspect:sched:nice_only or windows:process_introspect:sched:class_and_affinity. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS and Windows.'
+        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:processes:inspect:pid_reused, macos:processes:inspect:sched:nice_only or windows:processes:inspect:sched:class_and_affinity. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS and Windows.'
         example: unlimited
         platforms: [windows, linux, darwin]
       - name: field_4
@@ -162,15 +157,15 @@ spec:
     ttlSeconds: 300
 
   approval:
-    mode: role-gated
+    mode: auto
 
   permissions:
-    executeRoles: [admin]
+    executeRoles: [endpoint-admin, endpoint-operator]
     authorRoles: [content-author]
 
   compatibility:
     minAgentVersion: 1.0.0
-    requiredPlugins: [process_introspect]
+    requiredPlugins: [processes]
 
 status:
   phase: active

@@ -12,6 +12,9 @@
  *   "query"       — Filter process list by case-insensitive name match.
  *   "detail"      — One row per process with its owner, times, memory, I/O and state, then
  *                   one summary row. Filters: pid, name, user, min_age.
+ *   "inspect"     — One facet of ONE numeric pid (resource_limits, sigmasks, caps, seccomp, oom,
+ *                   sched): numbers, masks and fixed tokens only, never file or memory contents,
+ *                   environment values or command-line arguments (processes_inspect_legs.hpp).
  *   "open_files"  — One row per open descriptor of a process (or of every process) with its kind,
  *                   path and, for a file, its SHA-256, then one summary row. Filters: pid, path,
  *                   sha256, kind. kind=mapped lists instead the files each process has mapped as
@@ -22,6 +25,7 @@
  *   proc|pid|name|sha256|path      (list_hashed; sha256/path empty if unresolved)
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
  *   process|... and summary|...    (detail; the columns are kDetailColumns)
+ *   status|inspect|... and one row per value (inspect; processes_inspect_parsers.hpp)
  *   descriptor|... and summary|... (open_files; the columns are kOpenFilesColumns)
  *   error|not_listed|<cause>       (list / list_hashed / list_tree / query, when the OS gave no
  *                                   listing: <cause> is os_error_<code> or empty; the command fails)
@@ -39,6 +43,7 @@
 
 #include "processes_detail_answer.hpp"
 #include "processes_filters.hpp"
+#include "processes_inspect_legs.hpp"
 #include "processes_open_files_answer.hpp"
 #include "processes_rows.hpp"
 
@@ -775,6 +780,63 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied"},
     },
     {
+        /* .action      = */ "inspect",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded reads of /proc/<pid>/{stat,status,limits,oom_score,oom_score_adj} through one "
+         "directory descriptor opened once per dispatch",
+         "constrained: six facets (resource_limits, sigmasks, caps, seccomp, oom, sched), one "
+         "facet per dispatch; numbers, masks and fixed tokens only; a supplied start_time that "
+         "does not match is refused as pid_reused and a process that changed during the read "
+         "as torn_read; on a /proc mounted with hidepid 2 or above a pid that is not found "
+         "answers no_such_process_or_hidden (the mount table is read only then), and another "
+         "account's process is hidden there only from an agent without CAP_SYS_PTRACE, which "
+         "the packaged unit holds; a thread id reads that thread; an exec during the read is "
+         "not detected"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "libproc proc_pidinfo(PROC_PIDTBSDINFO) and proc_pid_rusage(RUSAGE_INFO_V0), and the "
+         "kern.bootsessionuuid sysctl; no task port",
+         "constrained: of the six facets only sched is read, and of it only the nice value "
+         "(policy, realtime priority and CPU list read as a dash); resource_limits, sigmasks and "
+         "oom are not exposed by libproc and caps and seccomp have no macOS equivalent, so each "
+         "answers one unsupported status row and reads nothing; these answers and the constrained "
+         "sched status are permanent, not a degraded read: do not retry or alert on them; a "
+         "process of another account answers permission_denied unless the agent runs as root "
+         "(root not measured); for sched, a supplied start_time that does not match is refused "
+         "as pid_reused (the other five facets are answered before any read and never check it); "
+         "both libproc calls share one 5 second deadline: an unanswered call reads "
+         "deadline_exceeded, while that call is still blocked in the kernel the next dispatch reads "
+         "abandoned_call_pending instead of starting another, and a dispatch that overlaps "
+         "another's healthy read reads "
+         "call_in_progress (each is one constrained status row and no other row); "
+         "the token folds the wall-clock start with the monotonic start stamp (one more libproc "
+         "call, proc_pid_rusage(RUSAGE_INFO_V0)), so a pid recycled after a wall-clock step still "
+         "reads pid_reused; "
+         "the start time survives an exec, so the token does not tell a program from the one it "
+         "exec'd into"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE only, then "
+         "GetProcessId, WaitForSingleObject, GetProcessTimes, GetPriorityClass and "
+         "GetProcessAffinityMask on that one handle, in agent-core's bounded worker",
+         "constrained: of the six facets only sched is read: the priority class and the CPU list "
+         "of the process's primary processor group (nice and realtime priority read as a dash); "
+         "resource_limits is not exposed for another process and sigmasks, caps, seccomp and oom "
+         "have no Windows equivalent here, so each answers one unsupported status row and reads "
+         "nothing; these answers and the constrained sched status are permanent, not a degraded "
+         "read: do not retry or alert on them; permission_denied only when the kernel refuses the "
+         "open; for sched, a supplied start_time that does not match is refused as pid_reused "
+         "(the other five facets are answered before any read and never check it) and a process "
+         "that exits during the read as torn_read; the read has a 5 second deadline: an "
+         "unanswered call reads deadline_exceeded, while that call is still blocked the next "
+         "dispatch reads abandoned_call_pending instead of starting another, and a dispatch that "
+         "overlaps another's healthy read reads call_in_progress (each is one constrained status "
+         "row and no other row); the token's boot part is 00000000 and the rest is the process "
+         "creation time, so two processes with one pid and one 100 ns creation time are not told "
+         "apart"},
+    },
+    {
         /* .action      = */ "open_files",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -803,6 +865,20 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
 };
 
+// This build's inspect leg and its exception token, defined together.
+#if defined(__linux__)
+constexpr yuzu::processes::inspect::LegFn kInspectLeg = &yuzu::processes::inspect::run_linux;
+constexpr const char* kInspectLegExceptionToken = "linux:leg:exception";
+#elif defined(__APPLE__)
+constexpr yuzu::processes::inspect::LegFn kInspectLeg = &yuzu::processes::inspect::run_macos;
+constexpr const char* kInspectLegExceptionToken = "macos:leg:exception";
+#elif defined(_WIN32)
+constexpr yuzu::processes::inspect::LegFn kInspectLeg = &yuzu::processes::inspect::run_windows;
+constexpr const char* kInspectLegExceptionToken = "windows:leg:exception";
+#else
+#error "processes inspect: unsupported platform"
+#endif
+
 } // namespace
 
 class ProcessesPlugin final : public yuzu::Plugin {
@@ -810,12 +886,12 @@ public:
     std::string_view name() const noexcept override { return "processes"; }
     std::string_view version() const noexcept override { return "0.1.0"; }
     std::string_view description() const noexcept override {
-        return "Process listing — enumerate and query running processes";
+        return "Process listing — enumerate and query running processes; inspect one process";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list",   "list_hashed", "list_tree", "query",
-                                     "detail", "open_files",  nullptr};
+        static const char* acts[] = {"list",    "list_hashed", "list_tree", "query", "detail",
+                                     "inspect", "open_files",  nullptr};
         return acts;
     }
 
@@ -846,6 +922,11 @@ public:
         }
         if (action == "detail") {
             return do_detail(ctx, params);
+        }
+        if (action == "inspect") {
+            return yuzu::processes::inspect::execute_inspect(
+                ctx, params.get("pid"), params.get("facet"), params.get("start_time"), kInspectLeg,
+                kInspectLegExceptionToken);
         }
         if (action == "open_files") {
             return do_open_files(ctx, params);

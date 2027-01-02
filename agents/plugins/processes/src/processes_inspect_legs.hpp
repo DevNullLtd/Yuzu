@@ -1,12 +1,12 @@
 /**
- * process_introspect_legs.hpp -- the seam between the plugin TU and the per-OS shell TUs
- * (process_introspect_linux.cpp, process_introspect_macos.cpp, process_introspect_windows.cpp).
+ * processes_inspect_legs.hpp -- the seam between the plugin TU and the per-OS shell TUs
+ * (processes_inspect_linux.cpp, processes_inspect_macos.cpp, processes_inspect_windows.cpp).
  *
  * Holds the request grammar check (parse_request), the pure errno classification (the ONLY place
  * an errno is interpreted; classify_win_open_error is its Win32 counterpart), the injected /proc,
  * libproc and agent-core boundaries (ProcSource, MacSource, WinSource), the OS-free decisions
  * (inspect_linux, inspect_macos, inspect_windows), report (the SINGLE writer of the
- * `status|inspect|...` row) and execute_inspect (the plugin's whole execute() body and its ONE
+ * `status|inspect|...` row) and execute_inspect (the inspect action's whole body and its ONE
  * try/catch). Everything here compiles on every OS so the decisions are unit-tested on every OS
  * over an in-memory fake source; the shells only bind syscalls.
  *
@@ -33,10 +33,9 @@
  */
 #pragma once
 
-#include "process_introspect_parsers.hpp"
+#include "processes_inspect_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
-#include <wire_utf8.hpp>
 #include <yuzu/agent/bounded_status.hpp>     // bounded_cause
 #include <yuzu/agent/proc_snapshot_read.hpp> // ProcSnapshotResult (header-only types)
 #include <yuzu/plugin.hpp>
@@ -54,7 +53,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 // ---------------------------------------------------------------------------
 // Request
@@ -73,12 +72,12 @@ struct Request {
 parse_request(std::string_view pid, std::string_view facet, std::string_view start_time) {
     const auto p = parse_pid(pid);
     if (!p)
-        return std::unexpected{std::string_view{"process_introspect:invalid_pid"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_pid"}};
     const auto f = parse_facet(facet);
     if (!f)
-        return std::unexpected{std::string_view{"process_introspect:invalid_facet"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_facet"}};
     if (!start_time.empty() && !valid_start_time_token(start_time))
-        return std::unexpected{std::string_view{"process_introspect:invalid_start_time"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_start_time"}};
     return Request{*p, *f, std::string{start_time}};
 }
 
@@ -199,9 +198,9 @@ inline void report(yuzu::CommandContext& ctx, const Inspection& r) {
 
 namespace detail {
 
-inline constexpr std::string_view kTok = "linux:process_introspect:";
-inline constexpr std::string_view kMacTok = "macos:process_introspect:";
-inline constexpr std::string_view kWinTok = "windows:process_introspect:";
+inline constexpr std::string_view kTok = "linux:processes:inspect:";
+inline constexpr std::string_view kMacTok = "macos:processes:inspect:";
+inline constexpr std::string_view kWinTok = "windows:processes:inspect:";
 
 [[nodiscard]] inline Inspection refuse(StatusState s, std::string_view cause,
                                        std::string_view tok = kTok) {
@@ -494,14 +493,14 @@ struct MacSource {
                           {}};
 
     const MacBsdInfo b = src.bsdinfo();
-    // A bounded call that did not answer is never an empty success and never `supported`: the
-    // named token says which, and the status is the same `unavailable` as every identity refusal.
+    // A bounded call that did not complete is `constrained` (ADR-3008 D4), never an empty success
+    // and never `supported`: the named token says which, and no other row is written.
     if (b.bound == MacBsdInfo::Bound::deadline_exceeded)
-        return refuse(StatusState::unavailable, "deadline_exceeded", kMacTok);
+        return refuse(StatusState::constrained, "deadline_exceeded", kMacTok);
     if (b.bound == MacBsdInfo::Bound::abandoned_pending)
-        return refuse(StatusState::unavailable, "abandoned_call_pending", kMacTok);
+        return refuse(StatusState::constrained, "abandoned_call_pending", kMacTok);
     if (b.bound == MacBsdInfo::Bound::call_in_progress)
-        return refuse(StatusState::unavailable, "call_in_progress", kMacTok);
+        return refuse(StatusState::constrained, "call_in_progress", kMacTok);
     switch (classify_macos_errno(b.err)) {
     case ReadState::ok:
         break;
@@ -589,8 +588,8 @@ struct WinSource {
                           {}};
 
     const yuzu::agent::ProcSnapshotResult r = src.snapshot();
-    if (r.status != yuzu::agent::ProcSnapshotStatus::Completed)
-        return refuse(StatusState::unavailable, yuzu::agent::bounded_cause(r.status), kWinTok);
+    if (r.status != yuzu::agent::ProcSnapshotStatus::Completed) // ADR-3008 D4
+        return refuse(StatusState::constrained, yuzu::agent::bounded_cause(r.status), kWinTok);
     const yuzu::agent::ProcSnapshot& s = r.snap;
     switch (classify_win_open_error(s.win_open_err)) {
     case ReadState::ok:
@@ -603,6 +602,8 @@ struct WinSource {
     case ReadState::io:
         return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
     }
+    if (s.win_opened_pid == 0) // GetProcessId failed: the handle names no process to judge
+        return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
     if (s.win_opened_pid != req.pid)
         return refuse(StatusState::unavailable, "no_such_process", kWinTok);
     if (s.win_wait_failed)
@@ -641,35 +642,28 @@ struct WinSource {
 }
 
 // ---------------------------------------------------------------------------
-// The plugin's execute() body
+// The inspect action's body
 // ---------------------------------------------------------------------------
 
 using LegFn = int (*)(yuzu::CommandContext&, const Request&);
 
-/// Linux shell (process_introspect_linux.cpp).
+/// Linux shell (processes_inspect_linux.cpp).
 int run_linux(yuzu::CommandContext& ctx, const Request& req);
 
-/// macOS shell (process_introspect_macos.cpp).
+/// macOS shell (processes_inspect_macos.cpp).
 int run_macos(yuzu::CommandContext& ctx, const Request& req);
 
-/// Windows shell (process_introspect_windows.cpp).
+/// Windows shell (processes_inspect_windows.cpp).
 int run_windows(yuzu::CommandContext& ctx, const Request& req);
 
-/// Dispatch, validation and the single ABI containment. An unknown action writes one non-status
-/// line and returns 1; an invalid parameter writes one `unavailable` status row and returns 1;
-/// a leg that throws gets one `unsupported` row carrying `leg_exception_token` and returns 0
-/// (1 if that recovery throws too, rather than unwind across the ABI). Validation runs before
-/// the leg on every OS.
-inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view action, std::string_view pid,
-                           std::string_view facet, std::string_view start_time, LegFn leg,
+/// Dispatch, validation and the single ABI containment. An invalid parameter writes one
+/// `unavailable` status row and returns 1; a leg that throws gets one `unsupported` row carrying
+/// `leg_exception_token` and returns 0 (1 if that recovery throws too, rather than unwind across
+/// the ABI). Validation runs before the leg on every OS.
+inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view pid, std::string_view facet,
+                           std::string_view start_time, LegFn leg,
                            std::string_view leg_exception_token) {
     try {
-        if (action != "inspect") {
-            std::string a{action};
-            yuzu::shared::scrub_wire_bytes(a);
-            ctx.write_output("unknown action: " + yuzu::util::safe_output_field(a));
-            return 1;
-        }
         const auto req = parse_request(pid, facet, start_time);
         if (!req) {
             report(ctx, Inspection{StatusState::unavailable, std::string{req.error()}, {}});
@@ -686,4 +680,4 @@ inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view action, s
     }
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect

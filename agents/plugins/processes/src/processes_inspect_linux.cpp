@@ -1,9 +1,9 @@
 /**
- * process_introspect_linux.cpp -- the Linux shell: binds syscalls, decides nothing.
+ * processes_inspect_linux.cpp -- the Linux shell: binds syscalls, decides nothing.
  *
  * Opens /proc/<pid> ONCE as a directory descriptor (the leaf is not followed) and binds
  * ProcSource's readers to the shared no-follow bounded readers; every decision, including every
- * errno comparison, is in process_introspect_legs.hpp (inspect_linux) where it is unit-tested on
+ * errno comparison, is in processes_inspect_legs.hpp (inspect_linux) where it is unit-tested on
  * every OS. No subprocess, no ptrace, no /proc/<pid>/mem, no write.
  *
  * No deadline wrapper: none of stat, status, limits, oom_score or oom_score_adj takes the
@@ -13,14 +13,14 @@
  */
 #if defined(__linux__)
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <posix_secure_read.hpp>
 
 #include <string>
 #include <utility>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 namespace {
 
@@ -70,6 +70,6 @@ int run_linux(yuzu::CommandContext& ctx, const Request& req) {
     return 0;
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect
 
 #endif // __linux__

@@ -1236,22 +1236,6 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "evaluated), per-account authorized_keys key fingerprints with option names, and whether "
          "sshd is enabled; never a key comment, option value or key-file path; Linux and macOS, "
          "Windows is planned; read-only, default-off, Forensics:Read single-target"},
-        {"process_introspect.inspect",
-         "Per-process introspection of one pid, one facet per request (resource_limits, "
-         "sigmasks, caps, seccomp, oom, sched): numbers, masks and fixed tokens only, never "
-         "file or memory contents, environment values or command-line arguments; Linux, macOS "
-         "and Windows; on macOS sched reads only the nice value and a completed read "
-         "answers CONSTRAINED (sched:nice_only; sched:malformed for a nice value outside -20 to "
-         "20) while the other facets answer unsupported; on Windows sched reads only the "
-         "priority class and the primary processor group's CPU list and a completed read "
-         "answers CONSTRAINED (sched:class_and_affinity) while the other facets answer "
-         "unsupported; the nice_only, class_and_affinity and unsupported answers "
-         "are permanent, not a degraded read: do not retry or alert on them; read-only, "
-         "default-off, Forensics:Read single-target (a non-admin also needs approval); pid from "
-         "crossplatform.process.list; a degraded read is CONSTRAINED, never an empty OK; "
-         "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
-         "permission_denied on macOS means a process of another account (a retry does not help "
-         "unless the agent runs as root) and on Windows that the kernel refused the open"},
         {"files.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
@@ -1315,6 +1299,22 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"processes.query", "Filter processes by case-insensitive name match"},
         {"processes.detail", "Running processes with owner, times, memory, I/O and state, one row "
                              "each, filtered by pid, name, user or minimum age"},
+        {"processes.inspect",
+         "Per-process introspection of one pid, one facet per request (resource_limits, "
+         "sigmasks, caps, seccomp, oom, sched): numbers, masks and fixed tokens only, never "
+         "file or memory contents, environment values or command-line arguments; Linux, macOS "
+         "and Windows; on macOS sched reads only the nice value and a completed read "
+         "answers CONSTRAINED (sched:nice_only; sched:malformed for a nice value outside -20 to "
+         "20) while the other facets answer unsupported; on Windows sched reads only the "
+         "priority class and the primary processor group's CPU list and a completed read "
+         "answers CONSTRAINED (sched:class_and_affinity) while the other facets answer "
+         "unsupported; the nice_only, class_and_affinity and unsupported answers "
+         "are permanent, not a degraded read: do not retry or alert on them; read-only; "
+         "pid from "
+         "crossplatform.process.list; a degraded read is CONSTRAINED, never an empty OK; "
+         "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
+         "permission_denied on macOS means a process of another account (a retry does not help "
+         "unless the agent runs as root) and on Windows that the kernel refused the open"},
         {"processes.open_files", "Open descriptors of a process or of every process (kind, path, "
                                  "socket endpoints, SHA-256 of each file), filtered by pid, path, "
                                  "sha256 or kind"},

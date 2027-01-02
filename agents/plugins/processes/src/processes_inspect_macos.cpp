@@ -1,13 +1,13 @@
 /**
- * process_introspect_macos.cpp -- the macOS shell: binds the kernel reads, decides nothing.
+ * processes_inspect_macos.cpp -- the macOS shell: binds the kernel reads, decides nothing.
  *
  * The libproc call itself lives in agent-core (agents/core/src/proc_snapshot_read.cpp), behind a
  * deadline; this shell turns its answer into a MacBsdInfo and reads one sysctlbyname of
  * kern.bootsessionuuid per dispatch. No task port (task_for_pid and every mach_vm_* call are
- * banned and pinned by tests/test_process_introspect_no_task_port_lexical.py, which scans the
+ * banned and pinned by tests/test_processes_inspect_no_task_port_lexical.py, which scans the
  * agent-core unit too), no file descriptor, no handle, no thread of its own, no subprocess, no
  * write. Every decision, including every errno comparison and every deadline answer, is in
- * process_introspect_legs.hpp (inspect_macos), unit-tested on every OS.
+ * processes_inspect_legs.hpp (inspect_macos), unit-tested on every OS.
  *
  * One bounded read per dispatch: the wall-clock start stamp and the nice value are fields of ONE
  * proc_pidinfo snapshot, so there is nothing a second read of them could protect (the Linux
@@ -35,7 +35,7 @@
  */
 #if defined(__APPLE__)
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <sys/sysctl.h>
 
@@ -44,7 +44,7 @@
 #include <cerrno>
 #include <cstring>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 int run_macos(yuzu::CommandContext& ctx, const Request& req) {
     MacSource src;
@@ -76,6 +76,6 @@ int run_macos(yuzu::CommandContext& ctx, const Request& req) {
     return 0;
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect
 
 #endif // __APPLE__

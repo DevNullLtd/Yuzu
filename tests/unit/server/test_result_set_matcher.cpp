@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server::rs_matcher;
@@ -1532,6 +1533,81 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
     bind_declared_columns(m, kProcessDetailSchema, "processes");
     CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+}
+
+// The processes inspect definition: one five-column schema over rows of three widths, split on
+// every pipe by the row discriminator. A literal copy of the names and of
+// `partialWhenConstrained`; tests/test_processes_inspect_definition.py pins both to the shipped
+// definition.
+namespace {
+const char* kInspectSchema =
+    R"({"partialWhenConstrained":true,)"
+    R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"field_1"},{"name":"field_2"},{"name":"field_3"},{"name":"field_4"}]})";
+
+bool inspect_matches(const std::string& column, const std::string& value, std::string_view output,
+                     const std::string& schema = kInspectSchema) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    bind_declared_columns(m, schema, "processes");
+    return response_matches(m.dump(), kOk, output);
+}
+} // namespace
+
+TEST_CASE("matcher: processes inspect columns read the five-cell rows and no narrower row",
+          "[result_set][matcher]") {
+    // Five cells, the declared width: every declared column is read.
+    const std::string limit = "limit|open_files|1024|1048576|count";
+    CHECK(inspect_matches("row_kind", "limit", limit));
+    CHECK(inspect_matches("field_1", "open_files", limit));
+    CHECK(inspect_matches("field_2", "1024", limit));
+    CHECK(inspect_matches("field_3", "1048576", limit));
+    CHECK(inspect_matches("field_4", "count", limit));
+    const std::string sched = "sched|rr|-5|10|0-15";
+    CHECK(inspect_matches("row_kind", "sched", sched));
+    CHECK(inspect_matches("field_1", "rr", sched));
+    CHECK(inspect_matches("field_2", "-5", sched));
+    CHECK(inspect_matches("field_3", "10", sched));
+    CHECK(inspect_matches("field_4", "0-15", sched));
+
+    // The status row has four cells, so it answers no column, the discriminator included.
+    CHECK_FALSE(inspect_matches("row_kind", "status", "status|inspect|supported|-"));
+    const std::string refused =
+        "status|inspect|unavailable|linux:processes:inspect:pid_reused";
+    CHECK_FALSE(inspect_matches("row_kind", "status", refused));
+    CHECK_FALSE(inspect_matches("field_2", "unavailable", refused));
+
+    // Rows of four and three cells are skipped by width.
+    for (const auto& [row, kind] : std::vector<std::pair<std::string, std::string>>{
+             {"target|4242|0123abcd.987654|caps", "target"},
+             {"seccomp|filter|3|1", "seccomp"},
+             {"sigmask|blocked|0000000000010000", "sigmask"},
+             {"cap|effective|000001ffffffffff", "cap"},
+             {"oom|100|-5", "oom"}}) {
+        INFO(row);
+        CHECK_FALSE(inspect_matches("row_kind", kind, row));
+    }
+}
+
+TEST_CASE("matcher: without the row discriminator a processes inspect row binds no column",
+          "[result_set][matcher]") {
+    // `processes` is a key and value plugin on the server: its rows split as key and remainder.
+    std::string plain = kInspectSchema;
+    const std::string flag = R"(,"discriminator":true)";
+    plain.erase(plain.find(flag), flag.size());
+    CHECK_FALSE(inspect_matches("row_kind", "limit", "limit|open_files|1024|1048576|count", plain));
+    CHECK_FALSE(inspect_matches("row_kind", "sched", "sched|rr|-5|10|0-15", plain));
+}
+
+TEST_CASE("matcher: a degraded processes inspect answer with no matching row is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "field_1"}, {"op", "eq"}, {"value", "open_files"}};
+    bind_declared_columns(m, kInspectSchema, "processes");
+    CHECK_FALSE(response_matches(
+        m.dump(), kOk,
+        "status|inspect|permission_denied|linux:processes:inspect:permission_denied"));
+    for (const int status :
+         {kPluginResultConstrained, kPluginResultUnavailable, kPluginResultPermissionDenied})
+        CHECK(constrained_answer_is_unresolved(m.dump(), status));
 }
 
 // device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it

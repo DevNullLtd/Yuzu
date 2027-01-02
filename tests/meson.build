@@ -905,9 +905,9 @@ agent_test_exe = executable(
     'unit/test_certificates_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/clock boundaries; portable, and one Windows-only case lists a real drive root
     'unit/test_certificates_protocols_action.cpp',                    # certificates protocols action: the binding resolver and the paged driver over fake boundaries, injected clock, sealed cursor; pure, portable
     'unit/test_certificates_protocols_local_dispatcher.cpp',          # certificates protocols: real plugin via LocalDispatcher + execute seam (family=ssh: file sources only), unguarded on every OS
-    'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
-    'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
-    'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS
+    'unit/test_processes_inspect_parsers.cpp',          # processes inspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
+    'unit/test_processes_inspect_legs.cpp',             # processes inspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
+    'unit/test_processes_inspect_local_dispatcher.cpp', # processes inspect: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_processes_local_dispatcher.cpp',        # processes: real plugin via LocalDispatcher, filters and detail on the test's own pid, unguarded on every OS
     'unit/test_firmware_posture_parsers.cpp',           # Wave 8 PR8.4: pure SMBIOS/DMI/fwupd/IODeviceTree decoders over REAL CAPTURE fixtures
     'unit/test_firmware_posture_local_dispatcher.cpp',  # Wave 8 PR8.4: real firmware_posture plugin via LocalDispatcher, unguarded on every OS
@@ -1035,7 +1035,6 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/imprint/src'),  # imprint_budget.hpp / imprint_db.hpp / imprint_maintenance.hpp
     include_directories('../agents/plugins/registry/src'),  # registry_parsers.hpp / registry_core.hpp (pure layer)
     include_directories('../agents/plugins/remote_access_audit/src'),  # remote_access_audit_*_parsers.hpp / _legs.hpp / _posix_fs.hpp
-    include_directories('../agents/plugins/process_introspect/src'),  # process_introspect_parsers.hpp / _legs.hpp
     include_directories('../agents/plugins/firmware_posture/src'),  # firmware_posture_parsers.hpp (pure helpers)
     include_directories('../agents/plugins/platform_security/src'),  # platform_security_*parsers.hpp / _legs.hpp (pure helpers), Wave 8 PR8.1-a1
     include_directories('../agents/plugins/system_hardening/src'),  # system_hardening_*parsers.hpp (pure helpers), Wave 8 PR8.1-b
@@ -1067,7 +1066,7 @@ agent_test_exe = executable(
     include_directories('../agents/plugins/network_config/src'), # network_config_parsers.hpp (PKG-NC pure parser)
     include_directories('../agents/plugins/wmi/src'),            # wmi_rows.hpp (WP11 pure row formatters)
     include_directories('../agents/plugins/procfetch/src'),      # procfetch_row.hpp (WP11 pure row formatter)
-    include_directories('../agents/plugins/processes/src'),      # processes_rows.hpp (WP11 pure query-row formatter)
+    include_directories('../agents/plugins/processes/src'),      # processes_rows.hpp (WP11 pure query-row formatter), processes_inspect_parsers.hpp / _legs.hpp
     include_directories('../agents/plugins/os_info/src'),        # os_info_macos.hpp (Wave 3 PR3.1 pure plist parser)
     include_directories('../agents/plugins/device_identity/src'), # device_identity_macos.hpp (Wave 3 PR3.2 pure parser)
     include_directories('../agents/plugins/netstat/src'),        # netstat_parsers.hpp (gate-2 remediation pure parser)
@@ -1251,7 +1250,6 @@ agent_test_exe = executable(
                 imprint_plugin_lib,  # test_imprint_local_dispatcher.cpp loads the real plugin by path
                 registry_plugin_lib,  # test_registry_write_local_dispatcher.cpp loads the real plugin by path
                 remote_access_audit_plugin_lib,  # remote_access_audit
-                process_introspect_plugin_lib,  # process_introspect
                 firmware_posture_plugin_lib,  # Wave 8 PR8.4
                 browser_inventory_plugin_lib,  # Wave 10 P2a
                 local_security_policy_plugin_lib,  # Wave 8 PR8.3
@@ -1433,7 +1431,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
                           include_directories('../agents/plugins/san_inventory/src'),
                           include_directories('../agents/plugins/imprint/src'),  # imprint_maintenance.hpp: execute_contained (header-only use)
                           include_directories('../agents/plugins/remote_access_audit/src'),
-                          include_directories('../agents/plugins/process_introspect/src'),
+                          include_directories('../agents/plugins/processes/src'),  # processes_inspect_legs.hpp
                           include_directories('../agents/plugins/files/src'),
                           include_directories('../agents/plugins/update_source_trust/src'),
                           include_directories('../agents/core/include'),  # yuzu/agent/runner_status.hpp, subprocess_runner.hpp (mgmt_posture_legs.hpp; header-only use)
@@ -5310,23 +5308,23 @@ test('remote_access_audit definition columns',
   timeout: 30,
 )
 
-# process_introspect's definition contract (content/definitions/process_introspect.yaml): the
-# row_kind-first field_1..field_4 columns pinned to the wire rows process_introspect_parsers.hpp
+# processes inspect's definition contract (content/definitions/process_introspect.yaml): the
+# row_kind-first field_1..field_4 columns pinned to the wire rows processes_inspect_parsers.hpp
 # emits, the pid/facet/start_time parameter grammar and the never-disclosed wording.
-test('process_introspect definition columns',
+test('processes inspect definition columns',
   _python3_test,
-  args: [files('test_process_introspect_definition.py')],
+  args: [files('test_processes_inspect_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
 
-# process_introspect never requests a task port (a write-capable handle on the target): no
+# processes inspect never requests a task port (a write-capable handle on the target): no
 # task_for_pid or Mach VM call, no <mach/...> include, no ptrace, a libproc flavour allow-list
 # and a single sysctlbyname name. The macOS leg reads through libproc only. The Windows leg opens
 # one process handle with the limited rights, at one pinned site in agent-core.
-test('process_introspect no-task-port lexical gate',
+test('processes inspect no-task-port lexical gate',
   _python3_test,
-  args: [files('test_process_introspect_no_task_port_lexical.py')],
+  args: [files('test_processes_inspect_no_task_port_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

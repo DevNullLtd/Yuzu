@@ -2,7 +2,7 @@
  * test_processes_local_dispatcher.cpp -- loads the ACTUAL built processes plugin via
  * PluginHandle::load and drives its filtered actions through yuzu::agent::LocalDispatcher, so the
  * real per-OS shell runs on the build host. Modelled on
- * test_process_introspect_local_dispatcher.cpp.
+ * test_processes_inspect_local_dispatcher.cpp.
  *
  * UNGUARDED TU on all three platforms; only per-OS assertions inside a test body are #if'd. The
  * cases filter to the test's OWN pid, except the one unfiltered `detail` case, which lists the

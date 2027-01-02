@@ -137,7 +137,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       constraint texts keep the cut add_constraint_text reports; SecKeychainSetUserInteractionAllowed is called once,
       with false, inside keychain_page_raw and before its SecKeychainOpen, so a page read raises no dialog;
   (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
-      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
+      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot; and over
+      src/bounded_run.hpp, the shared shell builds its LateReturnLog inside contained_setup, because the log copies the
+      read's name on the calling thread, where a setup that fails is Rejected (ADR-3008 D2);
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp, and the mapped-file header and TUs
       (not plugins): the production signature of hash_open_descriptor, read_mapped_files and hash_mapped_file takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
@@ -429,8 +431,9 @@ KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
 PAGE_READ_DEFINITION = re.compile(r"\bKeychainPage\s+keychain_page_raw\s*\(")
 INTERACTION_CALL = re.compile(r"\bSecKeychainSetUserInteractionAllowed\s*\(")
 INTERACTION_OFF = re.compile(r"\bSecKeychainSetUserInteractionAllowed\s*\(\s*false\s*\)")
-# (w): the package-changes read, relative to agents/core: one call of the shared shell, never the driver itself.
-CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
+# (w): the package-changes and process snapshot reads, relative to agents/core: a call of the shared shell, never the
+# driver itself.
+CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp", "src/proc_snapshot_read.cpp")
 CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
 CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
 # (x): agent-core's update history read and package-changes read, relative to agents/core. The _for_test seams take a
@@ -453,6 +456,10 @@ FILE_CONTENT_SIGNATURE = re.compile(r"\b(prepare_refused_mounts|read_file_conten
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
                              r"std::is_nothrow_invocable_v<OnLate&>\s*,")
+# (t): the shared shell, relative to agents/core: every LateReturnLog it builds is what a contained_setup lambda returns.
+SHELL_UNIT = ("src/bounded_run.hpp",)
+LATE_LOG_BUILD = re.compile(r"(?<!struct )\bLateReturnLog\s*\{")
+LATE_LOG_CONTAINED = re.compile(r"\bcontained_setup\s*\(\s*\[[^\]]*\]\s*\{\s*return\s+LateReturnLog\s*\{")
 MATCH_LIMIT = re.compile(r"\bkSecMatchLimit\b")
 MATCH_LIMIT_ALL = re.compile(r"\bkSecMatchLimitAll\b")
 UNSIZED_CFSTRING = re.compile(r"\b(CFStringGetCString|CFStringGetCStringPtr|CFStringGetMaximumSizeForEncoding)\s*\(")
@@ -491,6 +498,7 @@ MAC_TAG_INCLUDE = re.compile(r'[ \t]*[<"][^<>"\n]*\bmac_file_tag\.hpp[>"]')
 MAC_TAG_NEEDLES = ("xattr", "mac_file_tag")  # every call and the include name spell one: the raw text is a superset of the code
 
 
+@functools.lru_cache(maxsize=None)
 def mac_tag_candidate(raw):
     """Plain substring tests, because a regex over all of agents/ for each of the self-test's passes costs seconds."""
     return any(needle in raw for needle in MAC_TAG_NEEDLES)
@@ -562,12 +570,19 @@ TOKEN = re.compile(
 @functools.lru_cache(maxsize=None)
 def blank(text):
     """Blank comments and literals in one left-to-right pass; offsets and newlines are kept."""
-    return TOKEN.sub(lambda m: m["num"] or re.sub(r"[^\n]", " ", m[0]), text)
+    return TOKEN.sub(lambda m: m["num"] or "\n".join(" " * len(line) for line in m[0].split("\n")), text)
 
 
+# The caches below, like blank's and scan's, are keyed on the full text value (str is immutable), so an edited file is a
+# new key and no answer can be stale. The self-tests re-check the whole tree hundreds of times with one file changed.
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
+
+
+@functools.lru_cache(maxsize=None)
+def count(pattern, text):
+    return len(re.findall(pattern, text))
 
 
 def replace_last(text, old, new):
@@ -675,6 +690,7 @@ def body_of(code, definition):
     return ""
 
 
+@functools.lru_cache(maxsize=None)
 def keychain_problems(rel, code):
     """(s): the match limit of a keychain query, the buffer of a keychain string, the flags of one over its bound and
     the page read's dialog switch."""
@@ -701,13 +717,13 @@ def keychain_problems(rel, code):
         found.append(f"{rel}: a label over the bound is reported: set label_over_bound from the state cfstring_text gave")
     if (len(CONSTRAINT_CUT.findall(code)), len(CONSTRAINT_TEXT.findall(code))) != (2, 2):
         found.append(f"{rel}: both constraint texts must keep the cut add_constraint_text reports")
-    return found
+    return tuple(found)
 
 
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *SHELL_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                         *PATH_STAT_UNIT, *FILE_CONTENT_UNIT, *WALK_TAG_FILES)}
 
@@ -720,6 +736,11 @@ def outside_sources():
             for p in root.rglob(ext):
                 out[p.relative_to(ROOT / "agents").as_posix()] = p.read_text(encoding="utf-8", errors="replace")
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def first_file_ea(text):
+    return FILE_EA.search(blank_core(text))
 
 
 def walk_tag_problems(core_srcs, outside):
@@ -761,7 +782,7 @@ def walk_tag_problems(core_srcs, outside):
     for rel, text in sorted(outside.items()):
         if rel in skip:
             continue
-        m = FILE_EA.search(blank_core(text))
+        m = first_file_ea(text)
         if m:
             found.append(f"{rel}: names {m[1]}: the walk (agents/core/src/walk_read.cpp) is the one caller of the tag "
                          "attribute calls (ADR-3019 D10)")
@@ -829,7 +850,7 @@ def file_ea_problems(core_srcs):
         return found
     both = "\n".join(blank_core(core_srcs[rel]) for rel in FILE_EA_UNIT)
     for what, pattern in FILE_EA_ONCE:
-        n = len(pattern.findall(both))
+        n = count(pattern, both)
         if n != 1:
             found.append(f"win_file_ea: {n} {what}s, 1 expected: one set, one query and one write right, each "
                          "behind the one worker (ADR-3008)")
@@ -837,7 +858,7 @@ def file_ea_problems(core_srcs):
     if not FILE_EA_OPS_OWNER.search(source):
         found.append(f"{FILE_EA_UNIT[1]}: os_ops does not take a move-only handle and empty it into its one owner "
                      "before it builds the closures (ADR-3008 D3)")
-    sites, pinned = len(FILE_EA_RUN_SITE.findall(source)), len(FILE_EA_RUN_CALL.findall(source))
+    sites, pinned = count(FILE_EA_RUN_SITE, source), count(FILE_EA_RUN_CALL, source)
     if (sites, pinned) != (1, 1):
         found.append(f"{FILE_EA_UNIT[1]}: {pinned} of {sites} run(g_file_ea_slot, ...) sites hand os_ops a moved "
                      "handle, 1 expected: a second owner can close the handles on the calling thread, after the "
@@ -847,11 +868,12 @@ def file_ea_problems(core_srcs):
 
 def core_problems(core_srcs):
     """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
-    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
-    hash's signature. (w): the package-changes read's shell. (x): the update history and package-changes signatures."""
+    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook and the shared shell's
+    setup of it. (u): the descriptor hash's signature. (w): the package-changes read's shell. (x): the update history
+    and package-changes signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
-                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
+                                       *DRIVER_UNIT, *SHELL_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
                                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                                        *PATH_STAT_UNIT, *FILE_CONTENT_UNIT))
              if rel not in core_srcs]
@@ -957,6 +979,11 @@ def core_problems(core_srcs):
         if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
             found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
                          "worker releases the slot, so it cannot throw (ADR-3008)")
+        if rel in SHELL_UNIT:
+            built = len(LATE_LOG_BUILD.findall(code))
+            if not built or len(LATE_LOG_CONTAINED.findall(code)) != built:
+                found.append(f"{rel}: does not build its LateReturnLog inside contained_setup: the copy of the read's "
+                             "name can throw on the calling thread, and a setup that fails is Rejected (ADR-3008 D2)")
     return found
 
 
@@ -978,7 +1005,7 @@ def problems(srcs, table, seam_names):
                          "GRANDFATHERED (and the table in ADR-3008)")
     for name, site, then, expected in WIRED:
         code = blank(srcs.get(name, ""))
-        sites, handled = (len(re.findall(p, code)) for p in (site, site + then))
+        sites, handled = (count(p, code) for p in (site, site + then))
         if (sites, handled) != (expected, expected):
             found.append(f"{name}: {handled} of {sites} `{site}` sites are handled, {expected} "
                          "expected: keep the bounded-answer wiring (ADR-3008)")
@@ -1567,8 +1594,12 @@ class BoundedOsCall(unittest.TestCase):
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
-    def test_selftest_the_package_changes_read_uses_the_shared_shell(self):
-        (source,) = CHANGES_READ_UNIT
+    def test_selftest_the_shared_shell_reads_never_instantiate_the_driver(self):
+        for source in CHANGES_READ_UNIT:
+            with self.subTest(source):
+                self.assert_shared_shell(source)
+
+    def assert_shared_shell(self, source):
         real = self.core[source]
         self.assertTrue(CHANGES_SHELL_CALL.search(blank_core(real)))
         for what, mutated, needle in (
@@ -1646,6 +1677,21 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(header + ":") and "late-return hook" in got[0], got)
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != header})), 1)
+
+    def test_selftest_the_shell_builds_its_late_return_log_inside_contained_setup(self):
+        (source,) = SHELL_UNIT
+        real = self.core[source]
+        inline = "LateReturnLog{std::string(what), std::chrono::steady_clock::now()}"
+        for what, mutated in (
+            ("the copy moved back into the driver call", real.replace("std::move(*log)", inline)),
+            ("the setup not contained", real.replace("contained_setup([what]", "made_now([what]")),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real, what)  # the mutation found its text
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and "inside contained_setup" in got[0], got)
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
     def test_selftest_the_tag_attribute_unit_stays_rights_free_and_single_site(self):
         header, source = FILE_EA_UNIT

@@ -125,7 +125,6 @@
     "crossplatform.browser_inventory.profiles":  "forensic",
     "crossplatform.privacy_permissions.permissions":"forensic",
     "crossplatform.security.remote_access_audit": "forensic",
-    "crossplatform.process_introspect.inspect":  "forensic",
     "crossplatform.files.search":          "forensic",
     "crossplatform.files.package_files":   "forensic",
     "windows.execution_artifacts.shimcache":     "forensic",

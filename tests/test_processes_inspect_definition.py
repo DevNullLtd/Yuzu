@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""test_process_introspect_definition.py -- pins the definition YAML's result columns (the
+"""test_processes_inspect_definition.py -- pins the definition YAML's result columns (the
 row_kind-first, field_1..field_4 name sequence and the row_kind enum) to the row layout
-process_introspect_parsers.hpp emits, the parameter contract (required pid and facet, the
+processes_inspect_parsers.hpp emits, the parameter contract (required pid and facet, the
 closed facet enum, the pid and start_time patterns) and the never-disclosed wording, so a
 reordered or renamed column or a widened parameter fails here rather than only in a dashboard.
 It compares the YAML with the literals below, except the facet enum, which it compares with the
-`kFacetNames` initializer in process_introspect_parsers.hpp (the one list the plugin parses
-against), so a facet added to the C++ alone fails here; it reads nothing else from the C++.
+`kFacetNames` initializer in processes_inspect_parsers.hpp (the one list the plugin parses
+against), so a facet added to the C++ alone fails here. It also reads the token prefixes in
+processes_inspect_legs.hpp and the server test's copy of the schema in
+test_result_set_matcher.cpp.
 
-Runnable standalone: `python3 tests/test_process_introspect_definition.py` (how meson runs it;
+Runnable standalone: `python3 tests/test_processes_inspect_definition.py` (how meson runs it;
 a bare pytest-style file with no runner would execute zero assertions and always exit 0).
 """
 import re
@@ -18,9 +20,13 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFINITION = REPO_ROOT / "content" / "definitions" / "process_introspect.yaml"
-PARSERS = (REPO_ROOT / "agents" / "plugins" / "process_introspect" / "src"
-           / "process_introspect_parsers.hpp")
+DEFINITION = REPO_ROOT / "content/definitions/process_introspect.yaml"
+LISTING = REPO_ROOT / "content" / "definitions" / "processes.yaml"
+MATCHER_TEST = REPO_ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
+PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
+           / "processes_inspect_parsers.hpp")
+
+LEGS = PARSERS.with_name("processes_inspect_legs.hpp")
 
 EXPECTED_COLUMNS = ["row_kind"] + [f"field_{i}" for i in range(1, 5)]
 ROW_KINDS = ["status", "target", "limit", "sigmask", "cap", "seccomp", "oom", "sched"]
@@ -29,7 +35,7 @@ ROW_KINDS = ["status", "target", "limit", "sigmask", "cap", "seccomp", "oom", "s
 def _facets_from_header() -> list:
     """The names in `kFacetNames{...}`; an empty capture is a failure, never a vacuous pass."""
     m = re.search(r"kFacetNames\s*\{([^}]*)\}", PARSERS.read_text(encoding="utf-8"))
-    assert m, "kFacetNames initializer not found in process_introspect_parsers.hpp"
+    assert m, "kFacetNames initializer not found in processes_inspect_parsers.hpp"
     names = re.findall(r'"([a-z_]+)"', m.group(1))
     assert names, "kFacetNames initializer holds no facet names"
     return names
@@ -37,11 +43,11 @@ def _facets_from_header() -> list:
 
 def _definition() -> dict:
     docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
-    assert len(docs) == 1, "process_introspect.yaml defines exactly one action (inspect)"
+    assert len(docs) == 1, "the definition file defines exactly one action (inspect)"
     return docs[0]
 
 
-class ProcessIntrospectDefinitionColumns(unittest.TestCase):
+class ProcessesInspectDefinitionColumns(unittest.TestCase):
     def test_row_kind_leads_and_the_columns_match_the_wire_row(self):
         names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
         self.assertEqual(names, EXPECTED_COLUMNS)
@@ -51,7 +57,23 @@ class ProcessIntrospectDefinitionColumns(unittest.TestCase):
         self.assertEqual(row_kind["values"], ROW_KINDS)
 
 
-class ProcessIntrospectDefinitionParameters(unittest.TestCase):
+    def test_a_degraded_answer_is_not_a_clean_non_member(self):
+        self.assertIs(_definition()["spec"]["result"].get("partialWhenConstrained"), True)
+        self.assertRegex(MATCHER_TEST.read_text(encoding="utf-8"),
+                         r'kInspectSchema =\s*R"\(\{"partialWhenConstrained":true,')
+
+    def test_row_kind_is_the_row_discriminator(self):
+        self.assertIs(_definition()["spec"]["result"]["columns"][0].get("discriminator"), True)
+
+    def test_the_server_tests_copy_of_the_schema_has_the_same_columns(self):
+        schema = re.search(r"kInspectSchema =(.*?);\n", MATCHER_TEST.read_text(encoding="utf-8"),
+                           re.S)
+        self.assertIsNotNone(schema, "kInspectSchema not found in the matcher test")
+        self.assertEqual(re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1)),
+                         [c["name"] for c in _definition()["spec"]["result"]["columns"]])
+
+
+class ProcessesInspectDefinitionParameters(unittest.TestCase):
     def _params(self) -> dict:
         return _definition()["spec"]["parameters"]
 
@@ -100,28 +122,43 @@ class ProcessIntrospectDefinitionParameters(unittest.TestCase):
         self.assertIn("no other plugin or action emits it", text)
 
 
-class ProcessIntrospectDefinitionContract(unittest.TestCase):
+class ProcessesInspectDefinitionContract(unittest.TestCase):
     def test_identity_platforms_gather_approval_and_compatibility_are_pinned(self):
         doc = _definition()
         spec = doc["spec"]
         self.assertEqual(doc["metadata"]["id"], "crossplatform.process_introspect.inspect")
-        self.assertEqual(spec["execution"]["plugin"], "process_introspect")
+        self.assertEqual(spec["execution"]["plugin"], "processes")
         self.assertEqual(spec["execution"]["action"], "inspect")
         self.assertEqual(spec["platforms"], ["windows", "linux", "darwin"])
         self.assertEqual(spec["execution"]["concurrency"], "per-device")
         self.assertEqual(spec["gather"]["ttlSeconds"], 300)
-        # role-gated <-> ExecuteGate::AdminOrApproval (test_capability_gate_consistency.py maps it)
-        self.assertEqual(spec["approval"]["mode"], "role-gated")
-        self.assertEqual(spec["permissions"]["executeRoles"], ["admin"])
-        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["process_introspect"])
+        # auto <-> ExecuteGate::None, and the roles of the process listing
+        listing = next(d for d in yaml.safe_load_all(LISTING.read_text(encoding="utf-8"))
+                       if d and d["metadata"]["id"] == "crossplatform.process.list")["spec"]
+        self.assertEqual(spec["approval"]["mode"], listing["approval"]["mode"])
+        self.assertEqual(spec["permissions"]["executeRoles"],
+                         listing["permissions"]["executeRoles"])
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["processes"])
         self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
         self.assertEqual(doc["status"]["phase"], "active")
 
-    def test_description_states_one_process_off_until_enabled_and_never_disclosed(self):
-        text = " ".join(_definition()["metadata"]["description"].lower().split())
+    def test_every_cited_status_token_uses_a_prefix_of_the_legs_header(self):
+        prefixes = re.findall(r'k(?:Mac|Win)?Tok = "([a-z:_]+)"', LEGS.read_text(encoding="utf-8"))
+        self.assertEqual(prefixes, ["linux:processes:inspect:", "macos:processes:inspect:",
+                                    "windows:processes:inspect:"])
+        cited = re.findall(r"\b(?:linux|macos|windows):[a-z_]+:[a-z_:]+",
+                           DEFINITION.read_text(encoding="utf-8"))
+        self.assertTrue(cited)
+        for token in cited:
+            with self.subTest(token=token):
+                self.assertTrue(token.startswith(tuple(prefixes)), token)
+
+    def test_description_states_one_process_and_never_disclosed(self):
+        metadata = _definition()["metadata"]
+        text = " ".join(metadata["description"].lower().split())
         for phrase in (
-            "one process on one device", "off until enabled", "file or memory contents",
-            "environment values", "socket payloads", "command-line arguments",
+            "one process on one device", "file or memory contents", "environment values",
+            "socket payloads", "command-line arguments",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)

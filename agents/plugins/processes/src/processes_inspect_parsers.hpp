@@ -1,5 +1,5 @@
 /**
- * process_introspect_parsers.hpp -- the pure core of the process_introspect plugin.
+ * processes_inspect_parsers.hpp -- the pure core of the processes inspect action.
  *
  * No OS call; the one SDK-side include is the types-only proc_snapshot_read.hpp, for the mirrored
  * Win32 constants. Every function takes text (or a number) and returns a value;
@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 // ---------------------------------------------------------------------------
 // Request grammar
@@ -634,4 +634,4 @@ inline constexpr std::array<LimitName, 16> kLimitNames{{
     return "sched|" + std::string{token} + "|-|-|" + std::string{cpus};
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect

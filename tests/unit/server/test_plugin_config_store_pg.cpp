@@ -574,39 +574,95 @@ TEST_CASE("Wave 7: seed_kill_switch_default_off is ON CONFLICT DO NOTHING — an
 #error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
 #endif
 
+namespace {
+
+constexpr std::string_view kSeedCall = "seed_kill_switch_default_off(";
+constexpr std::string_view kSeedGuard = "if (plugin_config_store_ && !startup_failed_)";
+
+// Every plugin-level seed call whose first argument is a string literal, by that plugin name, with
+// the text of the guarded block it sits in. Found by call name and guard, never by layout. A call
+// that no guarded block encloses maps to an empty block, which fails every assertion about it.
+std::map<std::string, std::string> seeded_blocks(std::string_view source) {
+    std::map<std::string, std::string> seeded;
+    for (auto at = source.find(kSeedCall); at != std::string_view::npos;
+         at = source.find(kSeedCall, at + 1)) {
+        const auto quote = source.find_first_not_of(" \t\r\n", at + kSeedCall.size());
+        if (quote == std::string_view::npos || source[quote] != '"')
+            continue; // the declaration or a non-literal use is not a seed of a named plugin
+        const auto name_end = source.find('"', quote + 1);
+        if (name_end == std::string_view::npos)
+            continue;
+        std::string block;
+        const auto guard = source.rfind(kSeedGuard, at);
+        int depth = 0;
+        for (auto i = source.find('{', guard); i < source.size(); ++i) {
+            if (source[i] == '"') { // braces inside a string literal do not count
+                for (++i; i < source.size() && source[i] != '"'; ++i)
+                    if (source[i] == '\\')
+                        ++i;
+            } else if (source[i] == '{') {
+                ++depth;
+            } else if (source[i] == '}' && --depth == 0) {
+                if (i > at) // a guarded block that closed before the call is not this call's
+                    block = std::string{source.substr(guard, i + 1 - guard)};
+                break;
+            }
+        }
+        seeded[std::string{source.substr(quote + 1, name_end - quote - 1)}] = block;
+    }
+    return seeded;
+}
+
+std::string server_source() {
+    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
+    REQUIRE(input.is_open());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+// The plugin's own guarded seed block: the guard is this call's own (it covers no other seed),
+// a seed failure sets startup_failed_ and the log says the server refuses to start.
+std::string require_seed_block(const std::string& plugin) {
+    const auto seeded = seeded_blocks(server_source());
+    INFO(plugin);
+    REQUIRE(seeded.contains(plugin));
+    const auto block = seeded.at(plugin);
+    REQUIRE(block.starts_with(kSeedGuard));
+    CHECK(block.find(kSeedCall) == block.rfind(kSeedCall));
+    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
+    CHECK(block.find("Refusing to start") != std::string::npos);
+    return block;
+}
+
+} // namespace
+
+TEST_CASE("seeded_blocks finds a seed by name on one line and at another indent",
+          "[server][killswitch][source_tripwire]") {
+    const std::string one_line =
+        R"(if (plugin_config_store_ && !startup_failed_) { if (!s->seed_kill_switch_default_off("p", "r {")) { startup_failed_ = true; } } tail();)";
+    const std::string indented = "if (plugin_config_store_ && !startup_failed_)\n{\n\t"
+                                 "if (!s->seed_kill_switch_default_off(\n\n\t\t\"p\", \"r {\"))\n"
+                                 "  {\n      startup_failed_ = true;\n  }\n}\ntail();";
+    for (const auto& source : {one_line, indented}) {
+        const auto seeded = seeded_blocks(source);
+        REQUIRE(seeded.contains("p"));
+        CHECK(seeded.at("p").starts_with(kSeedGuard));
+        CHECK(seeded.at("p").ends_with("}"));
+        CHECK(seeded.at("p").find("tail") == std::string::npos);
+    }
+    CHECK(seeded_blocks(R"(s->seed_kill_switch_default_off("q", "r");)").at("q").empty());
+    // A seed left unguarded after another plugin's guarded block is not that block's.
+    const auto after = seeded_blocks(
+        R"(if (plugin_config_store_ && !startup_failed_) { s->seed_kill_switch_default_off("a", "r"); } s->seed_kill_switch_default_off("b", "r");)");
+    CHECK_FALSE(after.at("a").empty());
+    CHECK(after.at("b").empty());
+}
+
 TEST_CASE("Wave 7: ServerImpl's boot sequence actually calls "
           "seed_kill_switch_default_off(\"execution_artifacts\", ...) and fails the boot "
           "closed on a seed error — source tripwire against server.cpp, since a full "
           "ServerImpl construction is not practical at the unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    const auto marker = source.find("seed_kill_switch_default_off(\n");
-    REQUIRE(marker != std::string::npos);
-    // Bound the block to the call's own enclosing braces so the assertions
-    // below can't accidentally match some unrelated later call site.
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    CHECK(block.find("\"execution_artifacts\"") != std::string::npos);
-
-    // The call is gated on the store existing and the boot not already
-    // having failed — never unconditional.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
-                                          marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(guard_start < marker);
-
-    // A seed failure sets startup_failed_ = true — the same fail-closed
-    // shape every other boot-time Postgres store initialisation in this
-    // function uses (e.g. plugin_config_store_ itself, a few hundred lines
-    // above). No `default:`/silent-continue escape.
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
+    require_seed_block("execution_artifacts");
 }
 
 TEST_CASE("Wave 10: ServerImpl's boot sequence actually calls "
@@ -614,41 +670,7 @@ TEST_CASE("Wave 10: ServerImpl's boot sequence actually calls "
           "closed on a seed error — source tripwire against server.cpp, since a full "
           "ServerImpl construction is not practical at the unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    // browser_inventory's seed call is the SECOND
-    // `seed_kill_switch_default_off(` call site in server.cpp (the first is
-    // execution_artifacts', asserted above) — find the first occurrence and
-    // resume the search past it so this case can't accidentally match that
-    // earlier block.
-    const auto first_marker = source.find("seed_kill_switch_default_off(\n");
-    REQUIRE(first_marker != std::string::npos);
-    const auto marker =
-        source.find("seed_kill_switch_default_off(\n", first_marker + 1);
-    REQUIRE(marker != std::string::npos);
-    // Bound the block to the call's own enclosing braces so the assertions
-    // below can't accidentally match some unrelated later call site.
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    CHECK(block.find("\"browser_inventory\"") != std::string::npos);
-
-    // The call is gated on the store existing and the boot not already
-    // having failed — never unconditional.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
-                                          marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(guard_start < marker);
-
-    // A seed failure sets startup_failed_ = true — the same fail-closed
-    // shape every other boot-time Postgres store initialisation in this
-    // function uses.
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
+    require_seed_block("browser_inventory");
 }
 
 TEST_CASE("Wave 8: ServerImpl's boot sequence actually calls "
@@ -656,31 +678,7 @@ TEST_CASE("Wave 8: ServerImpl's boot sequence actually calls "
           "closed on a seed error — source tripwire against server.cpp, since a full "
           "ServerImpl construction is not practical at the unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    const auto marker = source.find("seed_kill_switch_default_off(\n                    \"privacy_permissions\"");
-    REQUIRE(marker != std::string::npos);
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    CHECK(block.find("\"privacy_permissions\"") != std::string::npos);
-
-    // The call is gated on the store existing and the boot not already
-    // having failed — never unconditional.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
-                                          marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(guard_start < marker);
-    // The guard must be this call's own, not an earlier seed's.
-    CHECK(source.substr(guard_start, marker - guard_start).find("seed_kill_switch_default_off") ==
-          std::string::npos);
-
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
+    require_seed_block("privacy_permissions");
 }
 
 TEST_CASE("Wave 11: ServerImpl's boot sequence actually calls "
@@ -688,31 +686,7 @@ TEST_CASE("Wave 11: ServerImpl's boot sequence actually calls "
           "closed on a seed error — source tripwire against server.cpp, since a full "
           "ServerImpl construction is not practical at the unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    const auto marker = source.find("seed_kill_switch_default_off(\n                    \"remote_access_audit\"");
-    REQUIRE(marker != std::string::npos);
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    CHECK(block.find("\"remote_access_audit\"") != std::string::npos);
-
-    // The call is gated on the store existing and the boot not already
-    // having failed — never unconditional.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
-                                          marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(guard_start < marker);
-    // The guard must be this call's own, not an earlier seed's.
-    CHECK(source.substr(guard_start, marker - guard_start).find("seed_kill_switch_default_off") ==
-          std::string::npos);
-
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
+    const auto block = require_seed_block("remote_access_audit");
 
     // The seed reason is public (it is stored and shown to an operator): the exact text, split
     // across two source literals, and no roadmap-wave wording.
@@ -801,86 +775,30 @@ TEST_CASE("ServerImpl's boot sequence seeds no components kill switch, at either
           "— source tripwire against server.cpp, since a full ServerImpl construction is not "
           "practical at the unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
+    const auto source = server_source();
 
     CHECK(source.find(std::string{"seed_action_kill_"} + "switch_default_off") == std::string::npos);
-    CHECK(source.find("seed_kill_switch_default_off(\n                    \"components\"") ==
-          std::string::npos);
+    CHECK_FALSE(seeded_blocks(source).contains("components"));
 }
 
-TEST_CASE("ServerImpl's boot sequence actually calls "
-          "seed_kill_switch_default_off(\"process_introspect\", ...) and fails the boot "
-          "closed on a seed error — source tripwire against server.cpp, since a full "
-          "ServerImpl construction is not practical at the unit level",
-          "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    const auto marker = source.find("seed_kill_switch_default_off(\n                    \"process_introspect\"");
-    REQUIRE(marker != std::string::npos);
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    // The call is gated on the store existing and the boot not already
-    // having failed — never unconditional.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)",
-                                          marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(guard_start < marker);
-    // The guard must be this call's own, not an earlier seed's.
-    CHECK(source.substr(guard_start, marker - guard_start).find("seed_kill_switch_default_off") ==
-          std::string::npos);
-
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
-
-    // The seed reason is public (it is stored and shown to an operator): the exact text, split
-    // across two source literals, and no roadmap-wave wording.
-    CHECK(block.find("\"default-off: forensics class; enable per PUT \"") != std::string::npos);
-    CHECK(block.find("\"/api/v1/plugin-config/process_introspect/kill-switch\"") !=
-          std::string::npos);
-    CHECK(block.find("Wave ") == std::string::npos);
-}
-
-TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the five "
+TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the four "
           "remaining plugin-level seeds are still present and still fail the boot closed — source "
           "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
           "unit level",
           "[server][killswitch][source_tripwire]") {
-    std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
-    REQUIRE(input.is_open());
-    const std::string source{std::istreambuf_iterator<char>(input),
-                             std::istreambuf_iterator<char>()};
-
-    // Every plugin-level seed call, by its first argument (a string literal on the line after the
-    // opening parenthesis), with the text of the block it sits in.
-    constexpr std::string_view kCall = "seed_kill_switch_default_off(";
-    std::map<std::string, std::string> seeded;
-    for (auto at = source.find(kCall); at != std::string::npos; at = source.find(kCall, at + 1)) {
-        auto quote = source.find_first_not_of(" \n", at + kCall.size());
-        REQUIRE(quote != std::string::npos);
-        if (source[quote] != '"')
-            continue; // the declaration or a non-literal use is not a seed of a named plugin
-        const auto name_end = source.find('"', quote + 1);
-        REQUIRE(name_end != std::string::npos);
-        const auto block_end = source.find("\n        }\n", at);
-        REQUIRE(block_end != std::string::npos);
-        seeded[source.substr(quote + 1, name_end - quote - 1)] = source.substr(at, block_end - at);
-    }
+    const auto seeded = seeded_blocks(server_source());
 
     // files ships ON: a seed that is added back fails this case. An OFF row exists only when
     // an operator sets it, and nothing here turns one on.
     CHECK(seeded.find("files") == seeded.end());
 
-    // The five plugins that still start off, each failing the boot closed on a seed error.
-    const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory", "privacy_permissions",
-                                             "remote_access_audit", "process_introspect"};
+    // processes, inspect included, ships ON under either name.
+    CHECK_FALSE(seeded.contains("processes"));
+    CHECK_FALSE(seeded.contains("process_introspect"));
+
+    // The four plugins that still start off, each failing the boot closed on a seed error.
+    const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory",
+                                             "privacy_permissions", "remote_access_audit"};
     std::set<std::string> present;
     for (const auto& [name, block] : seeded) {
         present.insert(name);

@@ -64,15 +64,22 @@ template <typename Make>
     }
 }
 
-/// One bounded read through `slot`, waiting inside `deadline` for a healthy read already in
+/// One bounded read through `slot`; `wait` says what a call does while a healthy read is in
 /// flight. Returns what `fn` returned, or a default Result if it did not complete; Result::status
-/// says which. `what` names the read in the log.
+/// says which. `what` names the read in the log. The late-return log's own copy of `what` is part of
+/// the setup: if it cannot be made the call is Rejected, no slot is taken and `fn` never runs.
 template <typename Result, typename Fn>
-Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
+Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline, SlotWait wait,
                         std::string_view what, Fn fn) {
-    auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline, std::move(fn), /*give_up=*/nullptr,
-        LateReturnLog{std::string(what), std::chrono::steady_clock::now()});
+    auto log = contained_setup([what] {
+        return LateReturnLog{std::string(what), std::chrono::steady_clock::now()};
+    });
+    BoundedFlight<std::invoke_result_t<Fn&>> flight;
+    if (log)
+        flight = ::yuzu::agent::detail::bounded_single_flight(slot, deadline, wait, std::move(fn),
+                                                              /*give_up=*/nullptr, std::move(*log));
+    else
+        flight.status = BoundedStatus::Rejected;
     Result out = flight.value ? std::move(*flight.value) : Result{};
     out.status = flight.status;
     switch (flight.status) {
@@ -94,6 +101,13 @@ Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadli
         break;
     }
     return out;
+}
+
+/// run_bounded_read that waits, inside `deadline`, for a healthy read already in flight.
+template <typename Result, typename Fn>
+Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
+                        std::string_view what, Fn fn) {
+    return run_bounded_read<Result>(slot, deadline, SlotWait::within_deadline, what, std::move(fn));
 }
 
 /// What one call of a paged Net* enumeration (NetSessionEnum, NetUserEnum,

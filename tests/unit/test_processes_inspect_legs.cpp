@@ -1,5 +1,5 @@
 /**
- * test_process_introspect_legs.cpp -- the OS-free decision seam of the process_introspect plugin:
+ * test_processes_inspect_legs.cpp -- the OS-free decision seam of the processes inspect action:
  * the pure errno classifiers, inspect_linux over an in-memory fake /proc that returns RAW errnos
  * (so the real classification arms run), inspect_macos over an in-memory fake libproc and sysctl
  * (the MacFake cases), inspect_windows over a fake agent-core snapshot (the WinFake cases at the
@@ -11,14 +11,14 @@
  * table only on the not-found open path) are asserted, not assumed; MacFake counts its two
  * calls and WinFake its one, so the one-snapshot rule is asserted too.
  *
- * Tagged [process_introspect] ONLY: a carved tag would move a case to another shard.
+ * Tagged [processes_inspect] ONLY: a carved tag would move a case to another shard.
  */
 #include <catch2/catch_test_macros.hpp>
 
 #include "local_dispatcher.hpp"
 
 #include "pkg_inventory_test_support.hpp"
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::process_introspect;
+using namespace yuzu::processes::inspect;
 using yuzu::test::pkg_inventory_support::captured_rows;
 
 namespace {
@@ -147,7 +147,7 @@ std::vector<std::string> facet_rows(const Inspection& r) {
                              : std::vector<std::string>{};
 }
 
-std::string tok(const std::string& s) { return "linux:process_introspect:" + s; }
+std::string tok(const std::string& s) { return "linux:processes:inspect:" + s; }
 
 constexpr Facet kAll[] = {Facet::resource_limits, Facet::sigmasks, Facet::caps,
                           Facet::seccomp,         Facet::oom,      Facet::sched};
@@ -162,7 +162,6 @@ int report_exec(YuzuCommandContext* raw_ctx, const char*, const YuzuParam*, std:
 }
 
 struct ExecArgs {
-    const char* action = "inspect";
     const char* pid = "4242";
     const char* facet = "oom";
     const char* start_time = "";
@@ -189,8 +188,8 @@ int status_row_then_throwing_leg(yuzu::CommandContext& ctx, const Request&) {
 
 int exec_exec(YuzuCommandContext* raw_ctx, const char*, const YuzuParam*, std::size_t) {
     yuzu::CommandContext ctx{raw_ctx};
-    return execute_inspect(ctx, g_exec.action, g_exec.pid, g_exec.facet, g_exec.start_time,
-                           g_exec.leg, "linux:leg:exception");
+    return execute_inspect(ctx, g_exec.pid, g_exec.facet, g_exec.start_time, g_exec.leg,
+                           "linux:leg:exception");
 }
 
 yuzu::agent::LocalDispatcher::Result dispatch(YuzuPluginDescriptor& d) {
@@ -323,7 +322,7 @@ void sweep_case(Facet f, const std::vector<Fault>& faults) {
 
 } // namespace
 
-TEST_CASE("process_introspect classify_macos_errno maps only ESRCH to not found", "[process_introspect]") {
+TEST_CASE("processes inspect classify_macos_errno maps only ESRCH to not found", "[processes_inspect]") {
     static_assert(classify_macos_errno(ESRCH) == ReadState::not_found);
     CHECK(classify_macos_errno(0) == ReadState::ok);
     CHECK(classify_macos_errno(ESRCH) == ReadState::not_found);
@@ -333,7 +332,7 @@ TEST_CASE("process_introspect classify_macos_errno maps only ESRCH to not found"
     CHECK(classify_macos_errno(EIO) == ReadState::io);
 }
 
-TEST_CASE("process_introspect classify_open_errno covers every arm", "[process_introspect]") {
+TEST_CASE("processes inspect classify_open_errno covers every arm", "[processes_inspect]") {
     static_assert(classify_open_errno(0) == ReadState::ok);
     CHECK(classify_open_errno(0) == ReadState::ok);
     CHECK(classify_open_errno(ENOENT) == ReadState::not_found);
@@ -344,7 +343,7 @@ TEST_CASE("process_introspect classify_open_errno covers every arm", "[process_i
     CHECK(classify_open_errno(ENOTDIR) == ReadState::io);
 }
 
-TEST_CASE("process_introspect classify_read covers every arm", "[process_introspect]") {
+TEST_CASE("processes inspect classify_read covers every arm", "[processes_inspect]") {
     CHECK(classify_read(RawErr::none, 0) == ReadState::ok);
     CHECK(classify_read(RawErr::none, EIO) == ReadState::ok); // errno is meaningful for io only
     CHECK(classify_read(RawErr::oversized, 0) == ReadState::oversized);
@@ -358,7 +357,7 @@ TEST_CASE("process_introspect classify_read covers every arm", "[process_introsp
     CHECK(classify_read(RawErr::not_regular, 0) == ReadState::io);
 }
 
-TEST_CASE("process_introspect happy path per facet", "[process_introspect]") {
+TEST_CASE("processes inspect happy path per facet", "[processes_inspect]") {
     const std::map<Facet, std::vector<std::string>> expected{
         {Facet::resource_limits,
          {"limit|cpu_time|unlimited|unlimited|seconds", "limit|open_files|1024|1048576|count",
@@ -388,7 +387,7 @@ TEST_CASE("process_introspect happy path per facet", "[process_introspect]") {
     }
 }
 
-TEST_CASE("process_introspect a not-found open reads the mount table once", "[process_introspect]") {
+TEST_CASE("processes inspect a not-found open reads the mount table once", "[processes_inspect]") {
     for (int err : {ENOENT, ESRCH}) {
         Fake fk;
         fk.open_errno = err;
@@ -402,8 +401,8 @@ TEST_CASE("process_introspect a not-found open reads the mount table once", "[pr
     }
 }
 
-TEST_CASE("process_introspect a hidden /proc never asserts the process is gone",
-          "[process_introspect]") {
+TEST_CASE("processes inspect a hidden /proc never asserts the process is gone",
+          "[processes_inspect]") {
     for (const char* opt : {"rw,hidepid=2", "rw,hidepid=invisible", "rw,hidepid=ptraceable"}) {
         Fake fk;
         fk.open_errno = ENOENT;
@@ -430,8 +429,8 @@ TEST_CASE("process_introspect a hidden /proc never asserts the process is gone",
     }
 }
 
-TEST_CASE("process_introspect a refused or failed open reads nothing and skips the mount table",
-          "[process_introspect]") {
+TEST_CASE("processes inspect a refused or failed open reads nothing and skips the mount table",
+          "[processes_inspect]") {
     for (int err : {EACCES, EPERM}) {
         Fake fk;
         fk.open_errno = err;
@@ -451,8 +450,8 @@ TEST_CASE("process_introspect a refused or failed open reads nothing and skips t
     CHECK(fk.mount_calls == 0);
 }
 
-TEST_CASE("process_introspect identity failures are mapped and nothing else is read",
-          "[process_introspect]") {
+TEST_CASE("processes inspect identity failures are mapped and nothing else is read",
+          "[processes_inspect]") {
     struct Case {
         RawRead stat;
         StatusState state;
@@ -500,8 +499,8 @@ TEST_CASE("process_introspect identity failures are mapped and nothing else is r
     }
 }
 
-TEST_CASE("process_introspect a start_time guard refuses a reused pid before reading anything else",
-          "[process_introspect]") {
+TEST_CASE("processes inspect a start_time guard refuses a reused pid before reading anything else",
+          "[processes_inspect]") {
     {
         Fake fk;
         const auto r = run(fk, Facet::caps, "0123abcd.1");
@@ -524,7 +523,7 @@ TEST_CASE("process_introspect a start_time guard refuses a reused pid before rea
     }
 }
 
-TEST_CASE("process_introspect a torn read discards every row", "[process_introspect]") {
+TEST_CASE("processes inspect a torn read discards every row", "[processes_inspect]") {
     {
         Fake fk; // the second stat fails
         fk.then("stat", io(ESRCH));
@@ -574,8 +573,8 @@ TEST_CASE("process_introspect a torn read discards every row", "[process_introsp
     }
 }
 
-TEST_CASE("process_introspect read order: stat first and last, a facet reads only its own sources",
-          "[process_introspect]") {
+TEST_CASE("processes inspect read order: stat first and last, a facet reads only its own sources",
+          "[processes_inspect]") {
     const std::map<Facet, std::vector<std::string>> expected{
         {Facet::resource_limits, {"stat", "limits", "stat"}},
         {Facet::sigmasks, {"stat", "status", "stat"}},
@@ -593,7 +592,7 @@ TEST_CASE("process_introspect read order: stat first and last, a facet reads onl
     }
 }
 
-TEST_CASE("process_introspect requests exact source caps", "[process_introspect]") {
+TEST_CASE("processes inspect requests exact source caps", "[processes_inspect]") {
     // LITERALS, never the constants under test: the README publishes these numbers, so a cap
     // that moves must fail here. boot_id and mountinfo are nullary at the boundary, so their
     // two caps are pinned as constants instead.
@@ -622,8 +621,8 @@ TEST_CASE("process_introspect requests exact source caps", "[process_introspect]
     static_assert(kMountinfoCap == 1024 * 1024);
 }
 
-TEST_CASE("process_introspect partial reads are constrained, all-denied is permission_denied",
-          "[process_introspect]") {
+TEST_CASE("processes inspect partial reads are constrained, all-denied is permission_denied",
+          "[processes_inspect]") {
     {
         Fake fk;
         fk.set("oom_score_adj", io(EACCES));
@@ -667,7 +666,7 @@ TEST_CASE("process_introspect partial reads are constrained, all-denied is permi
     }
 }
 
-TEST_CASE("process_introspect every required key is required", "[process_introspect]") {
+TEST_CASE("processes inspect every required key is required", "[processes_inspect]") {
     {
         Fake fk; // Seccomp missing
         fk.set("status", ok("Cpus_allowed_list:\t0\nNoNewPrivs:\t0\n"));
@@ -731,7 +730,7 @@ TEST_CASE("process_introspect every required key is required", "[process_introsp
     }
 }
 
-TEST_CASE("process_introspect limits: unknown row and empty file", "[process_introspect]") {
+TEST_CASE("processes inspect limits: unknown row and empty file", "[processes_inspect]") {
     {
         Fake fk;
         fk.set("limits", ok(kLimits + "Max invented 1 2 bytes\n"));
@@ -760,8 +759,8 @@ TEST_CASE("process_introspect limits: unknown row and empty file", "[process_int
     }
 }
 
-TEST_CASE("process_introspect null-delivery sweep: no facet is supported on zero bytes",
-          "[process_introspect]") {
+TEST_CASE("processes inspect null-delivery sweep: no facet is supported on zero bytes",
+          "[processes_inspect]") {
     for (Facet f : kAll) {
         Fake fk;
         for (const char* n : {"status", "limits", "oom_score", "oom_score_adj"})
@@ -773,7 +772,7 @@ TEST_CASE("process_introspect null-delivery sweep: no facet is supported on zero
     }
 }
 
-TEST_CASE("process_introspect supported implies at least one facet row", "[process_introspect]") {
+TEST_CASE("processes inspect supported implies at least one facet row", "[processes_inspect]") {
     // Sweep: every combination of one broken source per facet. Whatever the outcome, a supported
     // answer always carries a facet row.
     const std::vector<RawRead> breaks = {ok(""), ok("garbage\n"), io(EACCES), io(EIO),
@@ -789,7 +788,7 @@ TEST_CASE("process_introspect supported implies at least one facet row", "[proce
             }
 }
 
-TEST_CASE("process_introspect bounded fault sweep over the read sequence", "[process_introspect]") {
+TEST_CASE("processes inspect bounded fault sweep over the read sequence", "[processes_inspect]") {
     // Up to two simultaneous faults at any slots of any facet's read sequence, each one of the
     // errnos a host under pressure produces. Whatever happens, the answer keeps its shape.
     constexpr int kErrnos[] = {EMFILE, ENFILE, ENOMEM, EIO, EACCES, ENOENT};
@@ -827,8 +826,8 @@ TEST_CASE("process_introspect bounded fault sweep over the read sequence", "[pro
     }
 }
 
-TEST_CASE("process_introspect a zombie stat state is neither read nor emitted",
-          "[process_introspect]") {
+TEST_CASE("processes inspect a zombie stat state is neither read nor emitted",
+          "[processes_inspect]") {
     // A labelled fixture, not a real zombie: parse_stat never reads the state token, so a stat
     // line carrying Z answers exactly as one carrying S (supported, target row first, no state
     // field). Pinned pending issue #8068; what a real zombie's /proc files do is a Linux host
@@ -848,8 +847,8 @@ TEST_CASE("process_introspect a zombie stat state is neither read nor emitted",
     }
 }
 
-TEST_CASE("process_introspect a leg that throws after writing ends on the exception row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect a leg that throws after writing ends on the exception row",
+          "[processes_inspect]") {
     // Pinned shape (issue #8086): rows a leg wrote before it threw stay in front of the exception
     // status row, so the response can open with a `supported` status row. Consumers read the typed
     // result status, which is UNAVAILABLE / UNKNOWN here, and the LAST row.
@@ -879,37 +878,28 @@ TEST_CASE("process_introspect a leg that throws after writing ends on the except
     }
 }
 
-TEST_CASE("process_introspect parse_request", "[process_introspect]") {
+TEST_CASE("processes inspect parse_request", "[processes_inspect]") {
     CHECK(parse_request("4242", "caps", "").has_value());
     CHECK(parse_request("4242", "caps", kToken).has_value());
     CHECK(parse_request("4242", "caps", "")->start_time.empty());
-    CHECK(parse_request("", "caps", "").error() == "process_introspect:invalid_pid");
-    CHECK(parse_request("0", "caps", "").error() == "process_introspect:invalid_pid");
-    CHECK(parse_request("4242", "", "").error() == "process_introspect:invalid_facet");
-    CHECK(parse_request("4242", "all", "").error() == "process_introspect:invalid_facet");
-    CHECK(parse_request("4242", "caps", "zz").error() == "process_introspect:invalid_start_time");
+    CHECK(parse_request("", "caps", "").error() == "processes:inspect:invalid_pid");
+    CHECK(parse_request("0", "caps", "").error() == "processes:inspect:invalid_pid");
+    CHECK(parse_request("4242", "", "").error() == "processes:inspect:invalid_facet");
+    CHECK(parse_request("4242", "all", "").error() == "processes:inspect:invalid_facet");
+    CHECK(parse_request("4242", "caps", "zz").error() == "processes:inspect:invalid_start_time");
     CHECK(parse_request("4242", "caps", "0123ABCD.1").error() ==
-          "process_introspect:invalid_start_time");
+          "processes:inspect:invalid_start_time");
 }
 
-TEST_CASE("process_introspect execute_inspect: validation, dispatch and containment",
-          "[process_introspect]") {
+TEST_CASE("processes inspect execute_inspect: validation, dispatch and containment",
+          "[processes_inspect]") {
     YuzuPluginDescriptor d{};
     d.execute = &exec_exec;
 
-    g_exec = ExecArgs{};
-    g_exec.leg = &counting_leg;
-    {
-        g_exec.action = "other";
-        const auto r = dispatch(d);
-        CHECK(r.rc == 1);
-        CHECK(captured_rows(r.captured) == std::vector<std::string>{"unknown action: other"});
-        CHECK(g_exec.leg_calls == 0);
-    }
     for (const auto& bad : std::vector<std::pair<const char*, const char*>>{
-             {"pid", "process_introspect:invalid_pid"},
-             {"facet", "process_introspect:invalid_facet"},
-             {"start_time", "process_introspect:invalid_start_time"}}) {
+             {"pid", "processes:inspect:invalid_pid"},
+             {"facet", "processes:inspect:invalid_facet"},
+             {"start_time", "processes:inspect:invalid_start_time"}}) {
         g_exec = ExecArgs{};
         g_exec.leg = &counting_leg;
         if (std::string{bad.first} == "pid")
@@ -944,7 +934,7 @@ TEST_CASE("process_introspect execute_inspect: validation, dispatch and containm
     }
 }
 
-TEST_CASE("process_introspect report pairs each state with its result status", "[process_introspect]") {
+TEST_CASE("processes inspect report pairs each state with its result status", "[processes_inspect]") {
     struct Case {
         StatusState state;
         const char* token;
@@ -1016,12 +1006,12 @@ Inspection run_mac(const MacFake& fk, Facet f, const std::string& start_time = {
     return inspect_macos(req(f, start_time), fk.src());
 }
 
-const std::string kMacTokPrefix = "macos:process_introspect:";
+const std::string kMacTokPrefix = "macos:processes:inspect:";
 
 } // namespace
 
-TEST_CASE("process_introspect macOS: sched answers the nice value from one snapshot",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: sched answers the nice value from one snapshot",
+          "[processes_inspect]") {
     const MacFake fk;
     const auto r = run_mac(fk, Facet::sched);
     CHECK(r.status == StatusState::constrained);
@@ -1033,8 +1023,8 @@ TEST_CASE("process_introspect macOS: sched answers the nice value from one snaps
     CHECK(fk.boot_calls == 1);
 }
 
-TEST_CASE("process_introspect macOS: the other five facets answer unsupported and read nothing",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: the other five facets answer unsupported and read nothing",
+          "[processes_inspect]") {
     struct Case {
         Facet facet;
         const char* token;
@@ -1063,7 +1053,7 @@ TEST_CASE("process_introspect macOS: the other five facets answer unsupported an
     }
 }
 
-TEST_CASE("process_introspect macOS: a read errno is classified once", "[process_introspect]") {
+TEST_CASE("processes inspect macOS: a read errno is classified once", "[processes_inspect]") {
     struct Case {
         int err;
         StatusState state;
@@ -1091,8 +1081,8 @@ TEST_CASE("process_introspect macOS: a read errno is classified once", "[process
     }
 }
 
-TEST_CASE("process_introspect macOS: identity that cannot be built is identity_unreadable",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: identity that cannot be built is identity_unreadable",
+          "[processes_inspect]") {
     const std::string unreadable = kMacTokPrefix + "identity_unreadable";
     {
         MacFake fk;
@@ -1146,7 +1136,7 @@ TEST_CASE("process_introspect macOS: identity that cannot be built is identity_u
     }
 }
 
-TEST_CASE("process_introspect macOS: the start_time guard", "[process_introspect]") {
+TEST_CASE("processes inspect macOS: the start_time guard", "[processes_inspect]") {
     {
         const MacFake fk;
         const auto r = run_mac(fk, Facet::sched, kMacToken);
@@ -1173,8 +1163,8 @@ TEST_CASE("process_introspect macOS: the start_time guard", "[process_introspect
     }
 }
 
-TEST_CASE("process_introspect macOS: every bounded-call status maps to its own answer",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: every bounded-call status maps to its own answer",
+          "[processes_inspect]") {
     using yuzu::agent::ProcSnapshotStatus;
     using Bound = MacBsdInfo::Bound;
     // One line per status, so swapping two branches of mac_bound_from fails here.
@@ -1187,8 +1177,8 @@ TEST_CASE("process_introspect macOS: every bounded-call status maps to its own a
     CHECK(mac_bound_from(static_cast<ProcSnapshotStatus>(99)) == Bound::deadline_exceeded);
 }
 
-TEST_CASE("process_introspect macOS: a bounded call that did not answer is never an empty ok",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: a bounded call that did not answer is never an empty ok",
+          "[processes_inspect]") {
     struct Case {
         MacBsdInfo::Bound bound;
         const char* cause;
@@ -1206,7 +1196,7 @@ TEST_CASE("process_introspect macOS: a bounded call that did not answer is never
         for (const std::string& st : {std::string{}, kMacToken}) {
             const auto r = run_mac(fk, Facet::sched, st);
             INFO(c.cause);
-            CHECK(r.status == StatusState::unavailable);
+            CHECK(r.status == StatusState::constrained);
             CHECK(r.reason == kMacTokPrefix + c.cause);
             CHECK(r.rows.empty());
         }
@@ -1219,8 +1209,8 @@ TEST_CASE("process_introspect macOS: a bounded call that did not answer is never
     CHECK(fk.bsd_calls == 0);
 }
 
-TEST_CASE("process_introspect macOS: the monotonic start stamp is part of the identity (UP-3)",
-          "[process_introspect]") {
+TEST_CASE("processes inspect macOS: the monotonic start stamp is part of the identity (UP-3)",
+          "[processes_inspect]") {
     // The residual this closes: pid recycled, wall clock stepped back, new wall start equal to
     // the old one to the microsecond. The wall stamps match; only the monotonic stamp differs.
     // Expected token computed by an independent implementation.
@@ -1259,7 +1249,7 @@ TEST_CASE("process_introspect macOS: the monotonic start stamp is part of the id
     }
 }
 
-TEST_CASE("process_introspect macOS: nice value edges", "[process_introspect]") {
+TEST_CASE("processes inspect macOS: nice value edges", "[processes_inspect]") {
     {
         MacFake fk;
         fk.info.nice = -5;
@@ -1278,9 +1268,9 @@ TEST_CASE("process_introspect macOS: nice value edges", "[process_introspect]") 
     }
 }
 
-TEST_CASE("process_introspect macOS: no fault ever reads as supported or torn", "[process_introspect]") {
+TEST_CASE("processes inspect macOS: no fault ever reads as supported or torn", "[processes_inspect]") {
     static const std::regex shape{R"(^[a-z_]+(\|[a-z0-9_.,:-]+)*$)"};
-    std::vector<MacFake> fakes(12);
+    std::vector<MacFake> fakes(13);
     fakes[1].info.err = ESRCH;
     fakes[2].info.err = EPERM;
     fakes[3].info.err = EIO;
@@ -1292,6 +1282,7 @@ TEST_CASE("process_introspect macOS: no fault ever reads as supported or torn", 
     fakes[9].info.err = EINVAL;
     fakes[10].info.start_usec = 1000000;
     fakes[11].boot = io(EIO);
+    fakes[12].info.bound = MacBsdInfo::Bound::deadline_exceeded;
     // "" is no guard; the well-formed token "0123abcd.1" never matches a fake's own, so it
     // sweeps the pid_reused branch.
     for (const std::string& start_time : {std::string{}, std::string{"0123abcd.1"}}) {
@@ -1307,9 +1298,11 @@ TEST_CASE("process_introspect macOS: no fault ever reads as supported or torn", 
                 // refuse and facet_token default to the Linux prefix, so a forgotten argument
                 // would compile and emit a linux: token on macOS.
                 CHECK(r.reason.starts_with(kMacTokPrefix));
-                if (r.status != StatusState::unavailable && r.status != StatusState::permission_denied &&
-                    r.status != StatusState::unsupported)
+                if (r.status == StatusState::constrained &&
+                    !r.reason.ends_with("deadline_exceeded"))
                     CHECK_FALSE(r.rows.empty());
+                else
+                    CHECK(r.rows.empty());
                 for (const auto& row : r.rows)
                     CHECK(std::regex_match(row, shape));
             }
@@ -1317,7 +1310,7 @@ TEST_CASE("process_introspect macOS: no fault ever reads as supported or torn", 
     }
 }
 
-TEST_CASE("process_introspect macOS: MacBsdInfo carries numbers only", "[process_introspect]") {
+TEST_CASE("processes inspect macOS: MacBsdInfo carries numbers only", "[processes_inspect]") {
     // A further member (a process-name field, say) breaks this structured binding. `bound` is an
     // enum, not data from the target.
     MacBsdInfo b;
@@ -1341,7 +1334,7 @@ namespace {
 
 constexpr std::uint64_t kWinFiletime = 133000000000000001ULL;
 const std::string kWinToken = "00000000.133000000000000001";
-const std::string kWinTokPrefix = "windows:process_introspect:";
+const std::string kWinTokPrefix = "windows:processes:inspect:";
 
 /// A complete read of pid 4242: opened, alive at both waits, Normal class, CPUs 0-7.
 yuzu::agent::ProcSnapshotResult win_complete() {
@@ -1388,8 +1381,8 @@ void check_win_refusal(const WinFake& fk, StatusState state, const std::string& 
 
 } // namespace
 
-TEST_CASE("process_introspect Windows: sched answers the class and CPU list from one snapshot",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: sched answers the class and CPU list from one snapshot",
+          "[processes_inspect]") {
     const WinFake fk;
     const auto r = run_win(fk, Facet::sched);
     CHECK(r.status == StatusState::constrained);
@@ -1399,8 +1392,8 @@ TEST_CASE("process_introspect Windows: sched answers the class and CPU list from
     CHECK(fk.calls == 1);
 }
 
-TEST_CASE("process_introspect Windows: the other five facets answer unsupported and read nothing",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: the other five facets answer unsupported and read nothing",
+          "[processes_inspect]") {
     struct Case {
         Facet facet;
         const char* token;
@@ -1427,8 +1420,8 @@ TEST_CASE("process_introspect Windows: the other five facets answer unsupported 
     }
 }
 
-TEST_CASE("process_introspect Windows: a bounded call that did not answer is never an empty ok",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: a bounded call that did not answer is never an empty ok",
+          "[processes_inspect]") {
     using yuzu::agent::ProcSnapshotStatus;
     const std::pair<ProcSnapshotStatus, const char*> cases[] = {
         {ProcSnapshotStatus::TimedOut, "deadline_exceeded"},
@@ -1439,11 +1432,11 @@ TEST_CASE("process_introspect Windows: a bounded call that did not answer is nev
     for (const auto& [status, cause] : cases) {
         WinFake fk; // the numbers a fake still carries must not leak into an answer
         fk.result.status = status;
-        check_win_refusal(fk, StatusState::unavailable, cause);
+        check_win_refusal(fk, StatusState::constrained, cause);
     }
 }
 
-TEST_CASE("process_introspect Windows: the open error is classified once", "[process_introspect]") {
+TEST_CASE("processes inspect Windows: the open error is classified once", "[processes_inspect]") {
     CHECK(classify_win_open_error(0) == ReadState::ok);
     struct Case {
         std::uint32_t err;
@@ -1465,12 +1458,17 @@ TEST_CASE("process_introspect Windows: the open error is classified once", "[pro
     }
 }
 
-TEST_CASE("process_introspect Windows: an identity the handle cannot give is refused",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: an identity the handle cannot give is refused",
+          "[processes_inspect]") {
     {
         WinFake fk; // a pid with low bits set opens the process it rounds down to
         fk.result.snap.win_opened_pid = 4240;
         check_win_refusal(fk, StatusState::unavailable, "no_such_process");
+    }
+    {
+        WinFake fk; // GetProcessId answered 0
+        fk.result.snap.win_opened_pid = 0;
+        check_win_refusal(fk, StatusState::unavailable, "identity_unreadable");
     }
     {
         WinFake fk;
@@ -1490,7 +1488,7 @@ TEST_CASE("process_introspect Windows: an identity the handle cannot give is ref
     }
 }
 
-TEST_CASE("process_introspect Windows: the start_time guard", "[process_introspect]") {
+TEST_CASE("processes inspect Windows: the start_time guard", "[processes_inspect]") {
     {
         const WinFake fk;
         const auto r = run_win(fk, Facet::sched, kWinToken);
@@ -1509,8 +1507,8 @@ TEST_CASE("process_introspect Windows: the start_time guard", "[process_introspe
     }
 }
 
-TEST_CASE("process_introspect Windows: a process that exits during the read is a torn read",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: a process that exits during the read is a torn read",
+          "[processes_inspect]") {
     for (const std::string& st : {std::string{}, kWinToken}) {
         WinFake fk;
         fk.result.snap.win_exited_after = true;
@@ -1518,8 +1516,8 @@ TEST_CASE("process_introspect Windows: a process that exits during the read is a
     }
 }
 
-TEST_CASE("process_introspect Windows: a sched value that cannot be reported keeps the target row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: a sched value that cannot be reported keeps the target row",
+          "[processes_inspect]") {
     const auto target_only = [](const WinFake& fk, const char* cause) {
         const auto r = run_win(fk, Facet::sched);
         INFO(cause);
@@ -1551,8 +1549,8 @@ TEST_CASE("process_introspect Windows: a sched value that cannot be reported kee
     }
 }
 
-TEST_CASE("process_introspect Windows: both affinity masks zero reads a dash CPU list",
-          "[process_introspect]") {
+TEST_CASE("processes inspect Windows: both affinity masks zero reads a dash CPU list",
+          "[processes_inspect]") {
     WinFake fk;
     fk.result.snap.win_process_affinity = 0;
     fk.result.snap.win_system_affinity = 0;
@@ -1563,7 +1561,7 @@ TEST_CASE("process_introspect Windows: both affinity masks zero reads a dash CPU
                                              "sched|win_normal|-|-|-"});
 }
 
-TEST_CASE("process_introspect Windows: no input answers supported", "[process_introspect]") {
+TEST_CASE("processes inspect Windows: no input answers supported", "[processes_inspect]") {
     static const std::regex shape{R"(^[a-z_]+(\|[a-z0-9_.,:-]+)*$)"};
     std::vector<WinFake> fakes(11);
     fakes[1].result.status = yuzu::agent::ProcSnapshotStatus::TimedOut;
@@ -1587,7 +1585,8 @@ TEST_CASE("process_introspect Windows: no input answers supported", "[process_in
                 CHECK(r.status != StatusState::supported);
                 // refuse and facet_token default to the Linux prefix.
                 CHECK(r.reason.starts_with(kWinTokPrefix));
-                if (r.status == StatusState::constrained)
+                if (r.status == StatusState::constrained &&
+                    !r.reason.ends_with("deadline_exceeded"))
                     CHECK_FALSE(r.rows.empty());
                 else
                     CHECK(r.rows.empty());
