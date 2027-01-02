@@ -53,7 +53,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 70> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 71> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 14 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id/

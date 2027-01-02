@@ -153,7 +153,7 @@ bool perf_records(const unsigned char* data, std::size_t size, std::uint64_t hea
         return false;
     const auto copy = [&](unsigned char* to, std::size_t n) {
         const auto pos = static_cast<std::size_t>(tail % size);
-        const auto first = std::min(n, size - pos);
+        const auto first = (std::min)(n, size - pos);
         std::memcpy(to, data + pos, first);
         std::memcpy(to + first, data, n - first);
         tail += n;
@@ -383,7 +383,7 @@ public:
     void lost(Capture& out, std::uint64_t until_ns) {
         out.truncated = true;
         pending.clear();
-        lost_until = std::max(lost_until, until_ns);
+        lost_until = (std::max)(lost_until, until_ns);
     }
 };
 } // namespace yuzu::connections::decode
