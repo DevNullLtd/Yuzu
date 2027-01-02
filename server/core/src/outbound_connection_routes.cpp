@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,10 +19,12 @@
 #include <spdlog/spdlog.h>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
+#include "outbound_client_identity.hpp"
 #include "outbound_connection_health.hpp" // health_json
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp"
 #include "outbound_pack.hpp"
+#include "refusal_throttle.hpp"
 #include "rest_a4_envelope_http.hpp"
 #include "rest_admin_session_denials.hpp"
 #include "rest_audit.hpp"
@@ -77,6 +80,20 @@ void log_test_failed(std::int64_t id) noexcept {
         spdlog::warn("outbound_connection_routes: the credential test of connection {} ended in a "
                      "fault",
                      id);
+    } catch (...) { // NOLINT(bugprone-empty-catch): the answer matters more than its log line
+    }
+}
+
+/// One warning per connection per window when a write is answered 503 because the server's own
+/// addresses could not be determined. It names the slug and no address.
+void warn_own_addresses_unavailable(const std::string& slug) noexcept {
+    try {
+        static RefusalThrottle throttle;
+        if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(slug))))
+            spdlog::warn("outbound_connection_routes: write of connection {}: this server's "
+                         "network interfaces could not be read; the write was refused and may be "
+                         "repeated",
+                         slug);
     } catch (...) { // NOLINT(bugprone-empty-catch): the answer matters more than its log line
     }
 }
@@ -243,11 +260,31 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                r.message, r.caller_fault, r.retryable, r.remediation);
     };
 
+    // The key of a client certificate, loaded once and dropped at once: the write is refused here
+    // when it cannot be used, so nothing is stored for a key this server cannot read.
+    const auto client_identity_loads =
+        [this, refuse](const httplib::Request& req, httplib::Response& res, const Action& action,
+                       const std::string& target, const ob::TlsSettings& tls,
+                       std::string_view slug) {
+            if (deps_.client_identities == nullptr) {
+                refuse(req, res, action, target, "client_key_source_unavailable", slug, 503,
+                       "client keys are not available on this server", false, false, {});
+                return false;
+            }
+            const auto identity = deps_.client_identities->load(tls);
+            if (identity)
+                return true;
+            refuse(req, res, action, target,
+                   ob::connection_error_name(ob::ConnectionError::BadClientKey), slug, 400,
+                   ob::client_identity_fault_text(identity.error()), true, false, {});
+            return false;
+        };
+
     // The body of a create or replace, read and judged; nullopt when it was answered.
     const auto read_body =
-        [this, refuse, refuse_error](const httplib::Request& req, httplib::Response& res,
-                                     const Action& action, const std::string& target,
-                                     ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
+        [this, refuse, refuse_error, client_identity_loads](
+            const httplib::Request& req, httplib::Response& res, const Action& action,
+            const std::string& target, ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
         if (req.body.size() > ob::kConnectionBodyMaxBytes) {
             rest_error(res, 413, "request body too large", false, {}, "body_too_large");
             return std::nullopt;
@@ -276,6 +313,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return std::nullopt;
             }
         }
+        if (parsed->spec.tls && parsed->spec.tls->has_client_certificate() &&
+            !client_identity_loads(req, res, action, target, *parsed->spec.tls, parsed->spec.slug))
+            return std::nullopt;
         return std::optional<ob::ConnectionRequest>{std::move(*parsed)};
     };
 
@@ -284,7 +324,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                 refuse_error](const httplib::Request& req, httplib::Response& res,
                                               const Action& action, const std::string& target,
                                               const ob::ConnectionSpec& spec) {
-        switch (ob::judge_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        switch (
+            ob::judge_host(spec, deps_.lookup, deps_.resolver_pool, deps_.address_rules.get())) {
         case ob::HostVerdict::Allowed:
             return true;
         case ob::HostVerdict::Refused:
@@ -294,6 +335,11 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         case ob::HostVerdict::Unresolved:
             refuse(req, res, action, target, "host_unresolved", spec.slug, 400,
                    "the host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::OwnAddressesUnknown:
+            warn_own_addresses_unavailable(spec.slug);
+            refuse(req, res, action, target, "own_addresses_unavailable", spec.slug, 503,
+                   "this server's own addresses could not be determined", false, true, {});
             return false;
         case ob::HostVerdict::Busy:
             break;
@@ -309,16 +355,24 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     httplib::Response& res, const Action& action,
                                                     const std::string& target,
                                                     const ob::ConnectionSpec& spec) {
-        switch (ob::judge_token_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        switch (ob::judge_token_host(spec, deps_.lookup, deps_.resolver_pool,
+                                     deps_.address_rules.get())) {
         case ob::HostVerdict::Allowed:
             return true;
         case ob::HostVerdict::Refused:
             refuse(req, res, action, target, "token_destination_refused", spec.slug, 400,
-                   "destination refused: the token host must be a public address", true, false, {});
+                   "destination refused: the token host must be a public address that is not "
+                   "one of this server's own",
+                   true, false, {});
             return false;
         case ob::HostVerdict::Unresolved:
             refuse(req, res, action, target, "token_host_unresolved", spec.slug, 400,
                    "the token host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::OwnAddressesUnknown:
+            warn_own_addresses_unavailable(spec.slug);
+            refuse(req, res, action, target, "own_addresses_unavailable", spec.slug, 503,
+                   "this server's own addresses could not be determined", false, true, {});
             return false;
         case ob::HostVerdict::Busy:
             break;

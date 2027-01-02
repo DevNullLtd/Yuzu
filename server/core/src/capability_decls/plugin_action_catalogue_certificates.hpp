@@ -13,7 +13,8 @@
 /// gained its own fragment.
 ///
 /// `discover` reads every store, keychain and trust
-/// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
+/// directory of the device (ADR-3010); `login_keychain` reads the calling user's own login keychain, in that user's
+/// session (ADR-3003); `protocols` reads the protocol and certificate-binding configuration of
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is gated, as `walk` below is: it opens many files an operator never
 /// named, so a dispatch needs an administrator or an approval; it takes one keystore password by reference
@@ -36,7 +37,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertificates{{
+inline constexpr std::array<CommandCapability, 6> kPluginActionCatalogueCertificates{{
     {
         .plugin = "certificates",
         .action = "discover",
@@ -133,6 +134,22 @@ inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertific
         .execute_gate = ExecuteGate::AdminOrApproval,
         .stored_rows = StoredRowTier::ForensicsRead,
     },
+    {
+        .plugin = "certificates",
+        .action = "login_keychain",
+        // Reads the calling user's own login keychain (macOS only), in that user's session through the session
+        // helper (ADR-3003), and reports its certificates with `discover`'s rows, filters and cursor. It writes
+        // nothing and opens no key. Like `discover` it declares NO continuation_param: its sealed `cursor` is
+        // agent-issued, the server never retains the `cursor` request parameter, and the action is an ordinary read
+        // at `Security:Read`.
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .execute_gate = ExecuteGate::None,
+        .stored_rows = StoredRowTier::ForensicsRead,
+    },
 }};
 
 // Every row must author .execute_gate -- an omission would value-initialize to
@@ -163,8 +180,9 @@ static_assert(kPluginActionCatalogueCertificates[3].action == "walk" &&
 static_assert(kPluginActionCatalogueCertificates[0].continuation_param.empty() &&
                   kPluginActionCatalogueCertificates[1].continuation_param.empty() &&
                   kPluginActionCatalogueCertificates[2].continuation_param.empty() &&
-                  kPluginActionCatalogueCertificates[4].continuation_param.empty(),
-              "the discover, protocols, scan and delete rows must declare no continuation parameter");
+                  kPluginActionCatalogueCertificates[4].continuation_param.empty() &&
+                  kPluginActionCatalogueCertificates[5].continuation_param.empty(),
+              "the discover, protocols, scan, delete and login_keychain rows must declare no continuation parameter");
 
 } // namespace detail
 

@@ -55,7 +55,7 @@
 /// guarantee: a pre-assigned membership row yields a non-empty, still
 /// correctly-confined, result).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 
 #include "authz_gates.hpp" // authz::FleetReadGate — ADR-0017 confinement for pending-agents
@@ -67,6 +67,10 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

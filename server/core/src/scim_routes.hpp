@@ -57,7 +57,7 @@
 /// an HttpRouteSink so tests can dispatch in-process (no socket, TSan-safe,
 /// #438).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 #include <yuzu/server/scim_store.hpp>
 
@@ -71,6 +71,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

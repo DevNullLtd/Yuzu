@@ -792,8 +792,10 @@ TEST_CASE("OffloadTargetStore[pg]: deliveries past a full queue count reason=que
 TEST_CASE("OffloadTargetStore[pg]: a literal link-local or metadata URL is refused at create",
           "[offload_store][pg][security]") {
     OffloadTargetStorePg store;
-    for (const char* u : {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0:22/x",
-                          "http://[fe80::1]/x", "http://224.0.0.1/x"}) {
+    for (const char* u :
+         {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0:22/x", "http://[fe80::1]/x",
+          "http://224.0.0.1/x", "http://192.0.0.192/x", "http://[fd00:ec2::1]/x",
+          "http://[fd20:ce::254]/x", "http://[fd00:c1::a9fe:a9fe]/x"}) {
         INFO(u);
         auto r = store->create_target("t", u, OffloadAuthType::None, "", "*");
         REQUIRE_FALSE(r.has_value());

@@ -8,7 +8,10 @@
 ///  1. T0. D already reached: NotSent `DeadlineBeforeConnect`. Then the request is validated
 ///     (NotSent `InvalidRequest`); nothing below runs for an invalid request.
 ///  2. The destination is vetted once (`vet_delivery_destination`, bounded by min(3 s, D - now)),
-///     before any client exists (R5.8).
+///     before any client exists (R5.8). With `TransportConfig::address_rules` it is also judged
+///     against this server's own addresses; a refusal logs one throttled warning with the class
+///     label and no address, and when the addresses cannot be read the call is NotSent
+///     `DestinationResolverBusy` and logs one throttled warning.
 ///  3. One guarded attempt per vetted address (at most `kMaxDeliveryConnectAddresses`), while
 ///     now < D. Each attempt: close guard (an unready guard, `reserved()` false, builds no client:
 ///     NotSent `LocalResourceUnavailable`), watchdog thread (it calls `CloseGuard::cut()` only),
@@ -34,16 +37,31 @@
 /// bundle's certificates. The version floor is set on the client's TLS context and the result is
 /// checked. Key pins use the one session verifier, which answers only "no decision" (the library's
 /// chain and host name checks then run) or "rejected": it never accepts, because an accept would
-/// skip those checks. A setting that cannot be applied ends the attempt NotSent
-/// `LocalResourceUnavailable`, before `send`: nothing falls back to other trust. A refusal by the
+/// skip those checks. Our own certificate and key, when the settings name them, come from the
+/// request's identity and go onto the client's context in the same step; an identity that cannot
+/// be applied is a setting that cannot be applied. A setting that cannot be applied ends the
+/// attempt NotSent `LocalResourceUnavailable`, before `send`: nothing falls back to other trust,
+/// and an identity that cannot be put on the context is never replaced by none. A refusal by the
 /// chain, the host name, a pin or the floor ends the connection during or right after the
 /// handshake, before any request byte.
+///
+/// OUR CERTIFICATE IS SHOWN ONLY WHEN ASKED. The certificate and key are always put on the
+/// connection, but the vendor receives the certificate only when it asks for one and accepts the
+/// key's signature type. A vendor that does not ask, or asks for signature types that exclude our
+/// key's, is sent the request without it, and nothing here reports that. A vendor that asks during
+/// the first handshake and refuses our certificate sends a TLS alert, and the transport adds no
+/// rule for it: under TLS 1.2 it comes before our side of the handshake ends (NotSent, no request
+/// byte); under TLS 1.3 it comes after, when the request may already be written (Ambiguous). A
+/// vendor that asks later, by renegotiation under TLS 1.2, can refuse after the request was
+/// written; that send is unclear.
 
 #include "outbound_transport.hpp"
 
+#include "outbound_client_identity.hpp"
 #include "outbound_http_client.hpp"
 #include "outbound_send_classify.hpp"
 #include "outbound_tls.hpp"
+#include "refusal_throttle.hpp"
 #include "sha256_hex.hpp"
 
 #include <httplib.h>
@@ -58,6 +76,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -479,6 +498,10 @@ private:
         const auto version = floor_version(tls.min_version);
         if (!version || !httplib::tls::set_min_version(ctx, *version))
             return false;
+        // Our certificate and key: an identity that cannot be put on the context ends the attempt.
+        if (call.request.client_identity &&
+            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))
+            return false;
         if (!tls.spki_pins.empty()) {
             // The only session verifier of this file. It answers "no decision" (the library's
             // chain and host name checks then run) or "rejected", never an accept.
@@ -810,6 +833,26 @@ void log_result(const PreparedRequest& request, const SendResult& r) {
                   r.release.drained);
 }
 
+/// One warning per destination host text per window (the refusal throttle of the delivery
+/// callers). It names the host as `url_log_host` shows it and no address.
+void warn_own_addresses_unknown(std::string_view url) {
+    static RefusalThrottle throttle;
+    const std::string host = url_log_host(url);
+    if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(host))))
+        spdlog::warn("OutboundTransport: send to {}: this server's network interfaces could not "
+                     "be read; nothing was sent and the send may be retried",
+                     host);
+}
+
+/// The same throttle for a refused destination. It names the closed class label and no address.
+void warn_destination_refused(std::string_view url, const char* refused_class) {
+    static RefusalThrottle throttle;
+    const std::string host = url_log_host(url);
+    if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(host))))
+        spdlog::warn("OutboundTransport: send to {}: destination refused ({}); nothing was sent",
+                     host, refused_class);
+}
+
 void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
                const std::shared_ptr<net::ResolverPool>& pool, const PreparedRequest& request,
                Deadline deadline, SendResult& out) {
@@ -819,7 +862,9 @@ void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
         return;
     }
     const auto target = parse_target(request.url);
-    if (!target || !allowed_method(request.method) || !headers_valid(request)) {
+    if (!target || !allowed_method(request.method) || !headers_valid(request) ||
+        (target->scheme == "https" &&
+         !client_identity_present(request.tls, request.client_identity))) {
         out.core = core_of(OutcomeReason::InvalidRequest);
         return;
     }
@@ -827,11 +872,17 @@ void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
     // Step 2: vet once, before any client (R5.8). The bound is rounded up, so a lookup cut by
     // the deadline returns at or after D and reads as DeadlineBeforeConnect (N2).
     const auto left = std::chrono::ceil<milliseconds>(deadline.at - Clock::now());
-    const auto vetted = vet_delivery_destination(request.url, request.policy,
-                                                 std::min(kMaxResolveTimeout, left), lookup, pool);
+    const auto vetted =
+        vet_delivery_destination(request.url, request.policy, std::min(kMaxResolveTimeout, left),
+                                 lookup, pool, cfg.address_rules.get());
     switch (vetted.verdict) {
     case DestinationVerdict::Refused:
+        warn_destination_refused(request.url, vetted.refused_class);
         out.core = core_of(OutcomeReason::DestinationRefused);
+        return;
+    case DestinationVerdict::OwnAddressesUnknown:
+        warn_own_addresses_unknown(request.url);
+        out.core = core_of(OutcomeReason::DestinationResolverBusy);
         return;
     case DestinationVerdict::ResolverBusy:
         out.core = core_of(OutcomeReason::DestinationResolverBusy);

@@ -23,7 +23,7 @@ constexpr const char* kPluginSigningRequiredKey = "plugin_signing_required";
 
 /// Default on-disk location: auth::default_cert_dir() / kPluginTrustBundleFilename.
 /// Defined in plugin_signing_helpers.cpp so callers do not have to pull
-/// `<yuzu/server/auth.hpp>` for this single use.
+/// `<yuzu/server/auth_types.hpp>` for this single use.
 [[nodiscard]] std::filesystem::path trust_bundle_path();
 
 struct TrustBundleStats {

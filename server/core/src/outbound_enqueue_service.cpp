@@ -133,6 +133,9 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
     // connection allows, so the connection is not read to say so.
     if (out.definition->matches.has_value())
         return std::unexpected(E::DefinitionNotAllowed);
+    // A read that asks about a started job is refused the same way: a submitter never queues one.
+    if (is_job_poll(*out.definition))
+        return std::unexpected(E::DefinitionNotAllowed);
 
     // 5. The connection exists, runs and allows the definition. A store error is never "not found".
     const auto connection = backend_.connection(request.connection_id);

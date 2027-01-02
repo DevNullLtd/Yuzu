@@ -123,6 +123,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Packs](#outbound-packs)
   - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
@@ -401,7 +402,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/normalization/` | 64 KiB | `software_curation` | The software-title curation subtree. The body-bearing routes are `PUT .../products/governance-status` (three fields), `POST .../aliases` (one JSON object of at most eight strings, each at most 256 bytes) and `POST .../queue/{key}/reject` (bodyless); the status, queue and products GETs are bodyless siblings sharing the prefix, so any method. |
 | any | `/api/v1/inventory/software/normalization/pack` | 1 MiB | `software_alias_pack` | The alias-pack CSV upload. The raw body is the CSV, which `parse_normalization_pack` refuses over 1 MiB, so the cap mirrors that bound exactly. A longer prefix than the row above, so it wins for this path. |
 | any | `/api/v1/crypto/revocation-sources` | 192 KiB | `crypto_revocation_sources` | ADR-0070 R1 registered CRL sources: `POST` and `PUT` carry `{name, ca_certificates (up to 8 PEM certificates), crl_urls (up to 8 URLs of up to 2,048 bytes)}`. 192 KiB mirrors the handler's own `revocation_source::kBodyMaxBytes` exactly (a `static_assert` pins the pair) and outranks the 16 KiB `/api/v1/crypto` row for this subtree only (longest match). |
-| any | `/api/v1/inventory/software/collection-settings` | 16 KiB | `software_collection_settings` | The per-group collection settings routes. The only body-bearing route is `PUT .../{group_id}`: one small JSON object (an interval, a window, a zone name, six boolean switches, a priority and a version). The GET siblings share the prefix. |
+| any | `/api/v1/inventory/software/collection-settings` | 16 KiB | `software_collection_settings` | The per-group collection settings routes. The only body-bearing route is `PUT .../{group_id}`: one small JSON object (an interval, a window, a zone name, six boolean switches, up to 16 service names, a priority and a version). The GET siblings share the prefix. |
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
@@ -1095,7 +1096,7 @@ Reports how an on-demand software sync run is going, by the `execution_id` that 
 
 #### `POST /api/v1/hardware/{id}/sync`
 
-Requests an on-demand agent sync for one device. **Permission:** `Execution:Execute` scoped to the device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The body, the `202` and the `409` are described in the OpenAPI document. A device id longer than 256 bytes or containing a byte below `0x20` is a `400`, answered before the permission check and with no audit row (the same id rule as `GET /api/v1/hardware/{id}`, including the registration note there). The body's `source` is `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `protection` or `all`. **Audit:** `inventory.sync.request` (see [audit-log.md](audit-log.md)). The route decides the per-device `Execution:Execute` permission again after the `requested` row is stored: a permission withdrawn in between answers the permission gate's own `403`, writes `result=failure` with `detail` `permission_revoked` (a row that cannot be stored puts `Sec-Audit-Failed: true` on the `403`, since it is the only record that the sync was not requested of the agent) and dispatches nothing (the sync dispatches as the server's own system caller, so this is the only place the operator's grant is decided after the row). The boundary of the recheck is stated under `POST /api/v1/instructions/{id}/execute` ("Refused after the audit row").
+Requests an on-demand agent sync for one device. **Permission:** `Execution:Execute` scoped to the device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The body, the `202` and the `409` are described in the OpenAPI document. A device id longer than 256 bytes or containing a byte below `0x20` is a `400`, answered before the permission check and with no audit row (the same id rule as `GET /api/v1/hardware/{id}`, including the registration note there). The body's `source` is `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `protection`, `os_support` or `all`. **Audit:** `inventory.sync.request` (see [audit-log.md](audit-log.md)). The route decides the per-device `Execution:Execute` permission again after the `requested` row is stored: a permission withdrawn in between answers the permission gate's own `403`, writes `result=failure` with `detail` `permission_revoked` (a row that cannot be stored puts `Sec-Audit-Failed: true` on the `403`, since it is the only record that the sync was not requested of the agent) and dispatches nothing (the sync dispatches as the server's own system caller, so this is the only place the operator's grant is decided after the row). The boundary of the recheck is stated under `POST /api/v1/instructions/{id}/execute` ("Refused after the audit row").
 
 ---
 
@@ -1669,7 +1670,7 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | `expires_at` is not a JSON integer (`"7"`, `5.5`, `1e3`, `true`, `null`, `18446744073709551615`) | `400`: `expires_at must be a JSON integer (unix epoch seconds)` |
 | `expires_at` is negative, or a positive epoch that is not in the future | `400`: `expires_at must be 0 (never expires) or a unix epoch second in the future` |
 | Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active` (one message for every cause); audited as `api_token.create` with outcome `denied` and `detail=issuance_refused` |
-| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
+| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would. With `--sso-admin-token-max-lifetime-days=-1`, any create by a token of an `oidc:` token with no scope or MCP tier | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
 | The issuance check or the store write could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2`, `retry_after_ms: 2000` in the body and a fixed message (no database detail): retry; audited as `api_token.create` with outcome `failure` and `detail=store_unavailable` |
 | The database rejected the insert with a permanent SQLSTATE (class 22, 23 or 42: a data, integrity or schema fault) | `500` with a fixed message (`token store rejected the request`), no `Retry-After` and no `retry_after_ms`: do not retry, an operator must repair the store; audited as `api_token.create` with outcome `failure` and `detail=store_rejected` |
 | A store-side validation error the checks above did not catch | `400` with the store's message; not audited |
@@ -1776,7 +1777,7 @@ A repeat by a different operator is refused with 409 (see Errors).
 | `overlap_secs` present in the body but not a JSON integer (a string, float, boolean, `null`, or a value above 9223372036854775807) | `400`: `overlap_secs must be an integer (seconds)` |
 | A non-blank body that is not a JSON object (truncated, array, string, number, `null`); an empty or whitespace-only body keeps the default | `400`: `request body must be a JSON object` |
 | Overlap window below the 24h floor, or above the 10-year ceiling | `400` |
-| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
+| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token (with `-1`, any `oidc:` successor with no scope or MCP tier that would expire later) | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
 | Issuance refused: the calling token has been revoked or has expired, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active`; audited as `api_token.rotate` with outcome `denied` and `detail=issuance_refused` |
 | The issuance check could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body: retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_unavailable` (the same row for every `503` the issuance call itself answers, whatever the cause: the check, the lock or the write; a `503` from the lookup before it is not audited, and a read-back failure after the mint is audited `partial`) |
 | The database rejected the successor insert with a permanent SQLSTATE (class 22, 23 or 42) | `500` with a fixed message (`token store rejected the request`), no `Retry-After`: do not retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_rejected` |
@@ -6799,9 +6800,9 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
+`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover`, `protocols` and `login_keychain` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover`, `protocols` or `login_keychain`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token
@@ -7774,7 +7775,7 @@ corresponding webhook's secret via this store first.
 payload is transmitted in cleartext. Production deployments should use `https://` only. The
 store accepts `http://` for development convenience — same posture as Offload Targets below.
 
-**Destination addresses (#4816).** A URL whose host is link-local (`169.254.0.0/16`, which holds the cloud metadata address `169.254.169.254`, and `fe80::/10`), another cloud-metadata address (`168.63.129.16`, the Alibaba Cloud metadata address, `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), multicast or reserved (`240.0.0.0/4`) is refused with `400` at create when it is written as a literal address, **including numeric spellings the operating system accepts** (`2852039166`, `0xa9fea9fe`, `0251.0376.0251.0376`, `0`; such a spelling is refused outright, so a loopback spelling like `127.1` is refused too: write `127.0.0.1`). The refusal is audited as `webhook.create` / `offload_target.create` `denied` with detail `destination_refused`, distinct from a malformed-URL row. At delivery the host name is resolved **once**, every returned address is judged (an IPv4-mapped, NAT64 or 6to4 form by its embedded IPv4 address), and the connection is pinned to the address that was judged, so a DNS answer that changes between the check and the connect cannot reach a refused address. A delivery whose destination is in that tier, or whose name does not resolve, is not attempted and is recorded in the delivery log with `error` `destination_refused` or `destination_unresolved`, counted in `yuzu_server_webhook_delivery_refused_total{cause}` / `yuzu_server_offload_delivery_refused_total{cause}` (not in the `_failed_total` counters), and written to the audit log as `webhook.delivery.declined` / `offload_target.delivery.declined` (at most one row per target per five minutes). A host that answers both IPv4 and IPv6 is tried address by address, IPv4 first, each address judged. Loopback and private ranges (RFC 1918, carrier-grade NAT, unique-local) are **not** refused by this build; an opt-in policy for those is tracked in #4816.
+**Destination addresses (#4816).** A URL whose host is link-local (`169.254.0.0/16`, which holds the cloud metadata address `169.254.169.254`, and `fe80::/10`), another cloud-metadata address (`100.100.100.200`, `168.63.129.16`, `192.0.0.192`, all of `fd00:ec2::/32`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`), unspecified (`0.0.0.0/8`, `::`), multicast or reserved (`240.0.0.0/4`) is refused with `400` at create when it is written as a literal address, **including numeric spellings the operating system accepts** (`2852039166`, `0xa9fea9fe`, `0251.0376.0251.0376`, `0`; such a spelling is refused outright, so a loopback spelling like `127.1` is refused too: write `127.0.0.1`). The refusal is audited as `webhook.create` / `offload_target.create` `denied` with detail `destination_refused`, distinct from a malformed-URL row. At delivery the host name is resolved **once**, every returned address is judged (an IPv4-mapped, NAT64 or 6to4 form by its embedded IPv4 address), and the connection is pinned to the address that was judged, so a DNS answer that changes between the check and the connect cannot reach a refused address. A delivery whose destination is in that tier, or whose name does not resolve, is not attempted and is recorded in the delivery log with `error` `destination_refused` or `destination_unresolved`, counted in `yuzu_server_webhook_delivery_refused_total{cause}` / `yuzu_server_offload_delivery_refused_total{cause}` (not in the `_failed_total` counters), and written to the audit log as `webhook.delivery.declined` / `offload_target.delivery.declined` (at most one row per target per five minutes). A host that answers both IPv4 and IPv6 is tried address by address, IPv4 first, each address judged. Loopback and private ranges (RFC 1918, carrier-grade NAT, unique-local) are **not** refused by this build; an opt-in policy for those is tracked in #4816.
 
 **URL rules.** A URL with embedded credentials (`https://user:pass@host`) or with control bytes
 (any byte below 0x20, including tab, CR, LF and NUL, and DEL) in the URL or in `event_types` is refused with `400` and nothing is stored. The
@@ -9857,7 +9858,7 @@ Inventory data is structured per-plugin telemetry collected from agents and stor
 
 On a stock deployment the generic store is empty (see [Installed-software inventory](inventory.md#generic-inventory-blobs-and-why-the-store-is-usually-empty)), so `data` is an empty list there; that is normal and is not a fault.
 
-The generic store never returns the typed daily-sync sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `protection` and the reserved `certificate_inventory`; ADR-0070 D12). They are absent from the table list and from query results, and a `GET` of one for an agent is **404**, as for any source the agent has not reported. Each has its own typed route and gate, for example the software inventory and app-usage routes; `certificate_inventory` is reserved, and its route arrives with its store.
+The generic store never returns the typed daily-sync sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `protection`, `os_support` and the reserved `certificate_inventory`; ADR-0070 D12). They are absent from the table list and from query results, and a `GET` of one for an agent is **404**, as for any source the agent has not reported. Each has its own typed route and gate, for example the software inventory and app-usage routes; no route reads the `os_support` facts in this build; `certificate_inventory` is reserved, and its route arrives with its store.
 
 #### `GET /api/v1/inventory/tables`
 
@@ -10300,7 +10301,7 @@ Omit `name` and `agent_id` for a fleet-wide scan. A parameter that is not valid 
        "install_location": "", "instance_key": "3f1c9a0e5b7d2c48a1e6f0d9b4c7a2e5d8f1b3c6a9e2d5f8b1c4e7a0d3f6b9c2",
        "purl": "pkg:rpm/fedora/bash@5.2.21-3.fc40?arch=x86_64&distro=fedora-40", "package_id": ""},
       {"agent_id": "agent-002", "name": "bash", "version": "5.2.26", "publisher": "via:brew",
-       "install_date": "1767225600", "kind": "pkg", "ecosystem": "brew", "epoch": "",
+       "install_date": "2026-01-01", "kind": "pkg", "ecosystem": "brew", "epoch": "",
        "release": "", "arch": "", "signature_status": "", "distro_id": "", "distro_version": "",
        "source": "pkg_inventory.packages",
        "hostname": null, "last_seen": 1767139200, "status": "unconfirmed",
@@ -10575,7 +10576,7 @@ Sets both values on one product (`Inventory:Write`). The body is a JSON object w
 
 #### Software collection settings
 
-Per-management-group settings for the daily installed-software collection: how often it runs, in which local-time window, in which time zone, and which collectors run (see [Collection settings](daily-sync.md#collection-settings)). The server stores one document per group and resolves the single document that applies to a device. The per-group routes have MCP twins that call the same functions: `list_software_collection_settings`, `get_software_collection_settings`, `set_software_collection_settings` and `get_software_host_collection_settings` (see [MCP tools](mcp.md)). There is no page for these routes yet. Agents receive the effective settings through their heartbeat (see [How saved settings reach machines](daily-sync.md#how-saved-settings-reach-machines)), not at the moment of the write: storing or changing a document never starts a collection and never contacts an agent, and a change reaches a device within about a minute plus one heartbeat (about ten minutes for a group membership change).
+Per-management-group settings for the daily installed-software collection: how often it runs, in which local-time window, in which time zone, which collectors run, and which services the `protection` source watches (see [Collection settings](daily-sync.md#collection-settings)). The server stores one document per group and resolves the single document that applies to a device. The per-group routes have MCP twins that call the same functions: `list_software_collection_settings`, `get_software_collection_settings`, `set_software_collection_settings` and `get_software_host_collection_settings` (see [MCP tools](mcp.md)). There is no page for these routes yet. Agents receive the effective settings through their heartbeat (see [How saved settings reach machines](daily-sync.md#how-saved-settings-reach-machines)), not at the moment of the write: storing or changing a document never starts a collection and never contacts an agent, and a change reaches a device within about a minute plus one heartbeat (about ten minutes for a group membership change).
 
 **A document** is the group's whole setting, replaced as a unit:
 
@@ -10585,6 +10586,7 @@ Per-management-group settings for the daily installed-software collection: how o
 | `window` | object or `null` | Optional; omitted or `null` is no window. `{"start_min": 60, "end_min": 300}`, minutes past local midnight, `0 <= start_min < end_min <= 1440`; allowed only with a whole-day interval (86400, 172800, ...) |
 | `timezone` | string | Optional; omitted or empty is the machine's own zone, else an IANA zone name known to the database (`Europe/London`); at most 64 bytes. Names under `posix/`, `right/` or `SystemV/` and the placeholder `Factory` are a `400` (an agent cannot resolve them); link names such as `US/Pacific` are accepted |
 | `plugins` | object | Required. Every collector as a boolean: `installed_apps`, `middleware`, `msi_packages`, `pkg_inventory`, `runtimes`, `windows_optional_features`. `installed_apps` cannot be `false`. An unknown or missing key is a `400` |
+| `watched_services` | array of strings | Required; `[]` watches nothing and a body without the field is a `400`. At most 16 names, each 1 to 96 bytes of letters, digits, space and `. _ @ : $ -` with no space at either end; a repeated name is a `400`. Stored and returned in ascending order. The `protection` source reports the running state of these services (see [Protection state](daily-sync.md#protection-state-protection)). On Linux a name is the unit's own name or an alias of it, with or without `.service` |
 | `priority` | integer | Optional; omitted is 0. 0 to 1000; decides only between branches (below). The root group's document takes no priority (any other value is a `400`) |
 | `expected_version` | string | Optional, write only: the `version` last read, or `none` (also the default) to create only |
 
@@ -10772,11 +10774,11 @@ Exports every installed-software row that matches the filters, as a file, up to 
 
 #### `GET /api/v1/inventory/software/collection-settings`
 
-Every stored document and the built-in fleet default. The answer is `data.fleet_default` (24 hours, 01:00 to 05:00, machine-local zone, every collector on, `priority` 0, and a `version`) and `data.documents[]` (one object per stored document, in the shape the per-group `GET` returns). `fleet_default.version` is an effective-settings version (the hash a device's effective settings carry, below), not a document version. Gated by `ManagementGroup:Read` (see Authority above). A document whose group has been deleted is neither listed nor used by the resolver; it counts toward the cap below. More than 20,000 documents, or a stored row that fails the read rule (a `version` that is not 64 lowercase hex included), is a `503` with no `retry_after_ms` and a remediation saying operator action is required, never a truncated list. The read fails closed on purpose: documents are written only through the validating `PUT`, so a row that fails the read rule means the table has been damaged out of band, and one such row makes this list and every device's effective-settings read answer `503` until the row is repaired or removed. The server log names the group (`found a corrupt row for group <id>`).
+Every stored document and the built-in fleet default. The answer is `data.fleet_default` (24 hours, 01:00 to 05:00, machine-local zone, every collector on, no watched service, `priority` 0, and a `version`) and `data.documents[]` (one object per stored document, in the shape the per-group `GET` returns). `fleet_default.version` is an effective-settings version (the hash a device's effective settings carry, below), not a document version. Gated by `ManagementGroup:Read` (see Authority above). A document whose group has been deleted is neither listed nor used by the resolver; it counts toward the cap below. More than 20,000 documents, or a stored row that fails the read rule (a `version` that is not 64 lowercase hex included), is a `503` with no `retry_after_ms` and a remediation saying operator action is required, never a truncated list. The read fails closed on purpose: documents are written only through the validating `PUT`, so a row that fails the read rule means the table has been damaged out of band, and one such row makes this list and every device's effective-settings read answer `503` until the row is repaired or removed. The server log names the group (`found a corrupt row for group <id>`).
 
 #### `GET /api/v1/inventory/software/collection-settings/{group_id}`
 
-The group's own stored document (`group_id`, `interval_s`, `window`, `timezone`, `plugins`, `priority`, `version`, `updated_at`, `updated_by`), not the resolved result for any device. `404` when the group does not exist or has no document. A refused read (`403`) is audited as `software_estate.collection_settings.read` with `result=denied`; a served read is not audited (see [audit-log.md](audit-log.md)).
+The group's own stored document (`group_id`, `interval_s`, `window`, `timezone`, `plugins`, `watched_services`, `priority`, `version`, `updated_at`, `updated_by`), not the resolved result for any device. `404` when the group does not exist or has no document. A refused read (`403`) is audited as `software_estate.collection_settings.read` with `result=denied`; a served read is not audited (see [audit-log.md](audit-log.md)).
 
 #### `PUT /api/v1/inventory/software/collection-settings/{group_id}`
 
@@ -10788,15 +10790,16 @@ The settings that apply to one device, resolved across every management group it
 
 ```json
 {"data": {"agent_id": "agent-1",
-          "effective": {"interval_s": 7200, "window": null, "timezone": "", "plugins": {"installed_apps": true, "middleware": true, "msi_packages": true, "pkg_inventory": true, "runtimes": false, "windows_optional_features": true}},
+          "effective": {"interval_s": 7200, "window": null, "timezone": "", "plugins": {"installed_apps": true, "middleware": true, "msi_packages": true, "pkg_inventory": true, "runtimes": false, "windows_optional_features": true}, "watched_services": ["systemd-journald"]},
           "source_group_id": "a1b2c3d4e5f6", "version": "<64 hex>", "kill_switched": ["runtimes"]},
  "meta": {"api_version": "v1"}}
 ```
 
 - Each group the device belongs to is a branch, except a group that is an ancestor of another group the device belongs to: the nearer group stands for that branch, so a device in a group and in its descendant resolves through the descendant whatever the priorities. In each branch the nearest group (itself, then its ancestors) with a document is the branch winner; an ancestor's document therefore competes for a sibling branch that has none of its own. Priority decides only between branch winners. The winner is chosen by priority (higher wins), then depth (deeper wins), then group creation time (older wins), then group id.
 - The root group's document is the fleet default layer: it applies to a device with no other candidate and never competes with a group's document.
-- The plugin kill switches always win: a killed collector is `false` in `effective.plugins` and listed in `kill_switched`. Registered apps collection (`installed_apps`) is on unless it is itself kill-switched. Only all-OS kill-switch rows are read, and a switch on one OS is never reflected here. For the six collectors only the plugin-level row is read, and the `antivirus`, `bitlocker`, `mgmt_posture` and `virtualization` plugin-wide rows are read the same way (`antivirus` and `bitlocker` switch the `protection` source off; `bitlocker`, `mgmt_posture` and `virtualization` switch off the matching `device_ci` read). For `components`, effective settings can also carry component keys, present only while the switch is set (`plugins` then holds the key as `false` and `kill_switched` lists it): `components` (the plugin-wide switch or the switch of its `sweep` action) and `components_java`, `components_python`, `components_node` and `components_native` (the switch of one component kind). A stored document never carries them or the `antivirus`, `bitlocker`, `mgmt_posture` and `virtualization` rows.
-- `version` is the SHA-256 of the effective fields only (interval, window, zone, sorted switches): no priority, source group or timestamps. It is a different hash from a stored document's `version`, which includes `priority`: a priority-only edit changes the document's `version` and leaves this one unchanged.
+- The plugin kill switches always win: a killed collector is `false` in `effective.plugins` and listed in `kill_switched`. Registered apps collection (`installed_apps`) is on unless it is itself kill-switched. Only all-OS kill-switch rows are read, and a switch on one OS is never reflected here. For the six collectors only the plugin-level row is read, and the `antivirus`, `bitlocker`, `mgmt_posture`, `services` and `virtualization` plugin-wide rows are read the same way (`antivirus`, `bitlocker` and `services` switch sections of the `protection` source off; `bitlocker`, `mgmt_posture` and `virtualization` switch off the matching `device_ci` read). For `components`, effective settings can also carry component keys, present only while the switch is set (`plugins` then holds the key as `false` and `kill_switched` lists it): `components` (the plugin-wide switch or the switch of its `sweep` action) and `components_java`, `components_python`, `components_node` and `components_native` (the switch of one component kind). A stored document never carries them or the `antivirus`, `bitlocker`, `mgmt_posture`, `services` and `virtualization` rows.
+- `effective.watched_services` is the list of the document that applies, empty when none does.
+- `version` is the SHA-256 of the effective fields only (interval, window, zone, sorted switches, watched services): no priority, source group or timestamps. It is a different hash from a stored document's `version`, which includes `priority`: a priority-only edit changes the document's `version` and leaves this one unchanged.
 - `source_group_id` is the winning group, the root group id (`000000000000`) when the root document applies, or empty for the built-in default. It is an opaque id and can name a group outside a scoped caller's branch when the device is also a member there.
 - A device in no group, or one the server has no record of, answers `200` with the root document and `source_group_id` `000000000000` when a root document exists, else the built-in default with an empty `source_group_id`; no device lookup is made.
 - Requires `Inventory:Read` on the device. A membership, settings or kill-switch read that cannot be completed is a `503`, never a document with collectors off.
@@ -11187,7 +11190,7 @@ Registers a CA and its CRL URLs. `PUT` replaces a source with the same body. `PU
 - `name`: 1 to 128 bytes of UTF-8 without control characters (free text, escaped on render).
 - `ca_certificates`: 1 to 8 PEM `CERTIFICATE` blocks, one per string, nothing else in the string. Each must parse, be a CA (`basicConstraints` `cA=TRUE`) and carry `cRLSign` if it has a key usage extension. **All must share one subject Name**: a source is one CA, and several keys let a CA renewal keep verifying. The server keeps each certificate's SHA-256, subject key identifier and public-key hash, and the subject Name hash.
 - `crl_urls`: 1 to 8 objects. `url` is `http` or `https`, with a host, no userinfo, no fragment, at most 2,048 bytes, ASCII only (give an internationalised host as punycode); `file:`, LDAP, UNC and anything else is refused.
-- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address this server is bound to or listening on** (a wildcard bind covers every local interface address). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
+- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address of this machine** (every unicast address of every local network interface, read each time, whatever the listen options say, and each numeric listen address; when the interfaces cannot be read the request is a retryable `503`). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
 - **NAT64 prefixes:** IPv6 hosts are judged by the IPv4 address they embed (the well-known `64:ff9b::/96`, 6to4, IPv4-mapped, and the prefixes the operator declared with `--oidc-nat64-prefix`). SIIT (`::ffff:0:0:0/96`) and IPv4-compatible (`::/96`) addresses are judged by the IPv4 address they embed too, but never as more open than `non-global`, so `::ffff:0:a9fe:a9fe` is link-local and refused. An address in the local-use NAT64 prefix `64:ff9b:1::/48` is refused with no override unless a declared prefix covers it: where its IPv4 address sits depends on the network's prefix length, so declare that prefix, with its exact length, with `--oidc-nat64-prefix` (a wrong length decodes the wrong IPv4 address). Declared prefixes only at registration: no RFC 7050 (`ipv4only.arpa`) discovery is done, so an address behind a prefix the network advertises but the operator did not declare is judged here as plain IPv6 (except in `64:ff9b:1::/48`, which is refused as above). The fetcher (a later release) discovers the network's prefixes and re-judges every address at fetch time, so a class confirmed now can still be refused at the first fetch if discovery shows a different class.
 - **Any other class must be confirmed.** `confirmed_address_classes` lists the classes you accept the server fetching from: `public`, `private`, `carrier-grade-nat`, `unique-local`, `non-global`. Omit it and the request is refused `400` with the classes the host resolves to; resend with them. The classes the host resolved to are stored with the URL (a listed class it did not resolve to is not kept, and a `PUT` replaces them with the classes it resolves to then), and the fetcher refuses an address outside them (an address class that later changes is refused, not followed).
 - At most **64** sources, **one per CA**: registering a CA that is already registered is `409` and names the existing source in `error.remediation`.
@@ -11493,7 +11496,7 @@ One device's per-executable last-used projection — the per-agent drill. Becaus
 | 503 + `Sec-Audit-Failed` | The per-open audit row could not persist — fail-closed, no data served |
 | 503 | Store unavailable or degraded (A4 envelope with `correlation_id`, `retry_after_ms: 5000`) — **never an empty 200** |
 
-Decommissioning the agent erases this store's rows too — see [Software Licensing (SLE)](#software-licensing-sle)'s `DELETE /api/v1/sle/agents/{agent_id}` (the eleven-store cascade).
+Decommissioning the agent erases this store's rows too — see [Software Licensing (SLE)](#software-licensing-sle)'s `DELETE /api/v1/sle/agents/{agent_id}` (the twelve-store cascade).
 
 ---
 
@@ -11544,7 +11547,7 @@ A genuinely licence-free (or unknown) device is `200` with `count: 0`; a `503` m
 
 #### `DELETE /api/v1/sle/agents/{agent_id}`
 
-**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the eleven stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, the Guardian guaranteed-state store under the key `guaranteed_state`, the device's anti-virus and disk-encryption state under the key `protection`, and the device's management-group memberships under the key `management_group_memberships`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for the first ten of those eleven stores (GDPR Art. 17, with one qualification: the cascade erases the device's rows, and the device-CI store then records the `agent_id` and `removed_at` in the removals feed for 90 days, see "Removal tombstone" below; the eleventh, `management_group_memberships`, removes group links rather than subject data); `guaranteed_state` is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
+**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the twelve stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, the Guardian guaranteed-state store under the key `guaranteed_state`, the device's anti-virus and disk-encryption state under the key `protection`, the support-end date the device's operating system declared under the key `software_lifecycle`, and the device's management-group memberships under the key `management_group_memberships`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for the first eleven of those twelve stores (GDPR Art. 17, with one qualification: the cascade erases the device's rows, and the device-CI store then records the `agent_id` and `removed_at` in the removals feed for 90 days, see "Removal tombstone" below; the twelfth, `management_group_memberships`, removes group links rather than subject data); `guaranteed_state` is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
 
 **Permission:** a single **per-device-scoped `Decommission:Delete`** securable (ADR-3018 Decision 9, amended Wave 7 PR7.2) — one grant authorizing for the cascade's whole blast radius. A role lacking it is `403`'d, naming `Decommission:Delete` (the seeded Administrator/ITServiceOwner roles hold it by default; a custom role must be granted this securable; the three per-store `Delete` grants do not suffice). `Decommission:Delete` is also the authority to remove the device's membership rows in every management group, including groups the caller could not otherwise write (owner ruling, Dave Rae, 2026-11-17; ADR-3018 Decision 9 update note): a service-scoped token admitted for a device in its service cannot use the member-removal routes, yet its decommission removes the device from every group, and group-targeted compliance policy, Guardian and collection-settings coverage of the device ends. The groups the device left are recorded, best effort, in the `sle.agent.decommission` outcome audit row (see the audit log reference for the `unrecorded` form).
 
@@ -11566,8 +11569,9 @@ Two durable audit events: `sle.agent.decommission|attempt` is written **before**
                "certificate_inventory": "deleted",
                "guaranteed_state": "deleted",
                "protection": "deleted",
+               "software_lifecycle": "deleted",
                "management_group_memberships": "deleted"},
-    "deleted": 10,
+    "deleted": 11,
     "skipped": 1,
     "failed": 0
   },
@@ -11587,9 +11591,9 @@ Per-store outcomes: `deleted` (the DELETE **committed**), `skipped` (store not c
 | 503 + `Sec-Audit-Failed` | The attempt audit row could not persist — fail-closed, **nothing was erased** |
 | 503 | Scope gate or cascade not configured (A4 envelope) |
 
-A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A still-running agent also stores its protection record again on its next report: stop the agent first and re-run the DELETE, which is idempotent. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an `agent_id` the cascade finds no rows for answers `200` (nothing to erase), but when the device-CI store is configured the call still appends a removal tombstone, because every DELETE of any id does (see "Removal tombstone" below). The `deleted` count reaches 11 when every store is configured. During a rolling upgrade, a DELETE served by a replica that has not been upgraded runs the old cascade and returns `200` without erasing the presence row: a response whose `stores` map has no `offline_endpoint` key did not erase it, and the `sle.agent.decommission` success audit row that replica writes lists its own stores (no `offline_endpoint`), so it is not evidence that the presence row was erased. Re-issue the DELETE once every replica runs this version. The same applies to the eighth store: a DELETE served by a replica older than the certificate inventory store returns `200` without a `certificate_inventory` key in `stores`, and did not erase the device's certificate rows (those exist only once a certificate-collecting agent reports, so the window is empty until then). Re-issue it after the rollout. A rolling upgrade is outside the 0.15.0 deployment contract (see the "Deployment contract (hard cutover)" section of the Upgrading guide, and the maintainers' no-rolling-upgrade decision, recorded in docs/postgres-migration-ladder.md under `SoftwareInventoryStore` v7 and cited from ADR-0008). If a mixed fleet exists anyway, the same applies to the ninth store: a DELETE served by a replica older than the Guardian census store returns `200` without a `guaranteed_state` key in `stores`, and did not erase the device's census rows; re-issue it once every replica runs this version. The same applies to the tenth store: a DELETE served by a replica older than the management-group membership store returns `200` without a `management_group_memberships` key in `stores`, and did not remove the device from its management groups; re-issue it once every replica runs this version.
+A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A still-running agent also stores its protection record and its declared support-end date again on its next report: stop the agent first and re-run the DELETE, which is idempotent. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an `agent_id` the cascade finds no rows for answers `200` (nothing to erase), but when the device-CI store is configured the call still appends a removal tombstone, because every DELETE of any id does (see "Removal tombstone" below). The `deleted` count reaches 12 when every store is configured.
 
-**Removal tombstone.** When the device-CI store is configured, its `delete_agent` also records one tombstone (`agent_id` and `removed_at`, nothing else) in the same statement, whether or not the device had a CI record, so a device that only had installed software still leaves a signal. The tombstone is what `GET /api/v1/inventory/removals` serves to an external CMDB, so it can erase its own copy of the device's hardware CI and installed software; tombstones are pruned after 90 days. Every DELETE of ANY id appends a tombstone, an id that never existed included, and a repeated DELETE appends another one; that is expected, and a consumer treats a repeat as a repeat (the feed carries no "this device was known" claim). The cascade of the eleven stores is still idempotent and its per-store outcome is unchanged; only the feed state is not (each call adds a row). A tombstone is erased only by the 90 day prune, so the `agent_id` it holds stays in the feed that long: treat it as personal data on the same footing as the device identity, because `--agent-id` is operator-set and can embed a hostname.
+**Removal tombstone.** When the device-CI store is configured, its `delete_agent` also records one tombstone (`agent_id` and `removed_at`, nothing else) in the same statement, whether or not the device had a CI record, so a device that only had installed software still leaves a signal. The tombstone is what `GET /api/v1/inventory/removals` serves to an external CMDB, so it can erase its own copy of the device's hardware CI and installed software; tombstones are pruned after 90 days. Every DELETE of ANY id appends a tombstone, an id that never existed included, and a repeated DELETE appends another one; that is expected, and a consumer treats a repeat as a repeat (the feed carries no "this device was known" claim). The cascade of the twelve stores is still idempotent and its per-store outcome is unchanged; only the feed state is not (each call adds a row). A tombstone is erased only by the 90 day prune, so the `agent_id` it holds stays in the feed that long: treat it as personal data on the same footing as the device identity, because `--agent-id` is operator-set and can embed a hostname.
 
 Erasure does not unenroll the agent: the enrolment row is left as it is (still `approved`), so the same agent id is accepted again on its next registration, with no token and no approval (under the default `--agent-reregistration-proof=audit`; under `enforce` an agent without its current certificate also needs a fresh single-use token, and decommission does not revoke that certificate). It is then added back to the All Devices (root) group only, on a best-effort basis (Register does not fail if that write fails); the other management groups it was in are not restored by the registration. The membership removal is also a point in time, like the rest of the erasure: an operator adding the id to a group can put it back in a group after the DELETE returned. Un-enrolling the device is a separate planned change. A still-enrolled device re-syncs on its next daily cycle and re-creates its `offline_endpoint` presence row on its next heartbeat. A still-running agent also re-creates its Guardian census row, but only on its next census-bearing event (after a state change, an agent restart or a rule push; not on a schedule), and a journal replay cannot rebuild the census from the retired evidence (the retained events are redelivered without repair). Erasure is therefore point-in-time; an `offline_endpoint=deleted` entry in the success audit row's store breakdown proves the row was deleted at commit, not that it stayed deleted. Stop or uninstall the agent first: revoking its certificate does not cut off an agent connected through a gateway (#5578), which must be disconnected at the gateway layer as well (see Device Management: [Per-agent mTLS auto-provisioning](device-management.md#per-agent-mtls-auto-provisioning-pki)). If you also revoke its certificate, look up the serial with `GET /api/v1/ca/issued` (needs `Security:Read` and an unconfined view; a management-group-confined account is refused), call `POST /api/v1/ca/revoke` (`Security:Delete`), and wait about 15 s for the next revocation sweep to drop a directly connected agent's stream before you issue the DELETE. Revocation cannot be undone through the API: the server refuses to issue a new certificate for that agent id while the revoked certificate is unexpired (audit `ca.cert.reissue_blocked`), so do not revoke a device you intend to re-enrol.
 
@@ -14911,19 +14915,26 @@ prefix or vendor text is returned. How the figures are built:
 One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
 id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
-min_version}` (the settings are public, and `ca_certificates` lists each certificate's `sha256` and
-`not_after`). `ca_certificates` is read-only: leave it out of the `tls` of a replace.
+min_version, client_cert_pem, client_certificate, client_key}` (the settings are public, `ca_certificates`
+lists each certificate's `sha256` and `not_after`, and `client_certificate` is `null` or `{sha256, not_before,
+not_after}` for our own certificate; `client_key` is the key's name, never the key). `ca_certificates` and
+`client_certificate` are read-only: leave both out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
 Create a connection (`201`, `Location`). **Permission:** `OutboundConnection:Write`, MFA step-up.
 Body and errors: [Outbound connections](outbound-connections.md#rest).
 
+`host` takes public addresses only, and not one of this server's own. A host is refused (`400`) if
+any answer is not public or is one of this server's own addresses. The answer is `503`
+(`error.reason` `own_addresses_unavailable`, retryable, `retry_after_ms` 5000) when this server's own
+addresses could not be determined. See [the host check](outbound-connections.md#the-host-check).
+
 `auth_scheme` is one of `none`, `basic`, `bearer_static`, `api_key_header` and
 `oauth2_client_credentials`. The last takes a nested `oauth` object (token path, client
 authentication `basic` or `form`, and optionally token host, token port, scope and extra form
 fields) and a `credential` whose `user` is the client id; the object is required for that scheme
-and refused for every other. The token host is checked like `host`: public addresses only, looked
+and refused for every other. The token host is checked like `host`: public addresses only, not one of this server's own, looked
 up on create and when it changes. The scope, the token path and the extra field values are stored and returned in
 the clear: a scope, a token path or an extra field value that equals or contains the client secret is refused `400` (`bad_oauth`) when the request carries
 the credential (a create, a replace with a credential, a stage) and the secret is 8 bytes or longer. The
@@ -14938,18 +14949,29 @@ and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one mu
 (`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
 value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
 bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
-another host or port gets the version floor alone. Fields and rules:
-[TLS trust settings](outbound-connections.md#tls-trust-settings).
+another host or port gets the version floor alone. `client_cert_pem` (our certificate, then its
+intermediates: certificate blocks only, with no text between them and no key; at most 4 certificates and
+12 KiB) and `client_key` (the name of a key file in the server's `outbound-client-keys` folder: 1 to 64
+characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit; never a path or the key) are set
+together or not at all, and both empty means no certificate. A pair that names a client certificate is loaded
+once on the server that takes the call, before anything is stored: a certificate that is not allowed for client
+use is `400` `bad_body`, and one that is out of date, a key that cannot be used, a pair not usable by the TLS library with this
+certificate (an intermediate with an RSA key under 2048 bits, for one), or a key not read in time is `400` `bad_client_key`. A weak or unsupported key in our certificate, or a certificate of the chain that is not self-signed and carries a SHA-1 or MD5 signature, is `400` `bad_body` naming `tls.client_cert_pem`. The
+check covers only the server that answered. The token endpoint gets the client certificate only when it is at
+the connection's own host and port. Fields and rules:
+[TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file).
 
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
-**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
+**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that changes the host or the token
+host is judged as a create is, including the `503` `own_addresses_unavailable` answer. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`
+to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
 for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
-`tls_required`. Leave `ca_certificates` out of it (it is only in the read; sending it is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
+`tls_required`. A replace that names a client certificate needs a pair that loads, so an expired certificate or a missing key file refuses it (`400` `bad_client_key`) even when the edit is to something else; pause, resume and delete are not affected. Both members empty removes the certificate, and `"tls": null` does when nothing else is set. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -15037,19 +15059,21 @@ endpoint and sends no request. Body (strict JSON, an unknown or repeated key ref
 `next_revision`, the numbers the caller read, as for a promote. A test that ran answers `200` whatever the token
 endpoint said; `data` is `{id, revision, next_revision, result, status_class}`, the numbers being the ones tested.
 `result` is `ok`, `refused` (a `4xx` other than `408`, `425` and `429`), `unavailable` (no definite answer, the
-destination refused at call time, `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
+destination refused at call time, this server's own addresses could not be read, `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
 lifetime, scope, client id or secret, exact status, text from the endpoint or address. A pass (`ok`) covers the sign-in only: it does not show that
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
 (`changed`; `next_missing`; `next_unusable`, one answer for every cause, with no call made; `test_not_supported`,
-the scheme is not `oauth2_client_credentials`), `429` (`test_too_soon`: this connection was tested in the last 60
+the scheme is not `oauth2_client_credentials`; `client_key_unavailable` or `client_certificate_expired`, for a
+connection that names a client certificate whose token endpoint is at its own host and port: the key cannot be
+used, or the certificate is out of date, and nobody is contacted), `429` (`test_too_soon`: this connection was tested in the last 60
 seconds or is being tested), `503` (`test_busy`: two tests are running; or the store or the audit log is unavailable,
 or the server is stopping; `test_failed` for an unexpected error, with no detail). The `429`, the `503` for
 `test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the
 time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
 and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
 `ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. The
-outcome is also `failure`, with a `reason=`, for `next_unusable`, `test_failed`, a store error or a stopping server
+outcome is also `failure`, with a `reason=`, for `next_unusable`, `client_key_unavailable`, `client_certificate_expired`, `test_failed`, a store error or a stopping server
 ([audit log](audit-log.md)). If the outcome
 row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
 From an MCP client, call this route with an ordinary API token that holds `OutboundConnection:Write`, not with the
@@ -15100,6 +15124,169 @@ number you sent, the call was not applied and sending it again is safe. A commit
   "meta": { "api_version": "v1" }
 }
 ```
+
+### Outbound Packs
+
+The request packs stored in this server's database, read only. A pack is the file that names the
+definitions a connection may allow; the list shows every stored version and one read shows the
+definitions of a version, which is how an operator finds a definition id for a connection's
+allowed list (see [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack)).
+The server records the packs it ships; a version of an imported pack would show `source`
+`imported`, and this server records none. The reads change nothing, and no route writes, imports or
+removes a pack.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}/content` | none | `OutboundPack:Read` |
+
+**Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
+floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
+refused. A successful read writes no audit row (as the connection reads); a caller refused
+`OutboundPack:Read` gets the usual `auth.permission_required` row. The routes send
+`Cache-Control: no-store, private`.
+
+#### `GET /api/v1/outbound/packs`
+
+The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
+`total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
+`id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
+(the digest column as stored, in hex: the list does not read the bytes, so the list does not compare it with them
+and `GET /api/v1/outbound/packs/{id}` does), `size_bytes`, `definition_count`, `source_ref` (the content
+file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
+`recorded_at` (UTC). `recorded_at` and `recorded_build` are the time and the build with which this database
+first recorded the version, not when it was first shipped. A snapshot when read. A row with a value that
+this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`, a version, pack
+format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a recording time
+that is not an ordinary date) makes the list answer `500` (`damaged`) instead of a partial list; the server log
+names the row's id and the column.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
+```
+
+```json
+{
+  "data": {
+    "packs": [
+      {
+        "id": 1,
+        "source": "shipped",
+        "name": "servicenow_table",
+        "version": 3,
+        "pack_format": 1,
+        "registry_version": 6,
+        "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+        "size_bytes": 3361,
+        "definition_count": 2,
+        "source_ref": "servicenow-table.json",
+        "recorded_by": "",
+        "recorded_build": "0.17.0",
+        "recorded_at": "2026-12-30T21:04:05Z"
+      }
+    ],
+    "total": 1,
+    "truncated": false
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+#### `GET /api/v1/outbound/packs/{id}`
+
+One stored version, with the fields of a list entry and:
+
+| Field | Meaning |
+|---|---|
+| `readable` | `true` when the server's pack parser accepts the stored bytes |
+| `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
+| `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
+
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}`, the request's wire key as `{$wire_key}` and the vendor's job reference in the poll of a job as `{$job_ref}`.
+The answer does not show a definition's query, body, rules or `job` block; the content route has them. The path is text
+the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
+is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
+`path` and `variables` are `null`. A version that states a registry version below the lowest
+one that the server accepts reads that way (`fault.code` `registry_version_too_old`); that is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
+The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
+version, pack format or registry version differ from the stored columns, or its definitions differ from the stored
+definition rows in count, order, id, effect or class, or when a stored value is one this store never writes (as
+for the list). `recorded_at` and `recorded_build` are the time and the build with which this
+database first recorded the version, not when it was first shipped. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server. An answer that is not an error is not proof that the row is
+unaltered; [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged) lists what the checks cover and what they do not.
+
+```json
+{
+  "data": {
+    "id": 1,
+    "source": "shipped",
+    "name": "servicenow_table",
+    "version": 3,
+    "pack_format": 1,
+    "registry_version": 6,
+    "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+    "size_bytes": 3361,
+    "definition_count": 2,
+    "source_ref": "servicenow-table.json",
+    "recorded_by": "",
+    "recorded_build": "0.17.0",
+    "recorded_at": "2026-12-30T21:04:05Z",
+    "readable": true,
+    "fault": null,
+    "definitions": [
+      {
+        "id": "create_incident",
+        "effect": "mutation",
+        "guarantee_class": "none",
+        "method": "post",
+        "path": "/api/now/table/incident",
+        "variables": [
+          { "name": "short_description", "type": "string", "data_class": "personal" }
+        ]
+      }
+    ]
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+(The example shows one definition and one variable; a real answer lists all of them.)
+
+#### `GET /api/v1/outbound/packs/{id}/content`
+
+The exact bytes of the stored version, as an attachment (`Content-Disposition: attachment;
+filename="outbound-pack-<id>.json"`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only: the bytes carry the same
+author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
+against the stored digest and, when they parse as a pack, the stored name, version, pack format, registry
+version and definition rows against the pack's, before it answers, and answers `500` (`damaged`) and no bytes
+when they disagree or a stored value is one this store never writes (see the Errors table below and
+[the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)). Bytes that the pack
+parser refuses are served. The content route has no MCP twin: that is an exception recorded in the ADR-1005 ledger
+(#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
+  "$YUZU_URL/api/v1/outbound/packs/1/content"
+sha256sum servicenow_table-3.json
+```
+
+#### Errors
+
+| Status | When |
+|---|---|
+| `401` | no valid credential |
+| `403` | no `OutboundPack:Read`, or a service-scoped token |
+| `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
+| `500` | `damaged`: the rows of the version do not agree: the stored bytes do not match the stored digest, or the pack's name, version, pack format or registry version differ from the stored columns, or the definition rows differ from the pack's; the list and one version answer it for a row with a value this store never writes. The answer is not retryable, and nothing returns a partial answer. It shows that the rows disagree, not why, and an answer that is not an error is not proof that a row is unaltered: see the runbook |
+| `503` | `store_unavailable`: no database connection for the read, a statement failed, an answer had the wrong shape or the server's own parser failed while it checked the bytes. `retry_after_ms` is 5000. A route that is not wired answers `503` with no reason and no retry hint |
+
+`error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
+
+For a `damaged` answer see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 ### Outbound Requests
 
@@ -15155,7 +15342,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
-| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`), which is refused whatever the connection allows |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`) or a job poll (a read that holds a job reference), which is refused whatever the connection allows |
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
@@ -15317,7 +15504,8 @@ Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`,
 browser session. The call needs the attempt number the get shows, so a role that settles another
 submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read` to read it there. What the answers tell a
 holder of `OutboundRequest:Write` is stated under the cancel route above. **Sending again can deliver the request twice**: if the first attempt reached the
-vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
+vendor, the vendor may already have acted on it. If the vendor is running a job for the request, wait
+until the job ends: `send_again` can start a second job. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
 | Field | Required | Notes |

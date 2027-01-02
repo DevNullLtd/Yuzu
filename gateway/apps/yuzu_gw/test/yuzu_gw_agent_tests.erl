@@ -123,11 +123,13 @@ agent_test_() ->
        fun a_give_up_over_a_stale_row_owes_the_live_session/0},
       {"COD-05: a hold cast that reaches the session after the replay was asked is dropped and counted stale, and the replay is written after the row's own hold",
        fun a_late_first_hold_is_fenced_and_the_hold_still_precedes_the_replay/0},
+      {"#11101: a replay asked between the rebind and the new session's stream entry writes a hold first",
+       fun a_replay_asked_between_rebind_and_stream_entry_writes_a_hold_first/0},
       {"COD-05: a hold for a row that is no longer owed, a hold the row has replaced, a replay the row no longer names and a hold already written are each dropped and counted, nothing is written",
        fun a_signal_the_row_no_longer_wants_is_dropped_and_counted/0},
       {"COD-05: the hold written for an unclean done is remembered, so its own late cast is not written twice",
        fun the_hold_of_an_unclean_done_is_not_written_twice/0},
-      {"R3: a give-up of an OLDER session's entry that meets the live session's row changes nothing (the reconnect resent it); one for a session that is not live either changes nothing",
+      {"R3: a give-up of an OLDER session's entry that meets the live session's row changes nothing (the live session's replay covers it); one for a session that is not live either changes nothing",
        fun a_give_up_of_an_older_entry_leaves_the_live_row/0},
       {"COD-04: a refusal at admission of a SUPERSEDED session, while the registry names another live session, leaves the live session's row, is still counted, and sends no hold",
        fun a_superseded_sessions_refusal_leaves_the_live_row/0},
@@ -145,30 +147,42 @@ agent_test_() ->
        fun a_row_that_changes_under_every_read_is_read_three_times_then_left/0},
       {"R3 (G8-4 A): a give-up of an entry whose session the registry does not name (its owner is mid-restart) keeps an older session's row owed for whichever session returns (the row takes no session), so the older session's stale clause cannot delete it with nothing owed",
        fun a_give_up_while_the_owner_restarts_keeps_the_row_owed/0},
-      {"#10803: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
-       fun new_session_clears_the_owed_row/0},
-      {"#10803: the end of the session clears its owed row, so the owed gauge falls",
-       fun session_end_clears_the_owed_row/0},
+      {"#11101: a returned report of an agent with no ack is asked for again after it reconnects: the owed row is bound to the new session, held and replayed",
+       fun a_reconnect_keeps_the_owed_row_and_asks_the_new_session/0},
+      {"#11101: a rebound row forgets the old session's hold: a late held from it is ignored and the new session, once it streams, is sent its own",
+       fun a_rebound_row_forgets_the_old_sessions_hold/0},
+      {"#11101: a takeover that loses its swap reads the row again",
+       fun a_takeover_that_loses_its_swap_reads_again/0},
+      {"#11101: a signal for another session's asked row binds it owed with no replay floor",
+       fun a_signal_for_another_sessions_asked_row_sets_no_replay_floor/0},
+      {"#11101: the end of the session keeps its owed row, and a round that was out goes back to owed, not asked again before the replay floor",
+       fun session_end_keeps_the_owed_row/0},
+      {"#11101: a reconnect during a replay round binds the row to the new session, owed; reconnect churn keeps one row and asks no sooner than the floor",
+       fun reconnect_churn_keeps_one_row_and_respects_the_replay_floor/0},
+      {"#11101: an agent that answered it keeps no copy, or a settled row, leaves no row behind after a reconnect",
+       fun a_reconnect_drops_a_row_that_owes_nothing/0},
+      {"#11101: a row of an agent that never comes back is deleted after 600 s without a session, counted absent",
+       fun a_row_of_an_agent_that_never_returns_is_reaped/0},
       {"#10803: a superseded session ending later does not clear the row of the live session",
        fun superseded_session_end_keeps_the_new_rows/0},
       {"UP3-4: a session's end leaves a row that names no session; only the owner of a row may drop it",
        fun a_session_end_leaves_a_row_that_names_no_session/0},
-      {"UP3-4: a row a session end drops is counted owed_dropped{session_ended}, a no_custody row is not",
-       fun a_session_end_counts_the_owed_row_it_drops/0},
-      {"#10803: a signal for another session's row deletes that row and writes nothing",
-       fun a_signal_for_another_session_deletes_its_row_and_writes_nothing/0},
+      {"#11101: a session's end deletes its no_custody row and counts no drop",
+       fun a_session_end_deletes_its_no_custody_row/0},
+      {"#11101: a signal for another session's row binds it to the live session, which is sent its hold, not that signal",
+       fun a_signal_for_another_session_takes_the_row_and_sends_its_hold/0},
       {"#10803: a row of the live session is never deleted by a stale signal",
        fun a_stale_signal_does_not_delete_the_live_row/0},
-      {"#10803: a session entering streaming drops a row left by an older session",
-       fun entering_streaming_drops_a_row_of_an_older_session/0},
-      {"#10803: the end of a session deletes a row of its own session, not another's",
-       fun session_end_deletes_only_its_own_sessions_row/0},
-      {"F-3: a session superseded before its stream is ready leaves the live session's row, and a live one still drops an older session's",
-       fun entering_streaming_drops_a_row_only_while_the_registry_names_the_session/0},
-      {"F-3: a session superseded while it registers leaves the live session's row, and a live one still clears an earlier one's",
-       fun registering_drops_a_row_only_while_the_registry_names_the_session/0},
-      {"F-3: a signal that reaches a superseded session for another session's row deletes nothing, a live one deletes it",
-       fun a_signal_for_another_sessions_row_deletes_it_only_in_the_live_session/0},
+      {"#11101: a session entering streaming takes over a row left by an older session",
+       fun entering_streaming_takes_a_row_of_an_older_session/0},
+      {"#11101: the end of a session leaves another session's row, and its own; the next registration takes it",
+       fun session_end_leaves_rows_for_the_next_session/0},
+      {"F-3: a session superseded before its stream is ready leaves the live session's row, and a live one takes over an older session's",
+       fun entering_streaming_takes_a_row_only_while_the_registry_names_the_session/0},
+      {"F-3: a session superseded while it registers leaves the live session's row, and a live one takes over an earlier one's",
+       fun registering_takes_a_row_only_while_the_registry_names_the_session/0},
+      {"F-3: a signal that reaches a superseded session for another session's row leaves it, a live one takes it over",
+       fun a_signal_for_another_sessions_row_is_taken_only_by_the_live_session/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -579,56 +593,146 @@ owed_state(AgentId) ->
         #{state := S} -> S
     end.
 
-new_session_clears_the_owed_row() ->
+%% #11101. An agent that has had no ack resends nothing by itself after a reconnect (the direct
+%% path, or a report lost before the first ack), so the gateway's owed row is the only thing left
+%% that asks. It must survive the old session's end and the new registration, be bound to the new
+%% session, and be replayed to it.
+a_reconnect_keeps_the_owed_row_and_asks_the_new_session() ->
     with_store(fun() ->
-        ok = yuzu_gw_guardian_store:mark_owed(<<"own-1">>, 0),
-        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
-        {Pid, _} = start_agent(<<"own-1">>, self()),
-        ?assertEqual(none, owed_state(<<"own-1">>)),
-        ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
-        stop_agent(Pid)
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        AgentId = <<"own-1">>,
+        A = start_session(AgentId, <<"sess-A">>, self()),
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1,
+                                      #{session => <<"sess-A">>, peer => <<"p">>, from => upstream}),
+        ok = drain_commands(),
+        meck:reset(telemetry),
+        A ! stream_closed,
+        ok = wait_for_death(A, 2000),
+        ?assertEqual(owed, owed_state(AgentId)),
+        B = start_session(AgentId, <<"sess-B">>, self()),
+        ?assertMatch(#{session := <<"sess-B">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        receive {send_command, #{action := <<"hold">>}} -> ok
+        after 1000 -> ?assert(false, no_hold_on_the_new_session) end,
+        _ = yuzu_gw_guardian_signal:tick(erlang:monotonic_time(millisecond), open_gate(),
+                                         yuzu_gw_guardian_signal:new()),
+        receive {send_command, #{action := <<"replay">>}} -> ok
+        after 1000 -> ?assert(false, no_replay_on_the_new_session) end,
+        ?assertEqual([], owed_dropped_reasons()),
+        stop_agent(B)
     end).
 
-session_end_clears_the_owed_row() ->
+open_gate() -> #{held => 0, bytes => 0, max => 100000000, max_bytes => 1 bsl 50}.
+
+drain_commands() ->
+    receive {send_command, _} -> drain_commands()
+    after 50 -> ok
+    end.
+
+session_end_keeps_the_owed_row() ->
     with_store(fun() ->
         [begin
              {Pid, AgentId} = start_agent(Id, self()),
              ok = mark_own_row(AgentId),
-             ?assertEqual(owed, owed_state(AgentId)),
+             meck:reset(telemetry),
              End(Pid),
              ok = wait_for_death(Pid, 2000),
-             ?assertEqual(none, owed_state(AgentId))
+             ?assertEqual(owed, owed_state(AgentId)),
+             ?assertEqual([], owed_dropped_reasons())
          end || {Id, End} <- [{<<"own-2">>, fun(P) -> P ! stream_closed end},
                               {<<"own-3">>, fun(P) -> P ! {stream_error, boom} end},
                               {<<"own-4">>, fun(P) -> yuzu_gw_agent:disconnect(P) end}]],
-        %% a replayed row too
+        %% a replayed row: the round is over with the session
         {Pid5, Id5} = start_agent(<<"own-5">>, self()),
         ok = mark_own_row(Id5),
-        {ok, _} = yuzu_gw_guardian_store:ask(Id5, <<"gwg-test-ask">>, 1),
+        {ok, _} = yuzu_gw_guardian_store:ask(Id5, <<"gwg-test-ask">>, 1000),
         Pid5 ! stream_closed,
         ok = wait_for_death(Pid5, 2000),
-        ?assertEqual(none, owed_state(Id5)),
-        ?assertEqual(0, yuzu_gw_guardian_store:owed_count())
+        Floor = yuzu_gw_guardian_constants:replay_floor_ms(),
+        ?assertMatch(#{state := owed, ask_id := undefined, not_before_ms := N} when N =:= 1000 + Floor,
+                     yuzu_gw_guardian_store:owed(Id5)),
+        ?assertEqual(0, yuzu_gw_guardian_store:asked_count())
     end).
 
-%% #10803. The cast carries the session id of the row; a session that is not it
-%% (the agent reconnected, the row belongs to the old session) deletes that row, only if it is
-%% still that session's, and writes nothing to the agent.
-a_signal_for_another_session_deletes_its_row_and_writes_nothing() ->
+reconnect_churn_keeps_one_row_and_respects_the_replay_floor() ->
+    with_store(fun() ->
+        AgentId = <<"churn-1">>,
+        A = start_session(AgentId, <<"sess-0">>, self()),
+        Asked = erlang:monotonic_time(millisecond),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-0">>, peer => <<"p">>,
+                                                          from => session}, Asked),
+        {ok, _} = yuzu_gw_guardian_store:ask(AgentId, yuzu_gw_guardian_signal:new_id(), Asked),
+        %% each new session registers while the old one is still alive (the order of a fast reconnect)
+        {Pids, Last} =
+            lists:mapfoldl(fun(N, _) ->
+                                   S = <<"sess-", (integer_to_binary(N))/binary>>,
+                                   {start_session(AgentId, S, self()), S}
+                           end, undefined, lists:seq(1, 5)),
+        Floor = yuzu_gw_guardian_constants:replay_floor_ms(),
+        ?assertMatch(#{session := Last, state := owed, ask_id := undefined, not_before_ms := N}
+                         when N =:= Asked + Floor, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count()),
+        ?assertEqual([], yuzu_gw_guardian_store:owed_ready(Asked + Floor - 1, infinity)),
+        ?assertEqual([AgentId], yuzu_gw_guardian_store:owed_ready(Asked + Floor, infinity)),
+        [stop_agent(P) || P <- [A | Pids]],
+        ok = drain_commands()
+    end).
+
+a_reconnect_drops_a_row_that_owes_nothing() ->
+    with_store(fun() ->
+        [begin
+             A = start_session(AgentId, <<"sess-A">>, self()),
+             mark_row_for(AgentId, <<"sess-A">>),
+             true = ets:update_element(yuzu_gw_guardian_hold, {owed, AgentId}, {2, State}),
+             meck:reset(telemetry),
+             %% registered while the old session still lives, so its end cannot be what deletes it
+             B = start_session(AgentId, <<"sess-B">>, self()),
+             ?assertEqual(none, owed_state(AgentId)),
+             ?assertEqual([], owed_dropped_reasons()),
+             stop_agent(A), stop_agent(B)
+         end || {AgentId, State} <- [{<<"nothing-1">>, no_custody}, {<<"nothing-2">>, settled}]],
+        ok = drain_commands()
+    end).
+
+a_row_of_an_agent_that_never_returns_is_reaped() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"gone-1">>, self()),
+        ok = mark_own_row(AgentId),
+        meck:reset(telemetry),
+        Pid ! stream_closed,
+        ok = wait_for_death(Pid, 2000),
+        ok = wait_for_registry_gone(AgentId),
+        Now = erlang:monotonic_time(millisecond),
+        Sig = yuzu_gw_guardian_signal:tick(Now, open_gate(), yuzu_gw_guardian_signal:new()),
+        ?assertEqual(owed, owed_state(AgentId)),
+        Sig2 = yuzu_gw_guardian_signal:tick(Now + yuzu_gw_guardian_signal:absent_ms(), open_gate(), Sig),
+        ?assertEqual(owed, owed_state(AgentId)),
+        _ = yuzu_gw_guardian_signal:tick(Now + yuzu_gw_guardian_signal:owed_absent_ms(), open_gate(), Sig2),
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([absent], owed_dropped_reasons())
+    end).
+
+%% #11101. The cast carries the session id of the row; a session that is not it (the agent
+%% reconnected, the row belongs to the old session) takes the row over, only if it is still that
+%% session's, writes its own hold and not the signal that was cast.
+a_signal_for_another_session_takes_the_row_and_sends_its_hold() ->
     with_store(fun() ->
         {Pid, AgentId} = start_agent(<<"own-7">>, self()),
         Old = <<"an-older-session">>,
+        Live = <<"sess-own-7">>,
+        %% an older session's entry given up after this session registered, with no row before it
         ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Old, peer => <<"p">>,
                                                           from => upstream}, 0),
-        ?assertMatch(#{session := Old}, yuzu_gw_guardian_store:owed(AgentId)),
         meck:reset(telemetry),
-        ok = yuzu_gw_agent:guardian_signal(AgentId, hold, yuzu_gw_guardian_signal:new_id(), false, Old),
+        Sent = yuzu_gw_guardian_signal:new_id(),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, Sent, false, Old),
         {ok, _} = yuzu_gw_agent:get_info(Pid),
+        receive {send_command, #{action := <<"hold">>, command_id := HoldId}} ->
+                    ?assertMatch(#{session := Live, state := owed, hold_id := HoldId},
+                                 yuzu_gw_guardian_store:owed(AgentId))
+        after 1000 -> ?assert(false, no_hold)
+        end,
         receive {send_command, _} -> ?assert(false, written_for_a_stale_session) after 50 -> ok end,
-        ?assertEqual(none, owed_state(AgentId)),
-        ?assertEqual([#{reason => stale_session}],
-                     [Meta || {_, {telemetry, execute, [[yuzu, gw, guardian, owed_dropped], _, Meta]}, _}
-                                  <- meck:history(telemetry)]),
+        ?assertEqual([], owed_dropped_reasons()),
         stop_agent(Pid)
     end).
 
@@ -1146,6 +1250,25 @@ a_late_first_hold_is_fenced_and_the_hold_still_precedes_the_replay() ->
         stop_agent(Pid)
     end).
 
+a_replay_asked_between_rebind_and_stream_entry_writes_a_hold_first() ->
+    with_store(fun() ->
+        AgentId = <<"rebind-ask-1">>,
+        _A = start_session(AgentId, <<"sess-A">>, self()),
+        ok = mark_row_for(AgentId, <<"sess-A">>),
+        B = start_session(AgentId, <<"sess-B">>, undefined),
+        %% the tick asks the rebound row before B enters streaming, so entry sends no hold
+        AskId = yuzu_gw_guardian_signal:new_id(),
+        {ok, #{hold_id := HoldId}} =
+            yuzu_gw_guardian_store:ask(AgentId, AskId, erlang:monotonic_time(millisecond)),
+        gen_statem:cast(B, {stream_ready, self()}),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, AskId, false, <<"sess-B">>),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(B),
+        ?assertMatch(#{command_id := HoldId, action := <<"hold">>},
+                     receive {send_command, C1} -> C1 after 1000 -> ?assert(false, no_hold) end),
+        ?assertMatch(#{command_id := AskId, action := <<"replay">>},
+                     receive {send_command, C2} -> C2 after 1000 -> ?assert(false, no_replay) end)
+    end).
+
 a_signal_the_row_no_longer_wants_is_dropped_and_counted() ->
     with_store(fun() ->
         {Pid, AgentId} = start_agent(<<"c05-2">>, self()),
@@ -1229,7 +1352,7 @@ a_give_up_of_an_older_entry_leaves_the_live_row() ->
         receive {send_command, #{action := <<"hold">>}} -> ok after 1000 -> ?assert(false, no_hold) end,
         Row = yuzu_gw_guardian_store:owed(AgentId),
         %% an entry of an older session, given up after the live session's row exists: the
-        %% reconnect resent it, so nothing changes and no hold goes
+        %% live session's replay sends it, so nothing changes and no hold goes
         ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(<<"sess-r3-old">>)),
         %% one that belongs to a session that is neither the row's nor the live one
         ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(<<"sess-r3-other">>)),
@@ -1521,21 +1644,19 @@ streaming_entry_sends_the_unacknowledged_hold() ->
         stop_agent(Pid3)
     end).
 
-entering_streaming_drops_a_row_of_an_older_session() ->
+entering_streaming_takes_a_row_of_an_older_session() ->
     with_store(fun() ->
         {Pid, AgentId} = start_agent(<<"own-9">>, undefined),
         ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"an-older-session">>,
                                                           peer => <<"p">>, from => upstream}, 0),
-        %% still connecting: the row stays
+        %% still connecting: the row is as it was
         {ok, #{state := connecting}} = yuzu_gw_agent:get_info(Pid),
-        ?assertEqual(owed, owed_state(AgentId)),
+        ?assertMatch(#{session := <<"an-older-session">>}, yuzu_gw_guardian_store:owed(AgentId)),
         gen_statem:cast(Pid, {stream_ready, self()}),
         {ok, #{state := streaming}} = yuzu_gw_agent:get_info(Pid),
-        ?assertEqual(none, owed_state(AgentId)),
-        %% a row of its own session is kept
-        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-own-9">>, peer => <<"p">>,
-                                                          from => session}, 0),
-        ?assertEqual(owed, owed_state(AgentId)),
+        ?assertMatch(#{session := <<"sess-own-9">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        receive {send_command, #{action := <<"hold">>}} -> ok
+        after 1000 -> ?assert(false, no_hold) end,
         stop_agent(Pid)
     end).
 
@@ -1561,8 +1682,8 @@ mark_row_for(AgentId, SessionId) ->
 %% Both orders. A session A that a newer session B superseded while A was still connecting
 %% reaches streaming with B's row on the table: the row is B's debt, A is not the session the
 %% registry names, and deleting it would owe the agent nothing (design doc section 24: never
-%% delete on inference). A session that IS the one the registry names deletes an older session's row.
-entering_streaming_drops_a_row_only_while_the_registry_names_the_session() ->
+%% delete on inference). A session that IS the one the registry names takes over an older session's row.
+entering_streaming_takes_a_row_only_while_the_registry_names_the_session() ->
     with_store(fun() ->
         AgentId = <<"f3-stream-1">>,
         %% A is superseded by B before its stream is ready
@@ -1582,9 +1703,10 @@ entering_streaming_drops_a_row_only_while_the_registry_names_the_session() ->
         meck:reset(telemetry),
         gen_statem:cast(C, {stream_ready, self()}),
         {ok, #{state := streaming}} = yuzu_gw_agent:get_info(C),
-        ?assertEqual(none, owed_state(AgentId)),
-        ?assertEqual([stale_session], owed_dropped_reasons()),
+        ?assertMatch(#{session := <<"sess-C">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
         stop_agent(C),
+        _ = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(AgentId)),
         %% and when the registry names nobody (the session was deregistered before it reached
         %% streaming) nothing is known about whose the row is: it stays, never deleted on inference
         D = start_session(AgentId, <<"sess-D">>, undefined),
@@ -1603,7 +1725,7 @@ entering_streaming_drops_a_row_only_while_the_registry_names_the_session() ->
 %% The same at registration, where the race is between the registry call that names the session
 %% and the deletion that follows it: a newer session registers (and marks its own row) in between.
 %% The registry call of A is held after it answers, so B can register before A goes on.
-registering_drops_a_row_only_while_the_registry_names_the_session() ->
+registering_takes_a_row_only_while_the_registry_names_the_session() ->
     with_store(fun() ->
         Test = self(),
         AgentId = <<"f3-reg-1">>,
@@ -1632,15 +1754,15 @@ registering_drops_a_row_only_while_the_registry_names_the_session() ->
         after
             meck:unload(yuzu_gw_registry)
         end,
-        %% the other order (a session the registry names clears an earlier one's row) is
-        %% new_session_clears_the_owed_row/0, and it must still hold
+        %% the other order (a session the registry names takes over an earlier one's row) is
+        %% a_reconnect_keeps_the_owed_row_and_asks_the_new_session/0
         ok
     end).
 
 %% A signal cast for another session's row reaches the session that is not the one the registry
 %% names (a cast is a second step, the session was superseded since): it leaves the row. A live
-%% session deletes it, as before.
-a_signal_for_another_sessions_row_deletes_it_only_in_the_live_session() ->
+%% session takes it over.
+a_signal_for_another_sessions_row_is_taken_only_by_the_live_session() ->
     with_store(fun() ->
         AgentId = <<"f3-sig-1">>,
         A = start_session(AgentId, <<"sess-A">>, self()),
@@ -1656,29 +1778,102 @@ a_signal_for_another_sessions_row_deletes_it_only_in_the_live_session() ->
         %% to the live session B
         gen_statem:cast(B, {guardian_signal, hold, Id, false, <<"sess-old">>}),
         {ok, _} = yuzu_gw_agent:get_info(B),
-        ?assertEqual(none, owed_state(AgentId)),
-        ?assertEqual([stale_session], owed_dropped_reasons()),
+        ?assertMatch(#{session := <<"sess-B">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
         stop_agent(A), stop_agent(B)
     end).
 
-session_end_deletes_only_its_own_sessions_row() ->
+%% The hold acknowledgement and hold id were the old session's. The new session here has no stream
+%% yet, so no new hold replaces the id: a `held' the old session still sends must not mark the row.
+a_rebound_row_forgets_the_old_sessions_hold() ->
+    with_store(fun() ->
+        AgentId = <<"rebind-1">>,
+        A = start_session(AgentId, <<"sess-A">>, self()),
+        ok = mark_row_for(AgentId, <<"sess-A">>),
+        OldId = yuzu_gw_guardian_signal:new_id(),
+        {ok, _} = yuzu_gw_guardian_store:stamp_hold(yuzu_gw_guardian_store:owed(AgentId), OldId, 1),
+        {ok, _} = yuzu_gw_guardian_store:ack_hold(AgentId, OldId),
+        B = start_session(AgentId, <<"sess-B">>, undefined),
+        #{session := <<"sess-B">>, state := owed, hold_id := Rebound,
+          hold_acked := false, peer := <<"127.0.0.1">>} = yuzu_gw_guardian_store:owed(AgentId),
+        ?assertNotEqual(OldId, Rebound),
+        A ! {stream_data, #{command_id => OldId, status => 'SUCCESS', output => <<"held">>}},
+        {ok, _} = yuzu_gw_agent:get_info(A),
+        ?assertMatch(#{hold_acked := false}, yuzu_gw_guardian_store:owed(AgentId)),
+        gen_statem:cast(B, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(B),
+        receive {send_command, #{action := <<"hold">>, command_id := NewId}} ->
+                    ?assertNotEqual(OldId, NewId),
+                    ?assertMatch(#{hold_id := NewId}, yuzu_gw_guardian_store:owed(AgentId))
+        after 1000 -> ?assert(false, no_hold_for_the_new_session)
+        end,
+        stop_agent(A), stop_agent(B),
+        ok = drain_commands()
+    end).
+
+%% The row changes between the read and the swap of the takeover: it is read again.
+a_takeover_that_loses_its_swap_reads_again() ->
+    with_store(fun() ->
+        AgentId = <<"rebind-2">>,
+        ok = mark_row_for(AgentId, <<"sess-old">>),
+        Test = self(),
+        Calls = atomics:new(1, []),
+        meck:new(yuzu_gw_registry, [passthrough, no_link]),
+        try
+            meck:expect(yuzu_gw_registry, lookup_local_session,
+                        fun(A) when A =:= AgentId, self() =/= Test ->
+                                case atomics:add_get(Calls, 1, 1) of
+                                    1 -> ok = mark_row_for(AgentId, <<"sess-old">>);
+                                    _ -> ok
+                                end,
+                                meck:passthrough([A]);
+                           (A) ->
+                                meck:passthrough([A])
+                        end),
+            B = start_session(AgentId, <<"sess-B">>, undefined),
+            ?assert(atomics:get(Calls, 1) >= 2),
+            ?assertMatch(#{session := <<"sess-B">>, state := owed, gen := 2},
+                         yuzu_gw_guardian_store:owed(AgentId)),
+            stop_agent(B)
+        after
+            meck:unload(yuzu_gw_registry)
+        end,
+        ok = drain_commands()
+    end).
+
+%% A replay cast that reaches another session was never written, so the takeover puts no replay
+%% floor on the row.
+a_signal_for_another_sessions_asked_row_sets_no_replay_floor() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"rebind-3">>, self()),
+        ok = mark_row_for(AgentId, <<"sess-old">>),
+        AskId = yuzu_gw_guardian_signal:new_id(),
+        {ok, _} = yuzu_gw_guardian_store:ask(AgentId, AskId, 1000),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, AskId, false, <<"sess-old">>),
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{session := <<"sess-rebind-3">>, state := owed, ask_id := undefined,
+                       not_before_ms := 0},
+                     yuzu_gw_guardian_store:owed(AgentId)),
+        stop_agent(Pid),
+        ok = drain_commands()
+    end).
+
+session_end_leaves_rows_for_the_next_session() ->
     with_store(fun() ->
         {Pid, AgentId} = start_agent(<<"own-10">>, self()),
         ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"an-older-session">>,
                                                           peer => <<"p">>, from => upstream}, 0),
         Pid ! stream_closed,
         ok = wait_for_death(Pid, 2000),
-        %% not this session's row: its end leaves it (the next registration deletes it, or the
-        %% absence reaper does)
-        ?assertEqual(owed, owed_state(AgentId)),
+        ?assertMatch(#{session := <<"an-older-session">>, state := owed},
+                     yuzu_gw_guardian_store:owed(AgentId)),
         {Pid2, AgentId} = start_agent(AgentId, self()),
-        %% the new registration is a reconnect: the row goes
-        ?assertEqual(none, owed_state(AgentId)),
-        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-own-10">>, peer => <<"p">>,
-                                                          from => session}, 0),
+        ?assertMatch(#{session := <<"sess-own-10">>, state := owed},
+                     yuzu_gw_guardian_store:owed(AgentId)),
         Pid2 ! stream_closed,
         ok = wait_for_death(Pid2, 2000),
-        ?assertEqual(none, owed_state(AgentId))
+        ?assertEqual(owed, owed_state(AgentId)),
+        ok = drain_commands()
     end).
 
 %% The older session of an agent that reconnected keeps running after the registry stops
@@ -1695,12 +1890,12 @@ superseded_session_end_keeps_the_new_rows() ->
         ?assert(is_process_alive(New)),
         New ! stream_closed,
         ok = wait_for_death(New, 2000),
-        ?assertEqual(none, owed_state(AgentId))
+        ?assertEqual(owed, owed_state(AgentId))
     end).
 
 %% UP3-4: a row with NO session (an owner restart or a silent registry made it, adopt_row/3) is any
 %% session's, so no session's end deletes it: only the session that owns a row may drop it. It
-%% waits for the session that comes back, or for the absence reaper (120 s, counted `absent').
+%% waits for the session that comes back, or for the absence reaper (600 s, counted `absent').
 a_session_end_leaves_a_row_that_names_no_session() ->
     with_store(fun() ->
         {Old, AgentId} = start_agent(<<"own-11">>, self()),
@@ -1720,25 +1915,17 @@ a_session_end_leaves_a_row_that_names_no_session() ->
         ?assertEqual(1, yuzu_gw_guardian_store:owed_count())
     end).
 
-%% UP3-4: a row an owed session's end DOES delete is counted, never dropped in silence: `owed' and
-%% `asked' rows are owed a replay; a row that owes nothing (`no_custody') is not a loss.
-a_session_end_counts_the_owed_row_it_drops() ->
+%% #11101: a `no_custody' row is the ending session's proof and goes with it; it owes nothing, so
+%% nothing is counted.
+a_session_end_deletes_its_no_custody_row() ->
     with_store(fun() ->
-        {Pid, AgentId} = start_agent(<<"own-12">>, self()),
+        {Pid, AgentId} = start_agent(<<"own-13">>, self()),
         ok = mark_own_row(AgentId),
+        true = ets:update_element(yuzu_gw_guardian_hold, {owed, AgentId}, {2, no_custody}),
         meck:reset(telemetry),
         Pid ! stream_closed,
         ok = wait_for_death(Pid, 2000),
         ?assertEqual(none, owed_state(AgentId)),
-        ?assertEqual([session_ended], owed_dropped_reasons()),
-        %% a row that keeps no custody owes nothing: dropped, not counted
-        {Pid2, AgentId2} = start_agent(<<"own-13">>, self()),
-        ok = mark_own_row(AgentId2),
-        true = ets:update_element(yuzu_gw_guardian_hold, {owed, AgentId2}, {2, no_custody}),
-        meck:reset(telemetry),
-        Pid2 ! stream_closed,
-        ok = wait_for_death(Pid2, 2000),
-        ?assertEqual(none, owed_state(AgentId2)),
         ?assertEqual([], owed_dropped_reasons())
     end).
 

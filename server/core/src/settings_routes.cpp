@@ -63,6 +63,7 @@
 #include <yuzu/server/server.hpp>
 #include <yuzu/server/auth_db.hpp>
 #include <yuzu/server/scim_store.hpp> // ScimStore::is_open (deprovision resolver, ADR-2001)
+#include <yuzu/server/auth.hpp>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>

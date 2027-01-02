@@ -211,7 +211,7 @@ void SleRoutes::register_routes(HttpRouteSink& sink, ScopedPermFn scoped_perm_fn
     // exists). Gate: ONE SCOPED securable, `Decommission:Delete` (ADR-3018 Decision
     // 9, amended Wave 7 PR7.2) — a device-level erasure grant that authorizes for
     // the cascade's WHOLE blast radius, not the individual securables that govern
-    // each store's READ. The radius is ELEVEN stores: InventoryStore,
+    // each store's READ. The radius is TWELVE stores: InventoryStore,
     // SoftwareInventoryStore, DeviceInventoryStore (all three read-gated by
     // `Inventory`), AppPerfDailyStore (read-gated by `GuaranteedState` — DEX
     // behavioural PII), SoftwareLicensingStore (read-gated by
@@ -222,7 +222,9 @@ void SleRoutes::register_routes(HttpRouteSink& sink, ScopedPermFn scoped_perm_fn
     // inventory; read securable arrives in PR 2a-2b), and GuaranteedStateStore (#5675: the
     // Guardian compliance census, read-gated by `GuaranteedState`; the device's pending census
     // evidence is retired, its Guardian event log and DEX observations are not erased), and
-    // ProtectionStore (the endpoint protection and disk encryption record; no read route ships), and
+    // ProtectionStore (the endpoint protection and disk encryption record; no read route ships),
+    // SoftwareLifecycleStore (the declared support-end date the device reported; no read route
+    // ships), and
     // the agent's management-group memberships (#6352, key `management_group_memberships`,
     // read-gated by `ManagementGroup`: every group, static, dynamic and root; the enrolment row is
     // NOT touched, so the same id can reconnect and its next Register attempts to add it back to the

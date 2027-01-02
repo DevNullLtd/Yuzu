@@ -40,7 +40,7 @@
 #include "rest_audit.hpp"          // detail::try_persist_audit (the shared audit kernel)
 #include "web_utils.hpp"          // audit_token (CWE-117 neutralisation of caller text in a detail)
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
 

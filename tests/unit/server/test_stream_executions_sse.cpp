@@ -29,6 +29,7 @@
 #include "../../../server/core/src/workflow_routes.hpp"
 
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>

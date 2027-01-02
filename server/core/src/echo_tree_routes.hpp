@@ -50,7 +50,7 @@
 /// lands a `/run` twin that mints pcmd/tcmd/hcmd (and a token) directly over the API.
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "authz_gates.hpp"     // yuzu::server::authz::FleetReadGate (#4027 fix round — CDX-P1-01/K4)
 #include "dex_routes.hpp"      // DexRoutes::ResponsesFn/AuditFn + DexAgentResponse

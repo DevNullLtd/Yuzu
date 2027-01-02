@@ -10,6 +10,7 @@
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 #include "outbound_replay_preview.hpp"
+#include "outbound_request_support.hpp"
 #include "outbound_submit_common.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -103,6 +104,31 @@ std::string conditions_pack_json() {
    {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
     "query": [{"name": "filter", "value": {"$key_filter": "ref"}}],
     "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
+})json";
+}
+
+/// A pack whose one mutation only starts a job (registry version 8). A 202 holds the job's
+/// reference; a 200 with an id is a job that finished at once. The read `check_job` is the poll.
+const char* jobs_pack_json() {
+    return R"json({
+  "pack_format": 1, "registry_version": 8, "name": "jobs_api", "version": 1,
+  "definitions": [
+   {"id": "start_job", "effect": "mutation", "method": "post", "path_segments": ["api", "jobs"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
+    "rules": [{"status_lo": 200, "status_hi": 200, "pointer": "/id", "outcome": "delivered"},
+              {"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 302, "status_hi": 302, "outcome": "effect_assumed"}],
+    "job": {"reference": "/job/id", "poll": "check_job", "interval_seconds": 30,
+            "max_wait_seconds": 3600,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "failed": [{"pointer": "/state", "op": "eq", "value": "failed"}],
+            "running": [{"pointer": "/state", "op": "eq", "value": "running"}]},
+    "guarantee": {"class": "none"}},
+   {"id": "check_job", "effect": "read", "method": "get",
+    "path_segments": ["api", "jobs", {"$job_ref": true}]}]
 })json";
 }
 
@@ -208,7 +234,7 @@ DefinitionCatalogue make_catalogue() {
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
           budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()},
-          probe_budget_pack_json(), conditions_pack_json()}) {
+          probe_budget_pack_json(), conditions_pack_json(), std::string{jobs_pack_json()}}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -455,8 +481,9 @@ struct Rig {
 
     /// `interval`: the pacer's minimum interval (zero keeps the old cases free of spacing);
     /// `workers`: what run() starts. The jitter always answers the ceiling, so a delay is exact.
+    /// `identities`: where the client key of a connection that names a client certificate is read.
     explicit Rig(std::chrono::milliseconds interval = 0ms, std::size_t workers = 1,
-                 bool process_jitter = false) {
+                 bool process_jitter = false, const ClientIdentitySource* identities = nullptr) {
         backend.log = &log;
         transport.log = &log;
         transport.result = definite(201);
@@ -476,6 +503,7 @@ struct Rig {
                           {"probe_api", "find_strict"}};
         for (const char* id : {"create_record", "create_checked", "find_record"})
             c.spec.allowed.push_back({"conditions_api", id});
+        c.spec.allowed.push_back({"jobs_api", "start_job"});
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -514,6 +542,7 @@ struct Rig {
                         }},
                         interval,
                         workers};
+        deps.client_identities = identities;
         sender = std::make_unique<OutboundSender>(std::move(deps));
         sender->seed_metrics();
     }
@@ -1108,6 +1137,15 @@ TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
     check(input(C::EffectAssumed, T::EffectAssumed), S::Delivered, "delivered_reference_unknown",
           0s);
     check(input(C::EffectAssumed, T::Definite), S::Delivered, "delivered_reference_unknown", 0s);
+    // A started job is never delivered: the server does not poll, so it is an unclear send. It
+    // holds neither the connection nor the quota group.
+    const auto job =
+        check(input(C::JobStarted, T::Definite), S::NeedsResolution, "ambiguous_send", 0s);
+    CHECK(job.pacer_hold == 0s);
+    CHECK(job.group_hold == 0s);
+    CHECK_FALSE(job.throttled);
+    CHECK_FALSE(job.spec.external_ref.has_value());
+    CHECK(job.spec.probe == ProbeStep::None);
 }
 
 TEST_CASE("sender: the attempt's result text names what happened", "[outbound_sender]") {
@@ -1125,6 +1163,7 @@ TEST_CASE("sender: the attempt's result text names what happened", "[outbound_se
     CHECK(map_result(ended, kCeiling).spec.result == "throttled");
     CHECK(map_result(input(C::EffectAssumed, T::EffectAssumed), kCeiling).spec.result ==
           "delivered_reference_unknown");
+    CHECK(map_result(input(C::JobStarted, T::Definite), kCeiling).spec.result == "ambiguous");
 }
 
 TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, and holds the quota "
@@ -2175,6 +2214,74 @@ TEST_CASE("sender: a success a condition cannot be read from is not recorded as 
     REQUIRE(clean.backend.settles.size() == 1);
     CHECK(clean.backend.settles[0].to == S::Delivered);
     CHECK(clean.backend.settles[0].reason == "delivered");
+}
+
+TEST_CASE("sender: a started job waits for an operator and is never delivered or sent again",
+          "[outbound_sender]") {
+    const auto run = [](SendResult answer) {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("jobs_api", "start_job")};
+        rig.transport.result = std::move(answer);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.tick() == 0);
+        CHECK(rig.transport.sends == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.releases.empty());
+        return rig.backend.settles[0];
+    };
+    SECTION("a 202 with a job reference") {
+        const auto settle = run(definite(202, R"({"job":{"id":"job-17"}})"));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+        CHECK(settle.probe == ProbeStep::None);
+        CHECK_FALSE(settle.external_ref.has_value());
+    }
+    SECTION("its outcome row says the send was unclear and holds no reference") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("jobs_api", "start_job")};
+        rig.transport.result = definite(202, R"({"job":{"id":"job-17"}})");
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].action == "outbound.request.outcome");
+        CHECK(rig.rows[1].result == "recorded"); // not a clean success
+        CHECK(rig.rows[1].detail.find("reason=ambiguous_send") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("has_ref=false") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("job-17") == std::string::npos);
+    }
+    SECTION("a 202 whose reference cannot be read") {
+        for (const char* body :
+             {R"({"job":{}})", R"({"job":{"id":"a/b"}})", R"({"job":{"id":true}})", "", "<html>"}) {
+            INFO(body);
+            const auto settle = run(definite(202, body));
+            CHECK(settle.to == S::NeedsResolution);
+            CHECK(settle.reason == "ambiguous_send");
+        }
+    }
+    SECTION("a success no rule matched is not assumed") {
+        const auto settle = run(definite(201, R"({"id":"abc"})"));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a redirect rule that assumes the effect is not followed") {
+        const auto settle = run(definite(302, ""));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a 2xx answer that did not finish is not assumed") {
+        SendResult cut;
+        cut.core.outcome = SendOutcome::EffectAssumed;
+        cut.core.reason = OutcomeReason::SuccessTruncated;
+        cut.core.status = 202;
+        const auto settle = run(std::move(cut));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a job that finished at once is delivered") {
+        const auto settle = run(definite(200, R"({"id":"abc"})"));
+        CHECK(settle.to == S::Delivered);
+        CHECK(settle.reason == "delivered");
+        CHECK(settle.external_ref == std::optional<std::string>{"abc"});
+    }
 }
 
 TEST_CASE("sender: a mutation of any other class opens no check",
@@ -3860,8 +3967,9 @@ TEST_CASE("map_probe_result: the table, with no row that ends in retry_wait, dea
     CHECK(none.spec.reason == "probe_found_none");
     CHECK_FALSE(none.spec.duplicate_found);
     // A finding with an outcome other than Delivered is no finding: the check asks again.
-    for (const auto outcome : {C::Rejected, C::AuthFailed, C::Throttled, C::Ambiguous,
-                               C::EffectAssumed, C::NoEffect, C::ReadFailed, C::kCount}) {
+    for (const auto outcome :
+         {C::Rejected, C::AuthFailed, C::Throttled, C::Ambiguous, C::EffectAssumed, C::NoEffect,
+          C::ReadFailed, C::JobStarted, C::kCount}) {
         for (const auto finding : {F::None, F::One, F::Many}) {
             INFO(static_cast<int>(outcome) << "/" << static_cast<int>(finding));
             const auto mapped = map_probe_result(input_of(outcome, finding), kCeiling);
@@ -4132,6 +4240,27 @@ TEST_CASE("sender: a check request queued directly is refused and never sent",
     CHECK(rig.backend.releases[0].audit_owed);
     CHECK_FALSE(rig.backend.releases[0].probe_end);
     CHECK_FALSE(rig.logged("intent"));
+}
+
+TEST_CASE("sender: a job poll queued directly is refused and never sent",
+          "[outbound_sender][outbound_job]") {
+    Rig rig;
+    // The connection allows the poll, so the refusal is the sender's own and not the connection's.
+    rig.backend.conn->spec.allowed.push_back({"jobs_api", "check_job"});
+    // A job poll takes no variables, so the record is made from its start's.
+    auto record = rig.pack_record("jobs_api", "start_job");
+    record.definition_id = "check_job";
+    rig.backend.queue = {record};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK(rig.backend.credential_opens == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.backend.releases[0].reason == "definition_not_allowed");
+    CHECK(rig.backend.releases[0].audit_owed);
+    CHECK_FALSE(rig.backend.releases[0].probe_end);
+    CHECK_FALSE(rig.logged("intent"));
+    CHECK(rig.backend.settles.empty());
 }
 
 TEST_CASE("sender: an exception after a check's intent asks again and never sends the mutation",
@@ -4482,4 +4611,324 @@ TEST_CASE("sender: a settings change between two sends reaches the second send",
     CHECK(rig.tick() == 1);
     REQUIRE(rig.transport.sends == 3);
     CHECK_FALSE(rig.transport.seen->tls.has_value());
+}
+
+// --- the client key of a connection that names a client certificate -----------------------------
+
+namespace {
+
+using yuzu::test::ClientIdentityFixture;
+using yuzu::test::CountingIdentitySource;
+
+std::size_t held_rows(const Rig& rig) {
+    return static_cast<std::size_t>(std::ranges::count_if(rig.rows, [](const SubmitAuditRow& row) {
+        return row.action == "outbound.request.authorization_revoked" && row.result == "held";
+    }));
+}
+
+/// Nothing a hold wrote, counted or logged shows the key or where it lives.
+void check_key_not_shown(Rig& rig, const ClientIdentityFixture& ids) {
+    std::string everything = rig.metrics.serialize();
+    for (const auto& row : rig.rows)
+        everything += row.action + row.result + row.detail + row.target_id;
+    for (const auto& r : rig.backend.releases)
+        everything += r.reason;
+    for (const auto& secret : ids.secrets())
+        CHECK(everything.find(secret) == std::string::npos);
+}
+
+} // namespace
+
+TEST_CASE("sender client key: the key is read after the credential and before the intent, and the "
+          "send carries it",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    source.on_load = [&rig] { rig.log.push_back("key"); };
+    rig.backend.conn->spec.tls = ids.settings();
+    CHECK(rig.tick() == 1);
+    CHECK(source.loads() == 1);
+    REQUIRE(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->client_identity != nullptr);
+    CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{ids.settings()});
+    CHECK(rig.index("open_credential") < rig.index("key"));
+    CHECK(rig.index("key") < rig.index("audit:outbound.request.send_intent"));
+    CHECK(rig.index("audit:outbound.request.send_intent") < rig.index("send"));
+    CHECK(source.asked() == std::vector<TlsSettings>{ids.settings()});
+    check_key_not_shown(rig, ids);
+}
+
+TEST_CASE("sender client key: a connection that names no client certificate never reads a key",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1);
+    CHECK(source.loads() == 0);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->client_identity == nullptr);
+}
+
+TEST_CASE("sender client key: a key that cannot be used holds the request with no intent and no "
+          "attempt, and the same request sends once it can",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Fault {
+        const char* name;
+        std::function<void(ClientIdentityFixture&)> make;
+    };
+    const std::vector<Fault> faults{
+        {"the file is missing", [](ClientIdentityFixture& f) { f.remove_key(); }},
+        {"the file is open to its group", [](ClientIdentityFixture& f) { f.loosen_key(); }},
+    };
+    for (const auto& fault : faults) {
+        INFO(fault.name);
+        ClientIdentityFixture ids;
+        CountingIdentitySource source{ids.source()};
+        Rig rig{0ms, 1, false, &source};
+        rig.backend.conn->spec.tls = ids.settings();
+        fault.make(ids);
+        CHECK(rig.tick() == 1);
+        CHECK(source.loads() == 1);
+        CHECK(rig.transport.sends == 0);
+        CHECK_FALSE(rig.logged("intent"));
+        CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+        CHECK(rig.backend.settles.empty()); // no attempt row
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].to == S::RetryWait);
+        CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+        CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 1.0);
+        CHECK(rig.counter(kRefused, "reason", "client_certificate_expired") == 0.0);
+        CHECK(held_rows(rig) == 1);
+
+        // The same fault again: the counter moves, the audit row is throttled as the others are.
+        rig.backend.queue = {rig.record()};
+        CHECK(rig.tick() == 1);
+        CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 2.0);
+        CHECK(held_rows(rig) == 1);
+        CHECK(rig.transport.sends == 0);
+        check_key_not_shown(rig, ids);
+
+        // Fixed: the same request is sent, with the identity.
+        ids.write_key();
+        rig.backend.queue = {rig.record()};
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->client_identity != nullptr);
+        REQUIRE_FALSE(rig.backend.settles.empty());
+        CHECK(rig.backend.settles.back().to == S::Delivered);
+    }
+}
+
+TEST_CASE("sender client key: a stored chain that the write policy refuses holds the request, and a "
+          "request of another connection is delivered",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    // The real file source judges the chain. The key file is sound; the chain is our certificate
+    // twice, in canonical form, and the second is no authority that issued the first.
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    auto policy_broken = ids.settings();
+    policy_broken.client_cert_pem += policy_broken.client_cert_pem;
+    REQUIRE_FALSE(canonical_client_chain(policy_broken.client_cert_pem).has_value());
+    REQUIRE_FALSE(validate_stored_tls(policy_broken).has_value());
+    rig.backend.conn->spec.tls = policy_broken;
+    Connection other = *rig.backend.conn;
+    other.id = 8;
+    other.spec.slug = "others";
+    other.spec.tls = ids.settings();
+    rig.backend.by_id[8] = other;
+
+    CHECK(rig.tick() == 1);
+    CHECK(source.loads() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+    CHECK(rig.backend.settles.empty()); // no attempt row
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+    CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 1.0);
+    CHECK(rig.counter(kRefused, "reason", "connection_invalid") == 0.0);
+    CHECK(held_rows(rig) == 1);
+    check_key_not_shown(rig, ids);
+
+    // A request of the other connection, whose chain the policy accepts, is delivered.
+    auto delivered = rig.record();
+    delivered.connection_id = 8;
+    rig.backend.queue = {delivered};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->client_identity != nullptr);
+    REQUIRE_FALSE(rig.backend.settles.empty());
+    CHECK(rig.backend.settles.back().to == S::Delivered);
+}
+
+TEST_CASE("sender client key: a stored spec broken in another way still ends the request, whatever "
+          "its chain",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    auto policy_broken = ids.settings();
+    policy_broken.client_cert_pem += policy_broken.client_cert_pem;
+    rig.backend.conn->spec.tls = policy_broken;
+    rig.backend.conn->spec.host = "10.0.0.1";
+    CHECK(rig.tick() == 1);
+    CHECK(source.loads() == 0);
+    CHECK(rig.transport.sends == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.counter(kRefused, "reason", "connection_invalid") == 1.0);
+}
+
+TEST_CASE("sender client key: an expired certificate holds under its own reason, and sends again "
+          "once the clock is right",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    rig.backend.conn->spec.tls = ids.settings();
+    ids.expire();
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+    CHECK(rig.backend.settles.empty());
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "client_certificate_expired");
+    CHECK(rig.counter(kRefused, "reason", "client_certificate_expired") == 1.0);
+    CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 0.0);
+    CHECK(held_rows(rig) == 1);
+    check_key_not_shown(rig, ids);
+
+    ids.unexpire();
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1);
+}
+
+TEST_CASE("sender client key: a fault the source reports maps to its own refusal",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    rig.backend.conn->spec.tls = ids.settings();
+    source.fail_with(ClientIdentityFault::CertificateExpired);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases.back().reason == "client_certificate_expired");
+    source.fail_with(ClientIdentityFault::KeyUnavailable);
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.backend.releases.size() == 2);
+    CHECK(rig.backend.releases.back().reason == "client_key_unavailable");
+    CHECK(rig.transport.sends == 0);
+    CHECK(send_refusal_is_hold(SendRefusal::ClientKeyUnavailable));
+    CHECK(send_refusal_is_hold(SendRefusal::ClientCertificateExpired));
+    CHECK(send_refusal_name(SendRefusal::ClientKeyUnavailable) == "client_key_unavailable");
+    CHECK(send_refusal_name(SendRefusal::ClientCertificateExpired) ==
+          "client_certificate_expired");
+}
+
+TEST_CASE("sender client key: with no source a connection that names a certificate is held and "
+          "nothing is sent",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    rig.backend.conn->spec.tls = ids.settings();
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+    CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 1.0);
+}
+
+TEST_CASE("sender client key: a request refused earlier never reads the key",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Row {
+        const char* name;
+        std::function<void(Rig&)> arrange;
+    };
+    const std::vector<Row> rows{
+        {"the connection is paused", [](Rig& r) { r.backend.conn->paused = true; }},
+        {"the definition is not allowed",
+         [](Rig& r) { r.backend.conn->spec.allowed = {{"example_api", "ping"}}; }},
+        {"the pack changed",
+         [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); }},
+        {"the credential cannot be opened",
+         [](Rig& r) { r.backend.credential_error = ConnectionError::CredentialUnavailable; }},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        ClientIdentityFixture ids;
+        CountingIdentitySource source{ids.source()};
+        Rig rig{0ms, 1, false, &source};
+        rig.backend.conn->spec.tls = ids.settings();
+        row.arrange(rig);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 0);
+        CHECK(source.loads() == 0);
+    }
+}
+
+TEST_CASE("sender client key: the quota unit reserved before the key is read is given back",
+          "[outbound_sender][outbound_client_key][quota]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    rig.backend.conn->spec.tls = ids.settings();
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    ids.remove_key();
+    rig.tick();
+    CHECK(rig.transport.sends == 0);
+    // A unit left behind would make the next claim wait to learn the budget.
+    ids.write_key();
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.counter(kDeferred, "reason", "learning") == 0.0);
+}
+
+TEST_CASE("sender client key: a check carries the identity, and a fault holds it with its check "
+          "open",
+          "[outbound_sender][outbound_client_key][outbound_probe]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    rig.backend.conn->spec.tls = ids.settings();
+    rig.backend.queue = {check_of(rig)};
+    rig.transport.result = definite(200, rows_of({element(key_of())}));
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->method == "GET");
+    CHECK(rig.transport.seen->client_identity != nullptr);
+    CHECK(source.loads() == 1);
+
+    ids.remove_key();
+    rig.backend.queue = {check_of(rig)};
+    rig.backend.releases.clear();
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1); // not sent again
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::NeedsResolution);
+    CHECK_FALSE(rig.backend.releases[0].probe_end);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
 }
