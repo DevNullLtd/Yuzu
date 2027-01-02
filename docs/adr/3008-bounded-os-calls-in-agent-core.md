@@ -55,7 +55,8 @@ Considered and rejected:
 ### D2. One shared driver
 
 `bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot, except the walk's
-page, stamp and hash reads, which have one per volume (D6), and `hash_mapped_file`, which shares the slot of
+page, stamp and hash reads and the two journal reads (`read_usn_journal_position`, `read_usn_journal`), which
+have one per volume (D6), and `hash_mapped_file`, which shares the slot of
 `hash_open_descriptor` (ADR-3012). The deadline covers the wait for the slot and the
 call together.
 
@@ -181,7 +182,8 @@ call together.
   carries neither flag.
 - Every call re-opens its volume by name, so `read_usn_enum_page` and `read_file_names_by_id` each
   return `volume_serial`, read with `FSCTL_GET_NTFS_VOLUME_DATA` from the handle their data came
-  from (a serial that cannot be read fails the call). A caller joins pages and names batches only
+  from (a serial that cannot be read fails the call). The two journal reads carry no serial: a batch is asked for by
+  journal id, and a journal with another id ends `id_mismatch`. A caller joins pages and names batches only
   while every `volume_serial` equals the first; otherwise the listing is incomplete. Two volumes
   cloned from one image share a serial.
 - How a plugin reports an OS error that a call answered with is not decided here.
@@ -220,7 +222,8 @@ call together.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
-  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
+  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_READ_USN_JOURNAL`,
+  `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
@@ -285,6 +288,8 @@ call together.
 | `read_etw_sessions` | `win_etw_sessions.hpp` | `kEtwSessionsDeadline` | 5000 ms | `g_etw_slot` | the caller-token check, the logger-limit query and one session query (up to 256 sessions) |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
+| `read_usn_journal_position` | `win_ntfs_enum.hpp` | `kUsnJournalDeadline` | 5000 ms | one per volume | the volume open and one journal query; worst 4.2 ms, measured 2026-12-30 on one Windows 11 host with one SSD, a debug build, elevated, on the system drive and on a virtual-disk test volume, idle and with four writers running; a rotating disk, the first read after a restart and a release build are not measured |
+| `read_usn_journal` | `win_ntfs_enum.hpp` | `kUsnJournalDeadline` | 5000 ms | one per volume | the volume open, one journal query and one journal read of at most 64 KiB, which waits for no record; worst 5.5 ms for pages of 579 to 743 records, measured 2026-12-30 on one Windows 11 host with one SSD, a debug build, elevated, on the system drive and on a virtual-disk test volume, idle and with four writers running; a rotating disk, the first read after a restart and a release build are not measured |
 | `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_physical_drives` | `win_physical_drives.hpp` | `kPhysicalDrivesDeadline` | 5000 ms | `g_drives_slot` | all drives asked for, up to 64 |
 | `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |

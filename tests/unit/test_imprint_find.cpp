@@ -143,7 +143,7 @@ TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its c
     CHECK(kMaxAnswerRows == 245);
     CHECK(kMaxLineBytes == 4096);
     CHECK(kMaxAnswerBytes == 245 * 4097);
-    CHECK(kMaxStatusRows == 100);
+    CHECK(kMaxStatusRows == 116);
 }
 
 TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
@@ -276,6 +276,7 @@ TEST_CASE("imprint rows: coverage reads complete only with nothing left out and 
     CHECK(coverage_row(v, {.unverified = 1}) == "coverage|partial|unverified=1");
     CHECK(coverage_row(v, {.off = true}) == "coverage|partial|off=1");
     CHECK(coverage_row(v, {.excluded = 3}) == "coverage|partial|excluded=3");
+    CHECK(coverage_row(v, {.loss_unrecorded = 1}) == "coverage|partial|loss_unrecorded=1");
     CHECK(coverage_row(v, {.truncated = 1, .unverified = 2, .off = true}) ==
           "coverage|partial|truncated=1,unverified=2,off=1");
 }
@@ -857,6 +858,21 @@ TEST_CASE("imprint status: the figures, the baseline note and the counted traile
     CHECK(state.complete);
 }
 
+TEST_CASE("imprint status: a notify row for each shown volume, from the snapshot its volume row comes from",
+          "[imprint][find][status][notify]") {
+    auto live = in_state("/a", VolumeState::current, 1);
+    live.notify_position_set = true;
+    const auto a =
+        answer_status(snapshot_of({{live, {}}, {in_state("/b", VolumeState::reconciling, 2), {}}}), facts_of(), kFold);
+    CHECK(lines_starting(a, "notify|") == std::vector<std::string>{"notify|/a|live", "notify|/b|reconcile_only"});
+    CHECK(answer_state(a.rows).known);
+    auto misspelt = a.rows;
+    for (auto& row : misspelt)
+        if (row.starts_with("notify|"))
+            row.replace(0, 6, "notfiy");
+    CHECK_FALSE(answer_state(misspelt).known);
+}
+
 TEST_CASE("imprint status: the tag key's state, and a tag row for each shown volume", "[imprint][find][status][tag]") {
     auto a_vol = in_state("/a", VolumeState::current, 1);
     auto b_vol = in_state("/b", VolumeState::current, 2);
@@ -928,6 +944,26 @@ TEST_CASE("imprint status: a switch that is off reads partial with off=1 and the
     const auto state = answer_state(a.rows);
     CHECK(state.known);
     CHECK(state.whole_device);
+}
+
+TEST_CASE("imprint status: a volume whose lost records are not stored reads reconciling and the answer partial",
+          "[imprint][find][status]") {
+    auto snap =
+        snapshot_of({{in_state("/a", VolumeState::current, 1), {}}, {in_state("/b", VolumeState::current, 2), {}}});
+    show_unrecorded_loss(snap, {2, 9}); // 9 names no stored volume
+    CHECK(snap.volumes[0].state == VolumeState::current);
+    CHECK(snap.volumes[1].state == VolumeState::reconciling);
+    const auto a = answer_status(snap, facts_of(), kFold);
+    CHECK_FALSE(a.complete);
+    CHECK(lines_starting(a, "coverage|") == std::vector<std::string>{"coverage|partial|loss_unrecorded=1"});
+    const auto found_one = answer_find(request_of({1}), snap, kNothingExcluded);
+    CHECK_FALSE(found_one.complete);
+    for (const auto& rows : {a.rows, found_one.rows}) {
+        const auto state = answer_state(rows);
+        CHECK(state.known);
+        CHECK_FALSE(state.absent_is_certain());
+        CHECK(state.scopes == std::vector<std::string>{"/b"});
+    }
 }
 
 TEST_CASE("imprint answer state: a store with no volume reads as the whole device in a find and a status answer",

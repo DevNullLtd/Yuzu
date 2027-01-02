@@ -121,7 +121,7 @@ TEST_CASE("imprint verdict: every stored coverage row and hash state has its rea
     CHECK(reason_of(CoverageKind::evicted, "") == Reason::evicted);
     CHECK(reason_of(CoverageKind::unadmitted, "") == Reason::unadmitted);
     for (const std::string_view r : {"position_lost", "gaps_dropped", "directory_replaced", "volume_replaced", "plan_partial",
-                                     "coverage_full", "no_stable_file_id", "mounted_folder"})
+                                     "coverage_full", "no_stable_file_id", "mounted_folder", "notify_gap"})
         CHECK(reason_of(CoverageKind::gap, r) == Reason::reconciling);
     CHECK(reason_of(CoverageKind::gap, "walk_stalled") == Reason::failed); // work that timed out
     for (const std::string_view r : {"entry_unreadable", "root_unreadable", "unknown", ""})

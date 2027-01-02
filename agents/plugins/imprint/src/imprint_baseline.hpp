@@ -14,6 +14,7 @@
 #include "imprint_evidence.hpp"
 #include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
+#include "imprint_notify.hpp"
 #include "imprint_verdict.hpp"
 #include "imprint_volumes.hpp"
 
@@ -34,6 +35,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -260,9 +262,22 @@ struct TagKeyOpened {
     std::string state;
 };
 
+/// Rows one slice walks at most; the store bounds it sits under are asserted at enumerate_slice.
+inline constexpr std::size_t kSliceEntries = 400;
+/// Names one write holds or removes at most, so a stop is read between batches.
+inline constexpr int64_t kPurgeBatchRows = 500;
+
 struct Boundary {
     std::function<ImprintPlan()> plan;
     std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
+    /// The change journal of a unit's volume (imprint_notify.hpp), before it is walked: the position to read it
+    /// from. Both seams null: no change notifications are read, and `current` rests on a reconcile pass.
+    std::function<NotifyCapture(const ImprintUnit&)> notify_capture;
+    /// The records since `position` as the directories to list again. `excluded(path)` is asked of a path below the
+    /// volume root; `out_of_time` ends the wait for more parent names.
+    std::function<NotifyBatch(const ImprintUnit&, const std::string& position, const NotifyExcluded&,
+                              const std::function<bool()>& out_of_time)>
+        notify_read;
     /// Opens (or creates) the device tag key: one bounded call, never made while tags are off. Null: this build
     /// keeps no key.
     std::function<TagKeyOpened()> open_tag_key;
@@ -274,6 +289,10 @@ struct Boundary {
     /// The directory holding imprint.db in every spelling the store is reached by, in the walk's spelling:
     /// the baseline never indexes the store's own directory.
     std::vector<std::string> store_dirs;
+    /// Rows one slice walks, and names one write holds or removes; only a test sets them, so that a few
+    /// files fill a slice or a batch.
+    std::size_t slice_entries{kSliceEntries};
+    int64_t purge_batch_rows{kPurgeBatchRows};
 };
 
 // ---- what a hash answer means ----
@@ -514,6 +533,55 @@ enum class BaselineNote : std::uint8_t {
     return "store_error";
 }
 
+// ---- the change journal of one volume ----
+
+/// A noise-only batch moves the stored position at most this often: each write is itself a change the journal holds.
+inline constexpr std::chrono::hours kNotifyPersistInterval{1};
+/// Lost change records start a pass of a volume at most this often.
+inline constexpr std::chrono::hours kNotifyGapPassInterval{1};
+
+/// How far a change listing counts each directory it has partway, by the walker's path of it: the names up to and
+/// including the one held, every name with none held, no name with an empty one.
+using CountedThrough = std::map<std::string, std::optional<std::string>>;
+
+/// One directory the batch in hand still has to list.
+struct NotifyListing {
+    NotifyScope scope;
+    yuzu::shared::file_search::Position resume; ///< where the listing goes on; empty: from its start
+    /// Set: `scope.dir` is listed to learn whether its directory `child`, which could not be listed, still stands.
+    std::string child;
+    yuzu::shared::file_search::GapCause child_cause{}; ///< why `child` could not be listed
+    bool child_seen{false};
+    CountedThrough counts_to{}; ///< set by the page that replaces a directory's counts
+    int restarts{0}; ///< times a directory replaced under it began it again: kNotifyStuckSteps of them are lost records
+    bool drop_held{false}; ///< it begins again: the names it held go before it is listed
+};
+
+/// Lost change records whose coverage row the store would not take.
+struct UnrecordedLoss {
+    int64_t volume_id{0};
+    std::string_view cause; ///< the closed token the row carries (static storage)
+};
+
+/// A volume's change notifications between steps, in memory only: after a restart the stored position is read again
+/// and the same directories are listed again.
+struct NotifyState {
+    std::string_view cause; ///< why they are not available, as last logged (a closed token); empty when they are
+    std::string stored;     ///< the stored position the rest was built on
+    std::string ahead;      ///< how far the journal has been read, at or past `stored`
+    std::vector<NotifyListing> pending; ///< the directories of the batch in hand, the last listed next
+    std::string pending_position;       ///< where the position moves once `pending` is empty
+    bool more{false};                   ///< the journal held records past the batch in hand
+    bool in_hand{false};                ///< a batch with listings is in hand until its position is stored
+    std::optional<yuzu::shared::file_search::Clock::time_point> persisted_at;
+    int stuck{0};           ///< drain steps in a row that ended unanswered or stalled
+    bool pass_owed{false};  ///< records were lost and the pass for it waits for a walk or for the interval
+    bool debt_read{false};  ///< `pass_owed` was read back from the store once
+    std::optional<UnrecordedLoss> unrecorded; ///< written before the volume is read or listed again
+    std::optional<yuzu::shared::file_search::Clock::time_point> gap_pass_at; ///< when lost records last started a pass
+};
+using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
+
 class LookupQueue; // imprint_find.hpp: the lookups waiting for the worker
 
 /// What every baseline step reads and writes through: the store, the boundary, the settings fence it holds, the
@@ -529,6 +597,7 @@ struct StepCtx {
     /// The device tag key while the tag switch is on and the key opened; empty otherwise, and every unit this step
     /// opens then carries no tag leg (D14).
     std::shared_ptr<const yuzu::agent::TagKey> tag_key;
+    NotifyStates* notify{nullptr}; ///< what the change notifications keep between steps; null keeps nothing
 };
 
 /// Records why a step could not go on, when the step has somewhere to record it.
@@ -544,7 +613,6 @@ inline void note_stop(const StepCtx& ctx, BaselineNote note) {
 /// one transaction, so the row bound also bounds its write-ahead log, which must fit the log allowance, or an
 /// admitted slice could take the database and its log past the byte budget. kLogBytesPerEntry is what one
 /// entry with a 765-byte name wrote at most on a store of 4 million files.
-inline constexpr std::size_t kSliceEntries = 400;
 inline constexpr int64_t kSliceBytes = kMiB / 2;
 inline constexpr int64_t kLogBytesPerEntry = 34 * 1024;
 static_assert(4 * kSliceBytes <= kMaintenanceHeadroomBytes);
@@ -567,15 +635,17 @@ enum class SliceOutcome {
 /// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
 /// and next position in ONE transaction after the filesystem work is done (the scope guard is released
 /// first, so no store write runs at throttled priority). `whole` is the sync's answer that the operator's list holds
-/// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk.
+/// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk. `dev` is the device
+/// the sync's listing of the root named (0: none): a root listing that names another stores nothing and answers
+/// `stale`. `notify` is the volume's change notifications: a stored slice takes the counts of the directories it listed
+/// from their start over from the change listings partway through them.
 [[nodiscard]] SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
                                            const ExclusionPolicy& policy,
-                                           yuzu::shared::file_search::SliceGovernor& governor, bool whole);
+                                           yuzu::shared::file_search::SliceGovernor& governor, bool whole,
+                                           std::uint64_t dev, NotifyState& notify);
 
 // ---- keeping the volumes ----
 
-/// Names removed from an emptied volume per call, so a stop is read between batches.
-inline constexpr int64_t kPurgeBatchRows = 500;
 /// Child directories read per page when a list entry is matched against the stored directories.
 inline constexpr int64_t kChildPage = 256;
 
@@ -629,11 +699,11 @@ enum class BatchOutcome {
 /// its own reads. A file the policy excludes, or whose volume is not in `synced`
 /// (the units this step confirmed against their stored identity), is passed over and stays pending. Every
 /// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
-/// a stop interrupted stores nothing. `load` may be null.
+/// a stop interrupted stores nothing. `load` may be null. `pass_began` is set when this call stamped a pass's start.
 [[nodiscard]] BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                         const ExclusionPolicy& policy,
                                         const yuzu::shared::file_search::GovernorLimits& limits,
-                                        yuzu::shared::file_search::LoadTracker* load);
+                                        yuzu::shared::file_search::LoadTracker* load, bool& pass_began);
 
 // ---- an exclusion change ----
 
@@ -666,8 +736,8 @@ enum class PolicyChange {
 
 // ---- one step of the baseline ----
 
-/// A digest pass that ended with files still pending is not begun again for this long, unless a slice
-/// has stored new entries since.
+/// A digest pass that ended with files still pending is not begun again for this long, unless entries
+/// were stored after it began.
 inline constexpr std::chrono::hours kDigestRetryInterval{1};
 
 /// What the baseline keeps between steps, in memory only: the device-load hysteresis, when a digest
@@ -689,6 +759,24 @@ private:
     std::string state_{"pending"};
 };
 
+/// The volumes whose lost change records are not stored yet, for the answers: written by the worker, read by any
+/// thread.
+class LossCell {
+public:
+    void set(std::vector<int64_t> volumes) {
+        std::lock_guard lock(mu_);
+        volumes_ = std::move(volumes);
+    }
+    [[nodiscard]] std::vector<int64_t> get() const {
+        std::lock_guard lock(mu_);
+        return volumes_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<int64_t> volumes_;
+};
+
 /// The tag key the baseline holds (ADR-3019 D10, D14). Opened on the worker at the first step whose settings have
 /// tags on, held while the plugin lives, and tried again only after a committed configure (a new settings
 /// generation) when the open gave no key.
@@ -708,6 +796,8 @@ struct StepState {
     std::vector<int64_t> rehash_left;
     TagKeyHold tag_key;
     TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
+    LossCell* loss_cell{nullptr};      ///< set by the owner; where unstored losses are published (null: nowhere)
+    NotifyStates notify;
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

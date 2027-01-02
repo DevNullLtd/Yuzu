@@ -121,6 +121,8 @@ LOOKUP_FORBIDDEN = re.compile(
 HOMES = (
     ("walk_ordered", "imprint_baseline.cpp"),
     ("read_volumes", "imprint_fs_win.cpp"),
+    ("read_usn_journal", "imprint_fs_win.cpp"),
+    ("read_usn_journal_position", "imprint_fs_win.cpp"),
 )
 HOME_NAME = {n: re.compile(rf"\b{n}\b") for n, _ in HOMES}
 # The walker's legs, the hashers and the opens are agent core's (walk_read.cpp): no plugin text names them.

@@ -15,10 +15,11 @@ splice hides neither a token nor a directive:
     whether that is a splice). The scanner misreads each, and text it takes for a comment is
     hidden from every pin below;
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
-    FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
-  - the only way a control code leaves the file is DeviceIoControl, at exactly four call sites whose
-    first argument is spelled `h` or `dev.get()` and whose second is those four names, each once:
-    a fifth call, a duplicate, a code held in a variable or spelled as a number (the site's second
+    FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY, FSCTL_ENUM_USN_DATA and
+    FSCTL_READ_USN_JOURNAL;
+  - the only way a control code leaves the file is DeviceIoControl, at exactly five call sites whose
+    first argument is spelled `h` or `dev.get()` and whose second is those five names, each once:
+    a sixth call, a duplicate, a code held in a variable or spelled as a number (the site's second
     argument is then not a name), anything else in the handle slot (a comma expression or a call
     there would shift which argument is read) and a DeviceIoControl named without a call all fail
     the site pin;
@@ -105,7 +106,8 @@ _ID = r"(?<![A-Za-z0-9_])"
 _END = r"(?![A-Za-z0-9_])"
 
 ALLOWED_CODES = frozenset({"FSCTL_GET_NTFS_VOLUME_DATA", "FSCTL_QUERY_USN_JOURNAL",
-                           "IOCTL_STORAGE_QUERY_PROPERTY", "FSCTL_ENUM_USN_DATA"})
+                           "IOCTL_STORAGE_QUERY_PROPERTY", "FSCTL_ENUM_USN_DATA",
+                           "FSCTL_READ_USN_JOURNAL"})
 CODE = re.compile(_ID + r"(?:FSCTL|IOCTL)_[A-Za-z0-9_]+")
 CREATE_FILE = re.compile(_ID + r"CreateFileW\(")
 GENERIC_READ = re.compile(_ID + r"GENERIC_READ" + _END)
@@ -195,7 +197,7 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
                       f"{sorted(ALLOWED_CODES)} are allowed{HINT}"))
     sites = DEVICE_IO_SITE.findall(text)
     if len(DEVICE_IO.findall(text)) != len(sites) or sorted(sites) != sorted(ALLOWED_CODES):
-        found.append(("device-io-control", f"{TARGET} must spell DeviceIoControl at exactly four call sites whose "
+        found.append(("device-io-control", f"{TARGET} must spell DeviceIoControl at exactly five call sites whose "
                       f"second argument is, once each, {sorted(ALLOWED_CODES)}; found second arguments "
                       f"{sorted(sites)} among {len(DEVICE_IO.findall(text))} occurrence(s){HINT}"))
     procs = GET_PROC_SITE.findall(text)
@@ -275,26 +277,30 @@ def selftest() -> int:
 
     fifth = "DeviceIoControl(h, {}, nullptr, 0, nullptr, 0, &n, nullptr);"
     expect(ids(planted(fifth.format("FSCTL_SET_SPARSE"))) == {"control-code", "device-io-control"},
-           "a fifth control code is named by the code set and by the site pin")
-    expect("control-code" in ids(planted("(void)IOCTL_DISK_GET_DRIVE_GEOMETRY;")), "a fifth ioctl is named")
+           "a sixth control code is named by the code set and by the site pin")
+    expect("control-code" in ids(planted("(void)IOCTL_DISK_GET_DRIVE_GEOMETRY;")), "a sixth ioctl is named")
+    expect(ids(planted(fifth.format("FSCTL_CREATE_USN_JOURNAL"))) == {"control-code", "device-io-control"},
+           "a journal create is named")
+    expect(ids(planted(fifth.format("FSCTL_READ_USN_JOURNAL"))) == {"device-io-control"},
+           "a second journal read site is named")
     expect("control-code" in ids(raw.replace("FSCTL_QUERY_USN_JOURNAL", "FSCTL_ENUM_USN_DATA")),
            "a missing control code is named")
-    # Routes to a fifth control code that the code-name set cannot see: a number, a variable, a
+    # Routes to a sixth control code that the code-name set cannot see: a number, a variable, a
     # duplicate of an allowed name, the native control-file calls, and a lookup in ntdll.
     expect(ids(planted(fifth.format("0x00090018"))) == {"device-io-control"}, "a numeric control code is named")
     expect(ids(planted("const DWORD code = 0x00090018; " + fifth.format("code"))) == {"device-io-control"},
            "a control code held in a variable is named")
     expect(ids(planted(fifth.format("FSCTL_QUERY_USN_JOURNAL"))) == {"device-io-control"},
-           "a fifth call that names an allowed code is named")
+           "a sixth call that names an allowed code is named")
     expect(ids(planted("(void)&DeviceIoControl;")) == {"device-io-control"}, "DeviceIoControl named without a call is named")
     expect(ids(planted('(void)"DeviceIoControl";')) == {"device-io-control"}, "DeviceIoControl in a string is named")
     for name in ("NtFsControlFile", "NtDeviceIoControlFile", "ZwFsControlFile", "ZwDeviceIoControlFile"):
         expect(ids(planted(f"{name}(h, 0, 0, 0, &io, 0x00090018, 0, 0, 0, 0);")) == {"native-control"},
                f"{name} is named")
         expect(ids(planted(f'(void)"{name}";')) == {"native-control"}, f"{name} in a string is named")
-    site = "::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr,"
+    site = "::DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr,"
     expect(site in raw, "the real journal site must keep the spelling the selftest swaps a number into")
-    swapped = raw.replace(site, "::DeviceIoControl(dev.get(), 0x000900f4, nullptr,") + "\nvoid kept() { (void)FSCTL_QUERY_USN_JOURNAL; }\n"
+    swapped = raw.replace(site, "::DeviceIoControl(h, 0x000900f4, nullptr,") + "\nvoid kept() { (void)FSCTL_QUERY_USN_JOURNAL; }\n"
     expect(ids(swapped) == {"device-io-control"}, "a number swapped into a real site is named though the code's name is still spelled")
     proc = 'GetProcAddress(ntdll, {});'
     expect(ids(planted(proc.format('"NtFsControlFile"'))) == {"get-proc-address", "native-control"},
@@ -344,7 +350,7 @@ def selftest() -> int:
     expect(ids(raw.replace(guard, guard + "#endif\n// note \\\t\n#define FSCTL_ENUM_USN_DATA 0x000980c8\n#if 1\n", 1))
            == {"macro-definition", "unscannable"}, "a rebinding after a comment that ends in a backslash-tab is named")
     # A comma in the arguments before the pinned one, which would shift which argument is read.
-    comma_handle = ("::DeviceIoControl((void(FSCTL_QUERY_USN_JOURNAL), FSCTL_QUERY_USN_JOURNAL, dev.get()), "
+    comma_handle = ("::DeviceIoControl((void(FSCTL_QUERY_USN_JOURNAL), FSCTL_QUERY_USN_JOURNAL, h), "
                     "0x000900f4, nullptr,")
     expect(ids(raw.replace(site, comma_handle)) == {"device-io-control"},
            "a comma expression in the handle slot of a real site is named")

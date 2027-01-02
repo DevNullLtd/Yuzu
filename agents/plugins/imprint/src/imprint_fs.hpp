@@ -133,6 +133,14 @@ namespace yuzu::imprint {
 /// committed configure or by shutdown (null: none).
 [[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, const UnitTags& tags, std::shared_ptr<std::atomic<bool>> cancel);
 
+#ifdef _WIN32
+/// The change journal of one unit's volume: agent core's bounded journal reads as imprint_notify.hpp maps them. An
+/// NTFS volume walked from its drive letter has one; any other is answered unavailable.
+[[nodiscard]] NotifyCapture notify_capture_of_unit(const ImprintUnit& unit);
+[[nodiscard]] NotifyBatch notify_read_of_unit(const ImprintUnit& unit, const std::string& position,
+                                              const NotifyExcluded& excluded, const std::function<bool()>& out_of_time);
+#endif
+
 /// The guard held around a walk or a hash: agent core's thread scope; null when work cannot be made safe.
 [[nodiscard]] ScopeGuard make_fs_scope();
 
@@ -157,6 +165,10 @@ namespace yuzu::imprint {
     b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit, const UnitTags& tags) {
         return make_unit_fs(unit, tags, cancel);
     };
+#ifdef _WIN32
+    b.notify_capture = &notify_capture_of_unit;
+    b.notify_read = &notify_read_of_unit;
+#endif
     b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
         return yuzu::agent::keep_load_read(
             baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));

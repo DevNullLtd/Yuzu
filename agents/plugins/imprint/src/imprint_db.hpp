@@ -45,7 +45,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 3;
+inline constexpr int kSchemaVersion = 4;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -166,6 +166,7 @@ struct VolumeRecord {
     /// value, says "unset".
     bool identity_established{false};
     bool notify_position_set{false};
+    std::string notify_position; ///< the change-journal position, opaque bytes here; empty when none is stored
     int64_t coverage_generation{0};
     int64_t last_reconcile_at{0};
     int64_t state_changed_at{0};
@@ -326,11 +327,14 @@ struct NameRange {
     std::optional<std::string> through;
 };
 
-/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks.
+/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks, in the
+/// directory `parent_row`. A removal matches all three: the store gives the row id a delete freed to a later insert,
+/// so `row` alone can name another directory's entry by the time the removal is applied.
 struct AbsentName {
     bool is_dir{false};
     int64_t row{0};
     std::string name;
+    int64_t parent_row{0};
 };
 
 /// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
@@ -394,6 +398,9 @@ struct AnswerSnapshot {
     /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
     /// count is bounded by the exclusion list's 256 directories for each volume.
     std::vector<std::string> seen_exclusions;
+    /// Volumes shown `reconciling` because their lost change records are not stored yet (`show_unrecorded_loss`);
+    /// not a stored fact.
+    int64_t loss_unrecorded{0};
 };
 
 /// A stored directory below a parent.
@@ -452,6 +459,7 @@ struct VolumeSync {
     bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
     bool reset_tags{false};              ///< another volume answers to this key: what the tag work proved here goes
     std::vector<int64_t> doomed;         ///< directory rows marked as the top of a subtree to remove
+    std::optional<std::string> notify_position; ///< when set, replaces the stored position; empty clears it
 };
 
 /// What apply_volume_sync did: `stale` stored nothing; `volume_id` is 0 for a detached volume the
@@ -459,6 +467,14 @@ struct VolumeSync {
 struct VolumeSynced {
     bool stale{false};
     int64_t volume_id{0};
+};
+
+/// What makes a write a change batch's rather than a walk's: it ends no pass.
+struct NotifyWrite {
+    std::string position; ///< stored with the batch; empty leaves the stored one (more of the batch is to be listed)
+    /// Set: the write's removals are not applied but held for this listing of the batch in hand. Unset: each removal
+    /// is applied, and a held name goes with it.
+    std::optional<int64_t> hold_for{};
 };
 
 /// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
@@ -670,20 +686,30 @@ public:
     /// cursor, no stall and no idle slice, under `fence.policy` and `volume_identity`, with the coverage rows the
     /// walk wrote under that pass number deleted. `stale` stores nothing and leaves the row as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
-    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now);
+    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now,
+               std::string_view notify_position = {}); ///< empty leaves the stored position
+
+    /// Change records of one volume were lost, in one transaction behind the fence: a `notify_gap` row of the
+    /// volume's current pass on `mount_path`, and no stored position. The names its batch held stay: `drop_held`
+    /// takes them before another batch is read.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    record_notify_gap(const WriteFence& fence, int64_t volume_id, std::string_view mount_path, int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
-    /// with the file it leaves without a name, and each absent child directory is marked for removal.
+    /// with the file it leaves without a name, and each absent child directory is marked for removal. A removal
+    /// whose row does not hold that name in that directory removes nothing.
     /// `recount` names scopes (a scope and everything under it) whose count rows of this pass are deleted first,
-    /// because the slice lists them again from their start. `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// because the slice lists them again from their start. `listed` names single directories (not what is under them)
+    /// whose count rows of this pass are deleted first the same way. `fence` is checked first and `next.policy` must equal it. Every failure keeps
     /// nothing, the earlier position included. A volume that already holds the coverage ceiling
     /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
     [[nodiscard]] std::expected<EnumerationStore, std::string>
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
                       const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {},
-                      std::span<const std::string> recount = {});
+                      std::span<const std::string> recount = {}, std::span<const std::string> listed = {},
+                      const NotifyWrite* notify = nullptr);
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
@@ -753,10 +779,19 @@ public:
     /// the root) inside `range` that `listed` (sorted by name bytes) does not hold, in name order within each
     /// kind, at most `limit + 1` of them: one more than `limit` says the range holds more. A stored name is
     /// absent when the listing holds no file of that name, a stored child directory when it holds no directory of
-    /// that name; a directory already marked as being removed is not answered. Reads only.
+    /// that name; a directory already marked as being removed is not answered. With `skip_held`, a name already held
+    /// (`held_names`) is not answered either. Reads only.
     [[nodiscard]] std::expected<std::vector<AbsentName>, std::string>
     absent_in_range(int64_t volume_id, std::string_view rel_dir, const NameRange& range,
-                    std::span<const ListedName> listed, std::size_t limit);
+                    std::span<const ListedName> listed, std::size_t limit, bool skip_held = false);
+    /// Up to `limit` of the names held for the volume's change batch.
+    [[nodiscard]] std::expected<std::vector<AbsentName>, std::string> held_names(int64_t volume_id, std::size_t limit);
+    /// Drops up to `batch_rows` of the volume's held names, or of those of one listing of the batch in hand, in one
+    /// transaction; `done` says none of them is left, so call it until then. Nothing is written when the volume holds
+    /// none. A stale fence drops nothing.
+    [[nodiscard]] std::expected<PurgeStep, std::string> drop_held(const WriteFence& fence, int64_t volume_id,
+                                                                  int64_t batch_rows,
+                                                                  std::optional<int64_t> listing = std::nullopt);
     /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
     /// call in one transaction: it descends to a directory with no directory below it, removes up to
     /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope
@@ -864,6 +899,7 @@ private:
                                                                std::string_view reason,
                                                                SliceStmts& stmts);
     std::expected<void, std::string> write_digest_position_locked(const DigestPosition& next);
+    std::expected<void, std::string> write_notify_position_locked(int64_t volume_id, std::string_view position);
     std::expected<void, std::string> write_progress_locked(int64_t volume_id,
                                                            const BaselineProgress& progress,
                                                            int64_t now);
