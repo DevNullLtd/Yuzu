@@ -11,7 +11,7 @@ reordering the call compiles and every behavioural test stays green while plugin
   1. `drain_detached_collectors_or_exit()` runs on BOTH teardown paths (the Run() ScopeExit and the
      reconnect-loop normal exit), after `quiesce_run_workers()` and before `trigger_engine_.stop()`
      and the plugin shutdown loop.
-  2. The installed_software and device_ci source factories receive the AGENT-owned
+  2. The installed_software, device_ci and os_support source factories receive the AGENT-owned
      `collector_workers_`, not a private object.
   3. `collector_workers_` is a class-scope member created once. The factory runs inside the
      per-CONNECTION sync thread, so a worker object created there would be rebuilt on every
@@ -111,6 +111,12 @@ def problems(src):
         out.append("make_device_ci_source is not handed collector_workers_, collector_enabled_ "
                    "as its last arguments")
 
+    if not re.search(
+            r"scheduler\.add_source\(\s*make_os_support_source\(\s*osinfo_descriptor,\s*collector_workers_\s*\)",
+            t):
+        out.append("make_os_support_source is not handed (osinfo_descriptor, collector_workers_) "
+                   "inside scheduler.add_source")
+
     # 3. The workers object is one class-scope member (4-space indent, matched on the RAW text so
     #    a same-named local inside the sync thread's lambda cannot satisfy it) and is made once.
     if len(re.findall(r"(?m)^    std::shared_ptr<CollectorWorkers> collector_workers_\b", src)) != 1:
@@ -195,10 +201,16 @@ MUTATIONS = [
     (r"(make_device_ci_source\([^;]*,\s*)collector_workers_(,\s*collector_enabled_)", r"\g<1>nullptr\g<2>",
      0, 1,
      "make_device_ci_source is not handed"),
-    # 13. the components slice tag call deleted
+    # 13. the os_support factory handed no shared workers
+    (r"(make_os_support_source\(osinfo_descriptor,\s*)collector_workers_", r"\g<1>nullptr", 0, 1,
+     "make_os_support_source is not handed"),
+    # 14. the os_support source built and never registered
+    (r"scheduler\.add_source\(\s*(make_os_support_source\([^)]*\))\)", r"(void)\g<1>", 0, 1,
+     "inside scheduler.add_source"),
+    # 15. the components slice tag call deleted
     (r"yuzu::agent::emit_sync_component_slice_tags\(tags, sync_kv\);", "", 0, 1,
      "emit_sync_component_slice_tags"),
-    # 14. the source's stop never answers true
+    # 16. the source's stop never answers true
     (r"(\[stop = stop_flag_\] \{ )return stop->load\(std::memory_order_acquire\);", r"\g<1>return false;",
      0, 1, "handed the agent's stop"),
 ]

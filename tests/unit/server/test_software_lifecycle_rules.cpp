@@ -30,12 +30,12 @@ LifecycleRule rule(LifecycleSource src, std::string prefix, LifecycleEvent ev, s
 }
 
 DeclaredFact fact(std::string version, LifecycleEvent ev, std::string date, std::int64_t seen) {
-    return DeclaredFact{kKey, std::move(version), ev, std::move(date), seen};
+    return DeclaredFact{"agent-a", kKey, std::move(version), ev, std::move(date), seen};
 }
 
 LifecycleEvaluation eval(const std::string& version, const std::vector<LifecycleRule>& rules,
                          const std::vector<DeclaredFact>& declared = {}) {
-    return evaluate_lifecycle(kKey, version, rules, declared, kToday, kNow, kWindow);
+    return evaluate_lifecycle(kKey, version, "agent-a", rules, declared, kToday, kNow, kWindow);
 }
 
 constexpr LifecycleEvent kEos = LifecycleEvent::end_of_support;
@@ -219,19 +219,61 @@ TEST_CASE("lifecycle: only stale declared facts and no rule is unconfirmed", "[l
     }
 }
 
+TEST_CASE("lifecycle: a declared fact counts only for the endpoint that reported it",
+          "[lifecycle][rules]") {
+    const auto shipped = rule(LifecycleSource::shipped, "", kEol, "2030-01-01");
+    const auto from_a = fact("16", kEol, "2026-01-01", kNow - 10);
+    const auto for_agent = [&](std::string_view agent, const std::vector<LifecycleRule>& rules,
+                               const std::vector<DeclaredFact>& declared) {
+        return evaluate_lifecycle(kKey, "16", agent, rules, declared, kToday, kNow, kWindow);
+    };
+
+    const auto b = for_agent("agent-b", {shipped}, {from_a});
+    REQUIRE(b.end_of_life.has_value());
+    CHECK(b.end_of_life->source == LifecycleSource::shipped);
+    CHECK(b.end_of_life->date == "2030-01-01");
+    CHECK(b.state == LifecycleState::supported);
+    CHECK_FALSE(b.conflict);
+    CHECK_FALSE(b.declared_collected);
+    // With no rule the other endpoint stays unknown, never supported.
+    CHECK(for_agent("agent-b", {}, {from_a}).state == LifecycleState::unknown);
+    // No endpoint matches no fact.
+    const auto none = for_agent("", {}, {from_a});
+    CHECK(none.state == LifecycleState::unknown);
+    CHECK_FALSE(none.declared_collected);
+}
+
+TEST_CASE("lifecycle: declared_collected means this endpoint reported a fact",
+          "[lifecycle][rules]") {
+    CHECK(eval("16", {}, {fact("16", kEos, "2027-01-01", kNow)}).declared_collected);
+    CHECK(eval("16", {}, {fact("16", kEos, "2027-01-01", kNow - kWindow - 1)}).declared_collected);
+    // A stale fact a rule beats was still reported.
+    CHECK(eval("16", {rule(LifecycleSource::shipped, "", kEol, "2030-01-01")},
+               {fact("16", kEol, "2027-01-01", kNow - kWindow - 1)})
+              .declared_collected);
+    CHECK_FALSE(eval("17", {}, {fact("16", kEos, "2027-01-01", kNow)}).declared_collected);
+    // This endpoint's fact for another key is not a report for these.
+    std::vector<DeclaredFact> other_key{fact("16", kEos, "2027-01-01", kNow)};
+    other_key.front().product_key = "product:other";
+    for (const char* key : {"os:windows", "os:macos", "product:postgresql:postgresql"})
+        CHECK_FALSE(
+            evaluate_lifecycle(key, "16", "agent-a", {}, other_key, kToday, kNow, kWindow)
+                .declared_collected);
+}
+
 TEST_CASE("lifecycle: an input that cannot be compared reads unknown, never supported",
           "[lifecycle][rules]") {
     const std::vector<LifecycleRule> expired{rule(LifecycleSource::shipped, "", kEol, "2020-01-01")};
     CHECK(eval("16", expired).state == LifecycleState::end_of_life); // control: the same rule
     for (const char* bad_today : {"", "garbage", "2026-02-30", "2026-11-1"})
-        CHECK(evaluate_lifecycle(kKey, "16", expired, {}, bad_today, kNow, kWindow).state ==
-              LifecycleState::unknown);
-    CHECK(evaluate_lifecycle(kKey, "16", expired, {}, kToday, -1, kWindow).state ==
+        CHECK(evaluate_lifecycle(kKey, "16", "agent-a", expired, {}, bad_today, kNow, kWindow)
+                  .state == LifecycleState::unknown);
+    CHECK(evaluate_lifecycle(kKey, "16", "agent-a", expired, {}, kToday, -1, kWindow).state ==
           LifecycleState::unknown);
-    CHECK(evaluate_lifecycle(kKey, "16", expired, {}, kToday, kNow, -1).state ==
+    CHECK(evaluate_lifecycle(kKey, "16", "agent-a", expired, {}, kToday, kNow, -1).state ==
           LifecycleState::unknown);
     // The cutoff subtraction cannot overflow: the guard refuses it before any rule is read.
-    CHECK(evaluate_lifecycle(kKey, "16", expired, {}, kToday, INT64_MIN, kWindow).state ==
+    CHECK(evaluate_lifecycle(kKey, "16", "agent-a", expired, {}, kToday, INT64_MIN, kWindow).state ==
           LifecycleState::unknown);
 }
 
@@ -264,7 +306,7 @@ TEST_CASE("lifecycle: a stored key has the shape the key helpers build", "[lifec
                              "ref", 0};
     };
     const auto fact_with = [](std::string key) {
-        return DeclaredFact{std::move(key), "16", kEol, "2026-02-01", 1};
+        return DeclaredFact{"agent-a", std::move(key), "16", kEol, "2026-02-01", 1};
     };
     for (const std::string& key :
          {product_lifecycle_key("postgresql:postgresql"), os_lifecycle_key("linux", "Ubuntu"),
@@ -458,7 +500,8 @@ TEST_CASE("lifecycle csv: the seed ends Python 3.10 on the date its policy page 
     const auto seed = parse_lifecycle_rules_csv(kSoftwareLifecycleSeed, LifecycleSource::shipped);
     REQUIRE(seed.has_value());
     const auto at = [&](std::string_view today) {
-        return evaluate_lifecycle("product:python:python", "3.10.1", *seed, {}, today, kNow, kWindow);
+        return evaluate_lifecycle("product:python:python", "3.10.1", "", *seed, {}, today, kNow,
+                                  kWindow);
     };
     CHECK(at("2026-09-30").state == LifecycleState::supported);
     const auto on = at("2026-10-01");

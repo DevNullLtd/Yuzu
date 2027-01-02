@@ -16,6 +16,7 @@
 #include "app_usage_store.hpp"
 #include "certificate_inventory_store.hpp"
 #include "protection_store.hpp"
+#include "software_lifecycle_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "offline_endpoint_store.hpp"
 
@@ -131,7 +132,15 @@ AgentDecommission::AgentDecommission(const AgentDecommissionStores& stores) {
                                                 return p->delete_agent(id);
                                             })
                                           : nullptr});
-    // The eleventh store (#6352): the agent's management-group memberships. Registered LAST.
+    // The eleventh store: the lifecycle facts the agent reported about itself. A still-running
+    // agent's next report stores its fact again.
+    targets_.push_back({"software_lifecycle",
+                        stores.software_lifecycle
+                            ? Fn([p = stores.software_lifecycle](std::string_view id) {
+                                  return p->delete_agent(id);
+                              })
+                            : nullptr});
+    // The twelfth store (#6352): the agent's management-group memberships. Registered LAST.
     // `deleted` means the COMMIT of the membership removal was acknowledged: every membership row
     // the agent had in the groups the transaction locked at its start was removed (a membership
     // added to another group after that point is not); the enrolment row is NOT touched, so

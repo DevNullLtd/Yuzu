@@ -32,7 +32,7 @@
 
 namespace yuzu::server {
 
-inline constexpr std::array<std::string_view, 7> kTypedInventorySources = {
+inline constexpr std::array<std::string_view, 8> kTypedInventorySources = {
     "installed_software",
     "app_perf",
     "device_ci",
@@ -56,6 +56,9 @@ inline constexpr std::array<std::string_view, 7> kTypedInventorySources = {
     // encryption report into the generic store on the gateway path, readable under
     // Inventory:Read instead of its own typed read.
     "protection",
+    // os_support (AM-48): registered in the SAME change as its seam (os_support_ingestion) — the
+    // declared support-end date is a lifecycle fact, never a generic-store row on the gateway path.
+    "os_support",
 };
 
 // Each name is a plain lowercase identifier: never empty, and only [a-z0-9_]. The

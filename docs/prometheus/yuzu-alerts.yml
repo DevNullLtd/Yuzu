@@ -7477,6 +7477,8 @@ groups:
         # skew, or a non-conforming agent). Deliberately a SEPARATE alert — folding
         # it into YuzuInventorySustainedIngestErrors would mislabel a permanent
         # condition as the self-healing transient-PG-outage case (gov sre).
+        # source="os_support" counts a record that breaks its grammar: acknowledged, refused
+        # again each daily cycle until the host's os-release values change.
         expr: |
           sum(rate(yuzu_inventory_ingest_total{outcome="dropped"}[15m])) > 0
         for: 5m
@@ -7490,7 +7492,10 @@ groups:
             blob the server cannot split into sections (the warn-level "unusable v3 ...
             blob" line names the reason) (the label source says which; source="certificate_inventory" also counts an unknown
             major version or an unparseable header, which are NOT resent - see
-            YuzuCertInventoryReportsRejected for those), which
+            YuzuCertInventoryReportsRejected for those; source="os_support" counts a record that
+            breaks its grammar, which is acknowledged and refused again each daily cycle until
+            the host's os-release values change, log line "os_support: report from agent=...
+            refused"), which
             is dropped + nacked and will NOT self-heal (the agent resends the same
             payload). Likely an agent/server cap-constant drift after a version skew,
             or a non-conforming agent — check the agent version and the warn-level

@@ -464,7 +464,7 @@ excluded by construction per Decision 1):
   20-invalid-definition count (18 `manual` + 2 `none`) both independently
   reproduced by architect's own audit — exact match.
   That is the count at authoring time. `EXPECTED_TOTAL_ROWS` in
-  `tests/test_capability_gate_consistency.py` holds the current total (261), and
+  `tests/test_capability_gate_consistency.py` holds the current total (284), and
   `plugin_action_catalogue_files.hpp` holds the `files` rows
   (`files.search` and `files.package_files` among the `AdminOrApproval`
   ones).
