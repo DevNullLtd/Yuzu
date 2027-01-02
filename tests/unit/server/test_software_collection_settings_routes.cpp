@@ -96,7 +96,8 @@ std::string put_body(int interval = 86400, int priority = 0,
            R"(,"timezone":")" + tz + R"(","priority":)" + std::to_string(priority) +
            R"(,"expected_version":")" + expected +
            R"(","plugins":{"installed_apps":true,"middleware":true,"msi_packages":true,)"
-           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true}})";
+           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true},)"
+           R"("watched_services":[]})";
 }
 
 struct AuditRow {
@@ -495,6 +496,34 @@ TEST_CASE("collection settings PUT: audit ordering, success body, conflict body"
         CHECK(again->status == 409);
         CHECK(rig.parse(*again)["error"]["current"]["interval_s"] == 10800);
     }
+}
+
+TEST_CASE("collection settings PUT: the watch list is stored sorted and read back",
+          "[pg][routes][collection_settings]") {
+    RoutesRig rig;
+    const auto boss = rig.global_admin();
+    const auto path = rig.doc_path(rig.group_p);
+    auto body = json::parse(put_body());
+    body["watched_services"] = json::array({"sshd", "Spooler"});
+    auto created = rig.call("PUT", path, boss, body.dump());
+    REQUIRE(created->status == 200);
+    const json want = json::array({"Spooler", "sshd"});
+    CHECK(rig.parse(*created)["data"]["watched_services"] == want);
+    CHECK(rig.parse(*rig.call("GET", path, boss))["data"]["watched_services"] == want);
+    CHECK(rig.audit[1].detail.find("watch.service=sshd;") != std::string::npos);
+
+    // Leaving the field out is refused and changes nothing; an empty array clears the list.
+    const std::string version = rig.parse(*created)["data"]["version"];
+    auto omitted = json::parse(put_body(86400, 0, version));
+    omitted.erase("watched_services");
+    auto refused = rig.call("PUT", path, boss, omitted.dump());
+    CHECK(refused->status == 400);
+    CHECK(rig.parse(*refused)["error"]["message"] ==
+          "watched_services is required and must be an array of strings");
+    CHECK(rig.parse(*rig.call("GET", path, boss))["data"]["watched_services"] == want);
+    auto cleared = rig.call("PUT", path, boss, put_body(86400, 0, version));
+    REQUIRE(cleared->status == 200);
+    CHECK(rig.parse(*cleared)["data"]["watched_services"] == json::array());
 }
 
 TEST_CASE("collection settings PUT: a COMMIT that does not confirm is a 503 outcome unknown",
@@ -1109,13 +1138,25 @@ TEST_CASE("collection settings PUT: every body shape check answers 400",
     for (int i = 0; i < 200; ++i)
         deep += "]";
     for (const std::string& body :
-         {no_interval.dump(), with("interval_s", "86400"), with("interval_s", 1.5),
-          with("interval_s", json(std::uint64_t{1} << 40)), with("window", json::array({60, 300})),
+         {no_interval.dump(),
+          with("interval_s", "86400"),
+          with("interval_s", 1.5),
+          with("interval_s", json(std::uint64_t{1} << 40)),
+          with("window", json::array({60, 300})),
           with("window", json{{"start_min", 60}}),
           with("window", json{{"start_min", "60"}, {"end_min", 300}}),
-          with("window", json{{"start_min", 60}, {"end_min", 300}, {"x", 1}}), with("timezone", 1),
-          no_plugins.dump(), with("plugins", json::array()), plugin_not_bool.dump(),
-          with("priority", "5"), with("priority", 1.5), with("expected_version", 7),
+          with("window", json{{"start_min", 60}, {"end_min", 300}, {"x", 1}}),
+          with("timezone", 1),
+          no_plugins.dump(),
+          with("plugins", json::array()),
+          plugin_not_bool.dump(),
+          with("priority", "5"),
+          with("priority", 1.5),
+          with("expected_version", 7),
+          with("watched_services", "sshd"),
+          with("watched_services", json::array({1})),
+          with("watched_services", json::array({"sshd", "sshd"})),
+          with("watched_services", json::array({"a|b"})),
           std::string(R"({"interval_s":86400,"plugins":)") + deep + "}"}) {
         INFO(body.substr(0, 120));
         CHECK(rig.call("PUT", path, boss, body)->status == 400);

@@ -34,7 +34,7 @@ SRC = ROOT / "server" / "core" / "src"
 _RAW_OPEN = re.compile(r'"([^ ()\\\t\v\f\n"]{0,16})\(')
 # A struct member of the shape `Type* name{nullptr};`.
 _FIELD = re.compile(r"\b\w+\s*\*\s*(\w+)\s*\{\s*nullptr\s*\}\s*;")
-_MIN_FIELDS = 11  # the cascade has eleven stores
+_MIN_FIELDS = 12  # the cascade has twelve stores
 
 
 def strip_comments(text: str) -> str:

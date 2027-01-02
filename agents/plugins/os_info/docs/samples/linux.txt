@@ -1,6 +1,6 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 · leg-hash dcc94fce5269
+captured: linux Fedora Linux 44 (Container Image) x86_64 · container · 2026-12-30 · euid 0 · leg-hash 3f729fd29101
 == action=os_name
-os_name|Ubuntu 26.04.1 LTS
+os_name|Fedora Linux 44 (Container Image)
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_version
@@ -16,23 +16,29 @@ os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|747181
-uptime_display|8d 15h 33m
+uptime_seconds|1707105
+uptime_display|19d 18h 11m
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_display_version
-os_display_version|26.04
-[result_status] OK / FULL /
+os_display_version|44
+[result_status] OK / FULL / 
 
 == action=timezone
-timezone|Europe/London
-[result_status] OK / FULL /
+timezone|Etc/UTC
+[result_status] OK / FULL / 
 
 == action=last_boot
 last_boot_epoch|1796954483
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
 
 == action=install_date
-install_date_epoch|1795710141
-[result_status] OK / FULL /
+install_date_epoch|1798661589
+[result_status] OK / FULL / 
+
+== action=support_end
+os_id|fedora
+os_version_id|44
+support_end|2027-05-19
+[result_status] OK / FULL / 
 

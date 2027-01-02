@@ -40,6 +40,8 @@
 #include "app_usage_store.hpp"
 #include "protection_ingestion.hpp"
 #include "protection_store.hpp"
+#include "os_support_ingestion.hpp"
+#include "software_lifecycle_store.hpp"
 #include "certificate_inventory_ingestion.hpp"
 #include "certificate_inventory_store.hpp"
 #include "peer_ip.hpp"
@@ -2252,6 +2254,24 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyInventory(grpc::ServerContext* con
         } catch (...) {
             response->add_need_full("protection");
             spdlog::warn("[gateway] ProxyInventory: protection ingest threw (unknown) for "
+                         "agent={} — nacked",
+                         agent_id);
+        }
+    }
+    // The support-end date the device's OS declares (AM-48) — the same seam and the same
+    // authenticated agent_id as the direct ReportInventory path.
+    if (software_lifecycle_store_ && software_lifecycle_store_->is_open()) {
+        try {
+            ingest_os_support_report(*software_lifecycle_store_, agent_id, *request, *response,
+                                     metrics_);
+        } catch (const std::exception& ex) {
+            response->add_need_full("os_support");
+            spdlog::warn("[gateway] ProxyInventory: os_support ingest threw for agent={} — "
+                         "nacked: {}",
+                         agent_id, ex.what());
+        } catch (...) {
+            response->add_need_full("os_support");
+            spdlog::warn("[gateway] ProxyInventory: os_support ingest threw (unknown) for "
                          "agent={} — nacked",
                          agent_id);
         }

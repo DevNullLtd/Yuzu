@@ -11,6 +11,18 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: a collection settings write requires `watched_services`, and the `protection` source reports the services it lists
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+- **In short.** Affected: every caller of the settings `PUT` and of the MCP tool `set_software_collection_settings`. To do: send `watched_services` in each write, `[]` to list none. A body without the field is refused: the `PUT` answers `400`, the MCP tool an invalid-params error (`-32602`).
+- **What this build does.** A management group's collection settings document takes `watched_services`, up to 16 service names. The daily `protection` report then holds, for each name, `running`, `stopped` or `not_found`. On Linux a name is a unit's own name or an alias of it. The agent sends a row only for a listed name, and with no name listed the `services` plugin is not called.
+- **Settings answers.** The REST routes and MCP tools for collection settings return `watched_services` in a document and in the effective settings, as `[]` when nothing is listed.
+- **`services.list` and `services.running`, for every caller.** A clean answer declares its result OK and complete. A failed Windows enumeration, a non-zero `systemctl` or `launchctl` exit, or a damaged `list-units`, `show` or `launchctl` row returns `1`. A Linux unit that is not found and inactive is not listed. A `|`, carriage return or line feed in a Windows service name or display name is written as `?`. On Linux `services.list` takes a `resolve` parameter (service names joined by `,`): it runs one more `systemctl show` read and adds one `alias|<name>|<unit>` row for each other name of a unit asked about, plus one `svc|` row for each installed unit asked about that the list does not print, and a failed or incomplete read returns `1`. On Windows `resolve` adds a `svc|` row for each named service the enumeration leaves out, and one it cannot read returns `1`; on macOS it lists a named label that adds only a space, `:` or `$` to the label characters.
+- **Opting out.** Leave the list empty, or switch the `services` plugin off with its kill switch.
+- **Reading the result.** The states are stored in `protection_store`; no route, tool or page reads them yet.
+- **Watching services.** See [Protection state](daily-sync.md#protection-state-protection).
+
 ## Behaviour change: agents keep sent Guardian reports until the gateway acknowledges them (#11101)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.

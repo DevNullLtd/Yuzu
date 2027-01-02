@@ -1256,7 +1256,7 @@ The generic blob store (`InventoryStore`) holds one stored JSON text per device 
 
 Confinement of these reads to a caller's own devices applies only while RBAC enforcement is on (it is off by default); with it off, every authenticated non-engine caller reads unconfined. A service-scoped token is refused in both states.
 
-**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers six sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and `protection`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers seven sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `protection` and `os_support`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
@@ -2315,17 +2315,17 @@ No rule acts on either value: marking a product `prohibited` blocks, removes and
 
 ### Software lifecycle (server store)
 
-The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. The store, the evaluator and the REST routes that import, list and remove the imported rule set exist so far: nothing reads the evaluated state yet (no REST route, MCP tool, page or background job), and no host reports lifecycle dates yet.
+The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. The store, the evaluator and the REST routes that import, list and remove the imported rule set exist so far: nothing reads the evaluated state yet (no REST route, MCP tool, page or background job). A Linux device whose operating system declares a support-end date reports it once a day ([daily sync](daily-sync.md#os-declared-support-end-date-os_support)).
 
-- **Two tables, no stored state.** Rules (`lifecycle_rule`) carry a product key, a version prefix, an event (`end_of_support` or `end_of_life`), a date and the public page the date came from. Host-declared facts (`lifecycle_declared`) carry a product key, one exact version, an event, a date and when a host last repeated it. A fact is global: one row per distinct date, never one per host. The state of a version is computed on every read from those two tables, so changing a rule or correcting a date never leaves an old answer behind.
+- **Two tables, no stored state.** Rules (`lifecycle_rule`) carry a product key, a version prefix, an event (`end_of_support` or `end_of_life`), a date and the public page the date came from. Declared facts (`lifecycle_declared`) carry the reporting device, a product key, one exact version, an event, a date and when that device last repeated it. A declared date belongs to the device that reported it: it is used when that device is evaluated and never for another. A device holds one fact per event, its next report replaces it, and decommissioning the device erases it. The state of a version is computed on every read from those two tables, so changing a rule or correcting a date never leaves an old answer behind.
 - **Keys.** A software title is `product:` plus its registry key (for example `product:postgresql:postgresql`). An operating system is `os:<distro id>` on Linux (the version is the distro version), or `os:windows` / `os:macos` with the OS version.
 - **States.** `end_of_life` once the end-of-life date has arrived, else `end_of_support` once the end-of-support date has, else `supported` when at least one date is known and it is still ahead, else `unknown`. A version with no rule and no fact is always `unknown`, never `supported`. Every answer names the date and source of each event it resolved; an answer from a rule also names the public page its date was read from, and a host-declared date has no page.
-- **Which date wins.** Per event: a host-declared date that a host repeated in the last 48 hours first; then `external`, then `imported`, then `shipped` rules; then, only when nothing else exists, a declared date no host has repeated lately, reported as `unconfirmed`. If current declared dates differ, the earliest wins and the answer is flagged as a conflict. A rule tier that disagrees with the winner also raises the conflict flag and is listed. Inside one tier the longest dot-component version prefix wins (`3.8` covers `3.8.10`, not `3.80`; an empty prefix covers every version).
-- **A corrected date.** Both dates stay stored, each with its own last-seen time. While hosts keep repeating the old date it stays current; once they stop and 48 hours pass, the old date is stale, never wins again and raises no conflict. A declaration that no host repeats falls below every rule.
+- **Which date wins.** Per event: a date the evaluated device declared and repeated in the last 48 hours first; then `external`, then `imported`, then `shipped` rules; then, only when nothing else exists, the device's declared date that it has not repeated lately, reported as `unconfirmed`. A rule tier that disagrees with the winner raises the conflict flag and is listed. Inside one tier the longest dot-component version prefix wins (`3.8` covers `3.8.10`, not `3.80`; an empty prefix covers every version).
+- **A corrected date.** The device's next report replaces its stored date. A declaration the device stops repeating falls below every rule once 48 hours pass.
 - **The shipped rules.** The server ships rules for PostgreSQL, Python, Node.js, .NET (runtime and SDK), Ubuntu, Debian and Red Hat Enterprise Linux, each row naming the public page its date came from, in `content/software-lifecycle/rules.csv`. The shipped dates were read from those pages in November 2026. A release whose date could not be confirmed is left out and reads `unknown`; Windows and macOS releases are not covered yet. At every start the server replaces its stored shipped rules with the ones in the binary, so a newer server's rules always apply. Rule files are limited to 256 KiB, 5000 rows and 256 bytes per field, and a file with any defect is refused whole.
 - **If the store cannot open.** The schema is created at start, so the database role needs `CREATE` on the database. The server refuses to start, like the other Postgres stores, when the store cannot open or when the shipped rules cannot be parsed, are empty or cannot be loaded; the log line (`[PG] Refusing to start: software lifecycle ...`) states which and why, and `/readyz` lists `software_lifecycle_store` among its checks. An unparseable or empty shipped rule set is a defective build; a failed open or a failed load is a database fault, so check the role's `CREATE` right and then the Postgres log. A read that cannot be answered is reported as unavailable, never as an empty or `supported` answer. The two counters are in [Metrics](metrics.md#software-lifecycle-store-metrics).
 - **Importing rules.** An administrator loads a rule file with `POST /api/v1/inventory/software/lifecycle/rules` (global `Inventory:Write`), lists the stored rules of a source with `GET` (`Inventory:Read`) and removes the imported set with `DELETE` ([REST API](rest-api.md#software-lifecycle-rules)). The formats are `csv` and `cle` only. `csv` is the rule-file grammar above. `cle` is a Common Lifecycle Enumeration document (ECMA-428 1st edition, schema 1.0.0). An import **replaces the whole `imported` set** and never touches the `shipped` or `external` rules. The file is read all or nothing: a `csv` body of at most 256 KiB, a `cle` body of at most 4 MiB, and at most 5000 rules either way. An imported CLE rule applies to every version of its product: a CLE record that names one exact version, or a version range, is skipped and counted in the answer's `skipped` list, never stored as a prefix, because the rule model matches by dot-component prefix (a stored `3.8` would also claim `3.8.10`). A CLE identifier that lists more than 5000 aliases is refused. Because `imported` outranks `shipped` for the same event, an imported rule overrides the shipped date for the versions it covers. OpenEoX import is not offered yet: its published schema does not name a product (follow-up: #8000). The same three operations are MCP tools, `list_software_lifecycle_rules`, `import_software_lifecycle_rules` and `delete_software_lifecycle_rules`: each calls the same function as its route, under the same global grant, limits, refusals and audit rows, and is available to a supervised-tier MCP token ([MCP tools](mcp.md)); the whole JSON-RPC request is also capped at 4 MiB before routing, so a large `cle` file whose JSON-escaped form plus the envelope passes that cap is refused by the transport. The catalogue identity and `package_id` half of the lifecycle surface is not part of this and is not built yet (#8357).
-- **What is not kept.** Superseded declared dates are not deleted yet; nothing writes them until hosts report support-end dates, and their retention ships with that reporting.
+- **What is not kept.** A replaced declared date is not kept. There is no prune: the table holds one row per device per event, and decommissioning the device erases its rows. A still-running agent's next report stores the declared date again: stop the agent first and run the decommission again.
 
 ## Device-identity inventory (`device_ci`)
 
@@ -2595,20 +2595,33 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
 ## Protection state (`protection`)
 
 A further daily-sync source, **`protection`**, reports each device's anti-virus and disk-encryption
-state and persists it in the typed Postgres schema **`protection_store`** (five tables: a device
-header, one status row per section, anti-virus products, the real-time status and per-volume
-encryption). The agent's side (what is read, the caps, the opt-out) is in
+state, and the running state of the services an admin lists, and persists it in the typed Postgres
+schema **`protection_store`** (six tables: a device header, one status row per section, anti-virus
+products, the real-time status, per-volume encryption and watched services). The agent's side (what is read, the caps, the opt-out) is in
 [The Daily Sync](daily-sync.md#protection-state-protection).
 
 - **What is stored.** Per device: the products (name, state), the real-time state and definitions
-  date, and per volume its encryption state and method. Each of the three sections also keeps its
+  date, per volume its encryption state and method, and per watched service its name and state
+  (`running`, `stopped` or `not_found`). Each of the four sections also keeps its
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
   the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
-  schema (`agents/shared/protection_row_schema.hpp`); both plugins answer in it, so the two
+  schema (`agents/shared/protection_row_schema.hpp`); the `antivirus` and `bitlocker` plugins answer in it, so the two
   anti-virus sections hold rows and the encryption section holds a row per volume the plugin reports
   (each encryptable volume on Windows, each LUKS device on Linux, each APFS volume except Preboot,
   Recovery, VM, xART, Hardware and Update on macOS).
+  The service rows take their names from the settings document's watch list and their states from
+  the `services` plugin's list, not from a plugin row schema.
+- **Setting a watch list.** Put `watched_services` (up to 16 names) in a management group's
+  collection settings document, with
+  [`PUT /api/v1/inventory/software/collection-settings/{group_id}`](rest-api.md#software-collection-settings)
+  or the MCP tool `set_software_collection_settings`. The root group's document is the fleet-wide
+  default. A settings write must carry the field; `[]` lists none. A device takes the list of the
+  one document that applies to it; lists are not merged, so a group document that lists no name
+  watches nothing on its devices even when the fleet-wide document lists names. On Linux a name is
+  the unit's own name as `systemctl list-units --type=service` prints it or an alias of that unit,
+  with or without `.service`. Removing every name clears a device's stored service rows at its next
+  report.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the

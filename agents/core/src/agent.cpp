@@ -72,6 +72,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "sync_source_device_ci.hpp"          // ADR-0016 device-CI inventory source
 #include "sync_source_software_licensing.hpp" // SLE (ADR-3018) software_licensing source
 #include "sync_source_app_usage.hpp"          // Wave 7 PR7.2 app_usage (last_used) source
+#include "sync_source_os_support.hpp"         // ADR-0016 os_support (declared support-end date) source
 #include "sync_source_protection.hpp"         // ADR-0016 protection (antivirus + disk encryption) source
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
@@ -3059,7 +3060,8 @@ public:
                     // state, read-only over Echo's usage_daily fold).
                     const YuzuPluginDescriptor* app_usage_descriptor = nullptr;
                     // The protection source's backing plugins (antivirus products and status,
-                    // bitlocker state). Either may be absent: its sections then read not loaded.
+                    // bitlocker state, services list). Any may be absent: its sections then read
+                    // not loaded.
                     ProtectionPlugins protection_plugins;
                     for (const auto& handle : plugins_) {
                         const std::string_view pname{handle.descriptor()->name};
@@ -3089,6 +3091,8 @@ public:
                             protection_plugins.antivirus = handle.descriptor();
                         else if (pname == "bitlocker")
                             protection_plugins.bitlocker = handle.descriptor();
+                        else if (pname == "services")
+                            protection_plugins.services = handle.descriptor();
                         else if (pname == "mgmt_posture")
                             ci_posture.mgmt_posture = handle.descriptor();
                         else if (pname == "virtualization")
@@ -3102,7 +3106,7 @@ public:
                         spdlog::info("Daily-sync disabled (--inventory-disable / "
                                      "YUZU_AGENT_INVENTORY_DISABLE) — no inventory collected or "
                                      "pushed (sources: installed_software, app_perf, device_ci, "
-                                     "software_licensing, app_usage, protection)");
+                                     "software_licensing, app_usage, protection, os_support)");
                     } else {
                     sync_stop_.store(false, std::memory_order_release);
                     auto sync_stub = pb::AgentService::NewStub(channel);
@@ -3236,10 +3240,23 @@ public:
                         // exists to deprioritize.
                         scheduler.add_source(make_app_usage_source(app_usage_descriptor));
                         // Endpoint protection and disk encryption state: the antivirus and
-                        // bitlocker plugins' schema answers, read on the shared collector workers
-                        // and gated by the same fleet switches as the plugins themselves.
-                        scheduler.add_source(make_protection_source(
-                            protection_plugins, collector_workers_, collector_enabled_));
+                        // bitlocker plugins' schema answers, and the watched services' state from
+                        // the services list, read on the shared collector workers and gated by the
+                        // same fleet switches as the plugins themselves. The watch list is the
+                        // applied fleet settings', read on the sync thread at each collect.
+                        const auto watched_services =
+                            [this]() -> std::optional<std::vector<std::string>> {
+                            std::lock_guard<std::mutex> lk(settings_mu_);
+                            if (!applied_settings_)
+                                return std::nullopt; // no document applied: the list is unknown
+                            return applied_settings_->watched_services;
+                        };
+                        scheduler.add_source(
+                            make_protection_source(protection_plugins, collector_workers_,
+                                                   collector_enabled_, watched_services));
+                        // The support-end date the OS itself declares (os_info.support_end).
+                        scheduler.add_source(
+                            make_os_support_source(osinfo_descriptor, collector_workers_));
                         // Registers LAST (round-3 item 4 / sync-speed fix): SyncScheduler's
                         // per-forced-source immediate-RPC pass (tick()) processes forced
                         // indices in ascending registration order, so when the header's
@@ -3284,9 +3301,9 @@ public:
                             std::lock_guard<std::mutex> lk(sync_sched_mu_);
                             sync_scheduler_ = scheduler_ptr;
                         }
-                        spdlog::info("Daily-sync thread started (sources=6: installed_software, "
+                        spdlog::info("Daily-sync thread started (sources=7: installed_software, "
                                      "app_perf, device_ci, software_licensing, app_usage, "
-                                     "protection)");
+                                     "protection, os_support)");
                         while (!should_stop()) {
                             auto now_secs = std::chrono::duration_cast<std::chrono::seconds>(
                                                 std::chrono::system_clock::now().time_since_epoch())

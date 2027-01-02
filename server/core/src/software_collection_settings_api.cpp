@@ -69,6 +69,7 @@ json document_json(const cs::StoredDocument& d) {
             {"timezone", d.settings.timezone},
             {"plugins", d.settings.plugins},
             {"priority", d.settings.priority},
+            {"watched_services", d.settings.watched_services},
             {"version", d.version},
             {"updated_at", d.updated_at},
             {"updated_by", d.updated_by}};
@@ -78,7 +79,8 @@ json effective_json(const cs::EffectiveSettings& e) {
     return {{"interval_s", e.interval_s},
             {"window", window_json(e.window)},
             {"timezone", e.timezone},
-            {"plugins", e.plugins}};
+            {"plugins", e.plugins},
+            {"watched_services", e.watched_services}};
 }
 
 Reply ok(json data) {
@@ -129,7 +131,7 @@ std::expected<ParsedPut, std::string> parse_put(const std::string& body) {
     for (const auto& [key, v] : j.items()) {
         (void)v;
         if (key != "interval_s" && key != "window" && key != "timezone" && key != "plugins" &&
-            key != "priority" && key != "expected_version")
+            key != "priority" && key != "expected_version" && key != "watched_services")
             return Bad("unknown field: " + audit_token(key.substr(0, 64)));
     }
     ParsedPut out;
@@ -172,6 +174,14 @@ std::expected<ParsedPut, std::string> parse_put(const std::string& body) {
             return Bad("priority must be an integer");
         out.settings.priority = *priority;
     }
+    // Required: the document is replaced whole, so an omitted list would clear the stored one.
+    const auto w = j.find("watched_services");
+    if (w == j.end() || !w->is_array() ||
+        !std::ranges::all_of(*w, [](const json& n) { return n.is_string(); }))
+        return Bad("watched_services is required and must be an array of strings");
+    out.settings.watched_services = w->get<std::vector<std::string>>();
+    // Order carries no meaning; validate() refuses a repeat, a bad name and an over-long list.
+    std::ranges::sort(out.settings.watched_services);
     out.expected_text = "none";
     if (const auto ev = j.find("expected_version"); ev != j.end()) {
         if (!ev->is_string())
