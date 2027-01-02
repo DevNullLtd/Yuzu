@@ -400,33 +400,35 @@ from_result_set:<that id>`, an empty (but present, non-error) membership set inv
 "matches every agent", a concrete fleet-wide fail-open reachable with a perfectly healthy
 database and no operator action beyond ordinary TTL expiry or a concurrent delete.
 
-**The fix**: `member_set_owned` is now ONE statement, one Postgres snapshot:
+**The fix (#4981, extended by #8595).** `member_set_owned` reads the header and
+membership in one PostgreSQL statement. The owner predicate in the join preserves
+the header even when the caller cannot read the members.
 
 ```sql
-SELECT (r.owner_principal = $2) AS owned, m.device_id
+SELECT (r.owner_principal = $2) AS owned, m.device_id, r.status,
+       r.agents_failed, r.agents_unanswered, r.device_count
 FROM result_set_store.result_sets r
 LEFT JOIN result_set_store.result_set_members m
   ON m.result_set_id = r.id AND r.owner_principal = $2
 WHERE r.id = $1
 ```
 
-The `LEFT JOIN`'s `ON`-clause (not a `WHERE`-clause) carries the owner predicate, so a row for
-`id` is returned whenever `id` exists at all, regardless of who owns it — `owned` tells the
-caller which case it is, and `m.device_id` is `NULL` on every row exactly when the owner
-predicate didn't match OR when the set has zero members. Outcomes: zero rows →
-`std::unexpected(ResultSetError::NotFound)`; a row with `owned = false` →
-`std::unexpected(ResultSetError::NotOwner)`; `owned = true` with every `device_id` NULL → a
-REAL SUCCESS, an empty (but present) set — the case the pre-#4981 contract could not express
-at all; otherwise the collected `device_id` set. Because existence, ownership, and membership
-are now read together under one round trip against one snapshot, the TOCTOU window above is
-closed: a set deleted before this statement runs is simply absent from it (`NotFound`), never
-observed as "owned, zero members" by accident.
+A missing header returns `NotFound`, including after a concurrent deletion. A foreign
+header returns `NotOwner`. For an owned set, pending and failed fills return `NotReady`
+and `Failed` respectively. Only a materialized set reaches the count check.
+
+A stale index can hide every member while the join still returns a header with a
+NULL device ID. An empty read succeeds only when `device_count` is zero. Any mismatch
+between the number of distinct IDs and the stored count returns `DbError`.
+`evaluate_scope` then aborts with `StoreDegraded` for both positive and negated
+references. The count covers stored members even when agents failed or did not
+answer. It cannot detect a substitution that preserves the count.
 
 `AgentRegistry::evaluate_scope` collapses BOTH `NotFound` and `NotOwner` into one outward
 `ScopeEvalError::Kind::OwnerCheckFailed` (never exposing the distinction to a caller — the
 same "not-owned is indistinguishable from not-found" oracle-safety contract `rest_api_v1.cpp`'s
 `load_owned` already holds for the metadata read path) and now touches (extends the TTL of)
-ANY owned result, empty or not — previously only a non-empty owned result was touched, because
+each successfully loaded owned result, including an empty one — previously only a non-empty owned result was touched, because
 an owned-but-empty result was indistinguishable from not-owned; that limitation is gone.
 
 `gate_scope_dispatch`/`scope_refs_failing_owner_check` are UNCHANGED and remain a legitimate,

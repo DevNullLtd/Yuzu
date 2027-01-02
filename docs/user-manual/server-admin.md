@@ -5302,6 +5302,13 @@ command fails, discard the incomplete export under the incident policy and retry
 new directory. Record the snapshot time, deployment and outcome for each attempt.
 Log who made, accessed or received each copy, when, and under which authorization.
 
+When evaluating `from_result_set`, Yuzu stops if the distinct member count differs
+from `device_count`. This also applies under `NOT`, where a missing member could
+otherwise become a target. A stored count of zero with no members is valid.
+If the server logs `member_set_owned: membership count mismatch`, preserve the
+evidence and investigate the indexes before retrying. A substitution that keeps
+the count unchanged can escape this check.
+
 For a materialized set, compare the number of distinct exported device IDs with
 `device_count`. Agreement verifies only the count of stored members. Either
 `agents_failed` or `agents_unanswered` being nonzero means the set is partial.
