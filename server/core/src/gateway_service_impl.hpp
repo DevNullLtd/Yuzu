@@ -18,7 +18,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 #include "agent.grpc.pb.h"
 #include "gateway.grpc.pb.h"
@@ -28,6 +28,10 @@
 #include "cert_issuance_source.hpp"
 #include "event_bus.hpp"
 #include "gateway_route_store.hpp"
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 // Forward declarations
 namespace yuzu::server {

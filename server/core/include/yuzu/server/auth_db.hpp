@@ -36,7 +36,7 @@
 #include <vector>
 
 #include "../../../src/secure_buffer.hpp" // DeviceCookieKey::secret
-#include "yuzu/server/auth.hpp"  // For Role, UserEntry, PendingAgent, etc.
+#include "yuzu/server/auth_types.hpp"     // For Role, UserEntry, PendingAgent, etc.
 #include "yuzu/server/enrollment_cfg_import.hpp" // legacy-import row/result types (pure)
 #include "yuzu/server/mfa_binding_check.hpp"     // MfaBindingCheck (recovery one-shots only)
 
@@ -1207,8 +1207,9 @@ public:
     // Text inputs are length-capped (`kMaxEnrollmentTextLength`) and rejected on
     // an embedded NUL (`StoreError::InvalidInput`), never silently truncated.
 
-    /// Shared with `auth::AuthManager` (defined in auth.hpp, which must not
-    /// include this header): the create result and the atomic-consume outcome.
+    /// Shared with `auth::AuthManager` (auth.hpp must not include this header;
+    /// the types are defined in auth_types.hpp): the create result and the
+    /// atomic-consume outcome.
     using CreatedEnrollmentToken = auth::CreatedEnrollmentToken;
     using ConsumeEnrollResult = auth::ConsumeEnrollResult;
 

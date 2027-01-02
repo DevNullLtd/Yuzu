@@ -182,19 +182,24 @@ TEST_CASE("parse_clickhouse_url: refused shapes", "[analytics_sink][parse]") {
 
 TEST_CASE("parse_clickhouse_url: the never-allowed tier is refused at parse; the opt-in-free tier is accepted",
           "[analytics_sink][parse][security]") {
-    for (const char* in : {"http://169.254.169.254", "http://169.254.169.254:80", "http://[fe80::1]",
-                           "http://0.0.0.0", "http://224.0.0.1", "http://255.255.255.255",
-                           "http://100.100.100.200", "http://2852039166", "http://0xa9fea9fe",
-                           "http://0251.0376.0251.0376", "http://0", "http://[::ffff:169.254.169.254]"}) {
+    for (const char* in :
+         {"http://169.254.169.254", "http://169.254.169.254:80", "http://[fe80::1]",
+          "http://0.0.0.0", "http://224.0.0.1", "http://255.255.255.255", "http://100.100.100.200",
+          "http://2852039166", "http://0xa9fea9fe", "http://0251.0376.0251.0376", "http://0",
+          "http://[::ffff:169.254.169.254]", "http://192.0.0.192", "http://[::ffff:c000:c0]",
+          "http://[fd00:ec2::1]", "http://[fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff]",
+          "http://[fd20:ce::254]", "http://[fd00:c1::a9fe:a9fe]"}) {
         INFO(in);
         const auto t = parse_clickhouse_url(in);
         CHECK_FALSE(t.has_value());
     }
     // Loopback, RFC 1918, carrier-grade NAT and unique-local are accepted by design (legacy tier):
     // a later tightening has to change this table.
-    for (const char* in : {"http://127.0.0.1:8123", "http://localhost:8123", "http://[::1]:8123",
-                           "http://10.0.0.5", "http://192.168.1.10:8123", "http://172.16.0.1",
-                           "http://100.64.0.1", "http://[fd00::1]"}) {
+    for (const char* in :
+         {"http://127.0.0.1:8123", "http://localhost:8123", "http://[::1]:8123", "http://10.0.0.5",
+          "http://192.168.1.10:8123", "http://172.16.0.1", "http://100.64.0.1", "http://[fd00::1]",
+          "http://192.0.0.191", "http://192.0.0.193", "http://[fd00:ec3::1]",
+          "http://[fd20:ce::253]", "http://[fd00:c1::a9fe:a9fd]"}) {
         INFO(in);
         CHECK(parse_clickhouse_url(in).has_value());
     }
@@ -259,6 +264,21 @@ TEST_CASE("ClickHouse sink: one refused answer among public ones refuses the who
     auto ev = one_event();
     CHECK_FALSE(sink->send(ev));
     CHECK(counter_line(m, "destination_refused") == "1");
+}
+
+TEST_CASE("ClickHouse sink: a name resolving to 192.0.0.192 or an IPv6 cloud metadata address is refused",
+          "[analytics_sink][security]") {
+    for (const char* resolved :
+         {"192.0.0.192", "fd00:ec2::1", "fd20:ce::254", "fd00:c1::a9fe:a9fe"}) {
+        CAPTURE(resolved);
+        yuzu::MetricsRegistry m;
+        const std::string text = resolved;
+        auto sink = sink_for("http://added.test:8123", &m,
+                             [text](const std::string&) { return answer({text}); });
+        auto ev = one_event();
+        CHECK_FALSE(sink->send(ev));
+        CHECK(counter_line(m, "destination_refused") == "1");
+    }
 }
 
 TEST_CASE("ClickHouse sink: an unresolved name fails closed", "[analytics_sink][security]") {

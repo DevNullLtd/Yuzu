@@ -11,6 +11,7 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp> // MetricsRegistry: #4031 topology-floor-denied counter
+#include <yuzu/server/auth.hpp>
 
 #include <spdlog/spdlog.h>
 

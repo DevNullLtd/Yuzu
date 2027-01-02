@@ -375,6 +375,8 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 `services` plugin (cross-platform).
 
+The `protection` daily-sync source reads the `list` action once a day for the service names an admin lists in the collection settings (`watched_services`, at most 16) and stores each one's state (`running`, `stopped` or `not_found`) per device (`protection_store`). No full service table is stored, and no route, tool or page reads the records.
+
 ### 5.4 Service Control :large_orange_diamond: `T1` *(verified 2026-11-14)*
 
 **Regraded 2026-11-14: Not Started → Partial (start-mode only).** The `services` plugin has no immediate start/stop/restart action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "running", "set_start_mode", nullptr}` (the `acts[]` table in `agents/plugins/services/src/services_plugin.cpp`; any other action is rejected). `set_start_mode` changes a service's startup type on **all three OSes**, natively and governed (`Infrastructure:Write`, AdminOrApproval): Windows through the SCM API, macOS `launchctl enable|disable` and Linux `systemctl enable|disable|mask|unmask` through the direct-argv runner (`sudo -n`). That is a different operation from starting, stopping or restarting a running service, which is the half still missing. **Generic scripting can control a service** — `sc.exe`/`Stop-Service`/`Restart-Service` (Windows) or `systemctl` (Linux) via `script_exec` — but that is a different contract from a native, governed, RBAC-scoped service-control action. *(Evidence: `services_plugin.cpp:657,683`; `agents/plugins/services/README.md`. Corrected 2026-09-08 (external audit) from a mis-graded Done; this pass credits the start-mode half.)*

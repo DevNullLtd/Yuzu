@@ -1,8 +1,8 @@
-// protection_row_schema.hpp -- row schema v1 of the `protection` daily-sync source (ADR-0016).
+// protection_row_schema.hpp -- row schema v2 of the `protection` daily-sync source (ADR-0016).
 //
 // The contract between the antivirus and bitlocker plugins (the producers), agent core's
 // sync_source_protection (the consumer that renders the report) and the server's
-// protection_ingestion. Each action answers with exactly one leading
+// protection_ingestion. Each of their actions answers with exactly one leading
 //
 //   status|<action>|<supported|constrained|unsupported>|<tokens or ->
 //
@@ -17,6 +17,11 @@
 // scan times and the percentage encrypted are not stored. Rows reach the report only when the
 // plugin's typed result is OK with FULL completeness (sync_source_protection.hpp).
 //
+// The fourth section, `service`, is not a plugin row kind: agent core reads the services plugin's
+// `list` text for the admin's watched names (watched_service_rows, sync_source_protection.hpp) and
+// writes one `service|<watched name>|<state>` record per name, the state `running`, `stopped` or
+// `not_found`.
+//
 // Pure and header-only: no OS call, no agent-core include.
 #pragma once
 
@@ -25,16 +30,25 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <string>
 #include <string_view>
 
 namespace yuzu::shared {
 
 /// The schema version the report's `cfg` record carries.
-inline constexpr int kProtectionSchemaVersion = 1;
+inline constexpr int kProtectionSchemaVersion = 2;
 
-/// The three sections of a report, in the fixed order the blob carries them.
-inline constexpr std::array<std::string_view, 3> kProtectionSections = {"av_product", "av_status",
-                                                                        "encryption"};
+/// The section names, each also the kind of its schema rows.
+inline constexpr std::string_view kProtectionAvProductSection = "av_product";
+inline constexpr std::string_view kProtectionAvStatusSection = "av_status";
+inline constexpr std::string_view kProtectionEncryptionSection = "encryption";
+inline constexpr std::string_view kProtectionServiceSection = "service";
+
+/// The four sections of a report, in the fixed order the blob carries them.
+inline constexpr std::array<std::string_view, 4> kProtectionSections = {
+    kProtectionAvProductSection, kProtectionAvStatusSection, kProtectionEncryptionSection,
+    kProtectionServiceSection};
 
 /// The cap on one report's blob: the agent renders under it and the server refuses a report over
 /// it (protection_ingestion.hpp keeps its own copy, pinned equal by test_protection_schema_parity).
@@ -48,6 +62,9 @@ inline constexpr std::size_t kProtectionMaxNameBytes = 128;   ///< av_product na
 inline constexpr std::size_t kProtectionMaxVolumeBytes = 64;  ///< encryption volume
 inline constexpr std::size_t kProtectionMaxMethodBytes = 32;  ///< encryption method
 inline constexpr std::size_t kProtectionMaxReasonBytes = 64;  ///< a section's reason token
+/// The admin's watch list. 16 names keep the worst-case report within 80 % of the blob cap.
+inline constexpr std::size_t kProtectionMaxWatchedServices = 16;
+inline constexpr std::size_t kProtectionMaxServiceNameBytes = 96;
 
 /// The closed level set of a section's status record. Only `ok` carries rows.
 inline constexpr std::array<std::string_view, 6> kProtectionLevels = {
@@ -128,6 +145,33 @@ namespace protection_detail {
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
             return false;
     return true;
+}
+
+/// A watched service name: 1 to 96 bytes of `[A-Za-z0-9 ._@:$-]` with no space at either end. No
+/// `|`, `=`, control byte or non-ASCII byte, so a name is written to the settings document and to a
+/// report row as it is.
+[[nodiscard]] constexpr bool protection_service_name_ok(std::string_view v) noexcept {
+    if (v.empty() || v.size() > kProtectionMaxServiceNameBytes || v.front() == ' ' ||
+        v.back() == ' ')
+        return false;
+    for (const char c : v)
+        if (!protection_detail::is_alnum(c) &&
+            std::string_view{" ._@:$-"}.find(c) == std::string_view::npos)
+            return false;
+    return true;
+}
+
+/// The one systemd unit a watched name stands for: the name itself when it ends in a unit type
+/// suffix (`ssh.service`, `docker.socket`), else the name plus `.service`. The services plugin asks
+/// `systemctl show` about it and the collector matches the listed rows against it, so `a.socket`
+/// never reads the state of a unit `a.socket.service`.
+[[nodiscard]] inline std::string protection_systemd_unit(std::string_view name) {
+    for (const std::string_view suffix :
+         {".service", ".socket", ".target", ".timer", ".path", ".mount", ".automount", ".swap",
+          ".slice", ".scope", ".device"})
+        if (name.ends_with(suffix))
+            return std::string{name};
+    return std::string{name} + ".service";
 }
 
 /// A section's reason: `-` (none) or 1 to 64 bytes of `[A-Za-z0-9_.:=,-]`, the grammar of

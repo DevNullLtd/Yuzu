@@ -889,7 +889,7 @@ implementation is.
 | script_exec | bash | linux | supported | 3 | subprocess_runner:bash_c | - |
 | script_exec | bash | macos | supported | 3 | subprocess_runner:bash_c | - |
 | script_exec | bash | windows | unsupported | - | - | - |
-| services | list | linux | supported | 2 | runner argv 'systemctl list-units' | - |
+| services | list | linux | supported | 2 | runner argv 'systemctl list-units', plus 'systemctl show --property=Id,Names' with resolve | - |
 | services | list | macos | supported | 2 | runner argv 'launchctl list' | - |
 | services | list | windows | supported | 1 | win32_service_api | - |
 | services | running | linux | supported | 2 | runner argv 'systemctl list-units' | - |

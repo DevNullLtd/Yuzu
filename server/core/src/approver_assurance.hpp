@@ -42,7 +42,7 @@
 
 #include "mfa_factor_state.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <string>
 #include <string_view>

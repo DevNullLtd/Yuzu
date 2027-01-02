@@ -368,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_heartbeat.cpp', # rung 9c PR-3
     'unit/test_guardian_baseline_heartbeat.cpp', # #5605
     'unit/test_guardian_health_heartbeat.cpp',
+    'unit/test_guardian_resend_tail.cpp', # #11101: the agent's copy of sent reports
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
@@ -2461,6 +2462,7 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_server_own_addresses.cpp', # own-address comparison (embedded forms, declared prefixes) and the own-address reader
       'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
@@ -5996,6 +5998,15 @@ test('agent tag key custody lexical gate',
   timeout: 30,
 )
 
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: ['server', 'docs'],
+  timeout: 30,
+)
+
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
 # the single-flight driver or names a win_*.hpp test seam, and its bounded_call sites are frozen
 # file by file. Lexical; carries its own mutation self-test.
@@ -6384,6 +6395,15 @@ test('status-tag class table completeness lexical gate (ADR-0073 D1)',
 test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #11101: the agent's copy of sent Guardian reports is wired into AgentImpl send, signal, stream
+# and teardown paths that have no gRPC seam. Carries its own in-memory mutation self-test.
+test('agent guardian report resend wiring lexical gate (#11101)',
+  _python3_test,
+  args: [files('test_agent_guardian_resend_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

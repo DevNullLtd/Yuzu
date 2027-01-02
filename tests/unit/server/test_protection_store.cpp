@@ -90,6 +90,7 @@ ProtectionReport full_report() {
     r.av_products = {{"Acme Guard", "active"}, {"Zed AV", "snoozed"}};
     r.av_status = yuzu::server::ProtectionAvStatus{"enabled", "2026-12-01"};
     r.volumes = {{"C:", "encrypted", "xts_aes_256"}, {"D:", "not_encrypted", ""}};
+    r.services = {{"Spooler", "stopped"}, {"sshd", "running"}};
     return r;
 }
 
@@ -135,8 +136,8 @@ TEST_CASE("ProtectionStore: replace_report stores every column of every table",
                        "WHERE agent_id = 'a1'") == "hash-1");
     CHECK(scalar(pool, "SELECT first_seen = last_seen AND last_seen = updated_at FROM "
                        "protection_store.agent_state WHERE agent_id = 'a1'") == "t");
-    CHECK(count(pool, "section_status", "a1") == "3");
-    for (const char* s : {"av_product", "av_status", "encryption"}) {
+    CHECK(count(pool, "section_status", "a1") == "4");
+    for (const char* s : {"av_product", "av_status", "encryption", "service"}) {
         CHECK(scalar(pool, "SELECT level || '/' || reason FROM protection_store.section_status "
                            "WHERE agent_id = 'a1' AND section = $1",
                      {s}) == "ok/");
@@ -150,6 +151,9 @@ TEST_CASE("ProtectionStore: replace_report stores every column of every table",
     CHECK(scalar(pool, "SELECT string_agg(volume || '=' || state || '=' || method, ',' "
                        "ORDER BY volume) FROM protection_store.encryption_volume "
                        "WHERE agent_id = 'a1'") == "C:=encrypted=xts_aes_256,D:=not_encrypted=");
+    CHECK(scalar(pool, "SELECT string_agg(name || '=' || state, ',' ORDER BY name COLLATE \"C\") "
+                       "FROM protection_store.watched_service WHERE agent_id = 'a1'") ==
+          "Spooler=stopped,sshd=running");
 }
 
 TEST_CASE("ProtectionStore: an unreported definitions date is NULL, not a default",
@@ -170,7 +174,9 @@ TEST_CASE("ProtectionStore: an ok section with no rows clears what was stored",
     r.av_products.clear();
     r.av_status.reset();
     r.volumes.clear();
+    r.services.clear();
     REQUIRE(store.replace_report("a1", "h2", r));
+    CHECK(count(pool, "watched_service", "a1") == "0");
     CHECK(count(pool, "av_product", "a1") == "0");
     CHECK(count(pool, "av_status", "a1") == "0");
     CHECK(count(pool, "encryption_volume", "a1") == "0");
@@ -188,7 +194,10 @@ TEST_CASE("ProtectionStore: a section that was not read keeps its rows and its c
     r.av_products = {{"Only", "inactive"}};
     r.sections[1] = {"unavailable", "agent:no_status_row"};
     r.sections[2] = {"permission_denied", "plugin:denied"};
+    r.sections[3] = {"constrained", "agent:truncated"};
     REQUIRE(store.replace_report("a1", "h2", r));
+    CHECK(count(pool, "watched_service", "a1") == "2");
+    CHECK(confirmed_recently(pool, "a1", "service") == "f");
 
     // The ok section is replaced and re-confirmed.
     CHECK(scalar(pool, "SELECT string_agg(name, ',') FROM protection_store.av_product "
@@ -216,9 +225,10 @@ TEST_CASE("ProtectionStore: a section never read in full has no confirmation",
     r.sections[0] = {"unsupported", "plugin:unsupported"};
     r.sections[1] = {"unsupported", "plugin:unsupported"};
     r.sections[2] = {"unsupported", "plugin:unsupported"};
+    r.sections[3] = {"disabled", "switched_off"};
     REQUIRE(store.replace_report("a1", "h1", r));
     CHECK(scalar(pool, "SELECT count(*) FROM protection_store.section_status WHERE "
-                       "agent_id = 'a1' AND confirmed_at IS NULL") == "3");
+                       "agent_id = 'a1' AND confirmed_at IS NULL") == "4");
 }
 
 TEST_CASE("ProtectionStore: first_seen stays and last_seen moves on a second report",
@@ -344,6 +354,8 @@ TEST_CASE("ProtectionStore: snapshot round-trips every column", "[protection_sto
     CHECK(snap->report.volumes[0].method == "xts_aes_256");
     CHECK(snap->report.volumes[1].volume == "D:");
     CHECK(snap->report.volumes[1].method.empty());
+    REQUIRE(snap->report.services.size() == 2);
+    CHECK(snap->confirmed_at_ms[3].has_value());
 }
 
 TEST_CASE("ProtectionStore: snapshot of a section never read has no confirmation",
@@ -394,14 +406,14 @@ TEST_CASE("ProtectionStore: a degraded read counts on the read-degrade metric",
               .value() == 1);
 }
 
-TEST_CASE("ProtectionStore: delete_agent erases all five tables and leaves other agents",
+TEST_CASE("ProtectionStore: delete_agent erases all six tables and leaves other agents",
           "[protection_store][pg]") {
     PROT_SHARED(store, pool);
     REQUIRE(store.replace_report("a1", "h1", full_report()));
     REQUIRE(store.replace_report("a2", "h2", full_report()));
     REQUIRE(store.delete_agent("a1"));
     for (const char* t : {"agent_state", "section_status", "av_product", "av_status",
-                          "encryption_volume"}) {
+                          "encryption_volume", "watched_service"}) {
         CHECK(count(pool, t, "a1") == "0");
         CHECK(count(pool, t, "a2") != "0");
     }

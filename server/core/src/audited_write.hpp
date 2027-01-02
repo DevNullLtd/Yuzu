@@ -16,7 +16,7 @@
 /// change was made keeps its 2xx but marks the response `Sec-Audit-Failed` (the row is written
 /// with `(void)detail::emit_behavioral_audit(...)`, whose header side effect is the signal).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "rest_a4_envelope_http.hpp" // detail::a4_error
 #include "rest_audit.hpp"           // detail::emit_behavioral_audit

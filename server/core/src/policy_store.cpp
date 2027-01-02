@@ -13,7 +13,7 @@
 #include "utf8_sanitize.hpp"
 #include "yaml_scan.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>

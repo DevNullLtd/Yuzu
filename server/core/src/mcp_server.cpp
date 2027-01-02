@@ -5831,8 +5831,9 @@ static const ToolDef kTools[] = {
      "verifying). crl_urls are 1..8 objects {url, confirmed_address_classes}: http or https, a "
      "host, no userinfo, no fragment, at most 2048 bytes, ASCII only (give an internationalised "
      "host as punycode). The host is resolved at registration. Loopback, link-local, cloud "
-     "metadata, unspecified, multicast, reserved addresses and every address this server is "
-     "bound to are refused with no override. Any other class (public, private, "
+     "metadata, unspecified, multicast, reserved addresses and every address of this machine "
+     "(each local network interface address and each numeric listen address) are refused with "
+     "no override. Any other class (public, private, "
      "carrier-grade-nat, unique-local, non-global) must be named in confirmed_address_classes: "
      "if you omit it the call is refused with invalid_params naming the classes the host "
      "resolves to; read them and call again with that list. At most 64 sources; one source per "
@@ -6235,13 +6236,13 @@ static const ToolDef kTools[] = {
 
     {"list_software_collection_settings",
      "The software collection settings: the fleet default (collection interval, daily window, time "
-     "zone, which collectors are on) plus every management group's settings document, each with its "
+     "zone, which collectors are on, the watched services) plus every management group's settings document, each with its "
      "priority and its 64-hex version. A document for a deleted group is not listed. Takes no "
      "arguments. A damaged stored document or the document cap is a non-retryable error; other "
      "store faults are retryable. Read-only. Audited as mcp.list_software_collection_settings. "
      "Mirrors GET /api/v1/inventory/software/collection-settings. Requires ManagementGroup:Read.",
      R"j({"type":"object","properties":{},"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"fleet_default":{"type":"object"},"documents":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"}},"required":["group_id","interval_s","window","timezone","plugins","priority","version","updated_at","updated_by"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["fleet_default","documents"]})j"},
+     R"j({"type":"object","properties":{"fleet_default":{"type":"object"},"documents":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"watched_services":{"type":"array","items":{"type":"string"}},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"}},"required":["group_id","interval_s","window","timezone","plugins","priority","watched_services","version","updated_at","updated_by"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["fleet_default","documents"]})j"},
 
     {"get_software_collection_settings",
      "One management group's software collection settings document. group_id is a hex group id "
@@ -6250,13 +6251,14 @@ static const ToolDef kTools[] = {
      "never a refusal. Read-only. Audited as mcp.get_software_collection_settings. Mirrors GET "
      "/api/v1/inventory/software/collection-settings/{group_id}. Requires ManagementGroup:Read.",
      R"j({"type":"object","properties":{"group_id":{"type":"string","minLength":1,"maxLength":64,"description":"Management group id (lowercase hex)"}},"required":["group_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["group_id","interval_s","window","timezone","plugins","priority","version","updated_at","updated_by"]})j"},
+     R"j({"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"watched_services":{"type":"array","items":{"type":"string"}},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["group_id","interval_s","window","timezone","plugins","priority","watched_services","version","updated_at","updated_by"]})j"},
 
     {"set_software_collection_settings",
      "Create or replace one management group's software collection settings document: the "
      "collection interval in seconds (3600 to 604800; a daily window needs a whole-day interval), "
      "an optional daily window {start_min,end_min} in minutes (omit it for none), an IANA time zone "
-     "name, which of the six collectors are on, and the group's priority (0 to 1000). "
+     "name, which of the six collectors are on, the watched service names (at most 16; devices "
+     "report whether each is running) and the group's priority (0 to 1000). "
      "expected_version is the version you read (get_software_collection_settings), or none to create; "
      "a mismatch is refused and the refusal carries the stored document. Saving only stores the "
      "document: it never triggers a collection, and agents pick it up on their normal schedule. "
@@ -6275,14 +6277,15 @@ static const ToolDef kTools[] = {
      R"j("timezone":{"type":"string","maxLength":64,"description":"IANA time zone name; empty or omitted for the default"},)j"
      R"j("plugins":{"type":"object","properties":{"installed_apps":{"type":"boolean"},"middleware":{"type":"boolean"},"msi_packages":{"type":"boolean"},"pkg_inventory":{"type":"boolean"},"runtimes":{"type":"boolean"},"windows_optional_features":{"type":"boolean"}},"additionalProperties":false,"description":"Which collectors run"},)j"
      R"j("priority":{"type":"integer","minimum":0,"maximum":1000,"description":"Higher wins between groups of equal depth"},)j"
+     R"j("watched_services":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":96},"description":"Service names to report the running state of (letters, digits, space and . _ @ : $ -, no space at either end), each once; an empty array names none"},)j"
      R"j("expected_version":{"type":"string","maxLength":64,"description":"The 64-hex version you read, or none to create"},)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
-     R"j(},"required":["group_id","interval_s","plugins"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"},"previous_version":{"type":["string","null"]},"audit_persisted":{"type":"boolean","description":"Present and false only when the OUTCOME audit row failed to persist after the change was made"}},"required":["group_id","interval_s","window","timezone","plugins","priority","version","updated_at","updated_by","previous_version"]})j"},
+     R"j(},"required":["group_id","interval_s","plugins","watched_services"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"watched_services":{"type":"array","items":{"type":"string"}},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"},"previous_version":{"type":["string","null"]},"audit_persisted":{"type":"boolean","description":"Present and false only when the OUTCOME audit row failed to persist after the change was made"}},"required":["group_id","interval_s","window","timezone","plugins","priority","watched_services","version","updated_at","updated_by","previous_version"]})j"},
 
     {"get_software_host_collection_settings",
      "The effective software collection settings one device runs under: the interval, window, time "
-     "zone and collectors resolved from the device's management groups (the nearest group wins, "
+     "zone, collectors and watched services resolved from the device's management groups (the nearest group wins, "
      "then priority, then age), the group the settings came from (source_group_id), the 64-hex "
      "version, and kill_switched, the collectors an operator has switched off fleet-wide (it and "
      "the effective plugins may also carry components keys, present only while switched "
@@ -6293,7 +6296,7 @@ static const ToolDef kTools[] = {
      "mcp.get_software_host_collection_settings. Mirrors GET "
      "/api/v1/inventory/software/hosts/{agent_id}/collection-settings. Requires Inventory:Read.",
      R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":128,"description":"Device agent id"}},"required":["agent_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"effective":{"type":"object","properties":{"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"}},"required":["interval_s","window","timezone","plugins"]},"source_group_id":{"type":"string"},"version":{"type":"string"},"kill_switched":{"type":"array","items":{"type":"string"}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["agent_id","effective","source_group_id","version","kill_switched"]})j"},
+     R"j({"type":"object","properties":{"agent_id":{"type":"string"},"effective":{"type":"object","properties":{"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"watched_services":{"type":"array","items":{"type":"string"}}},"required":["interval_s","window","timezone","plugins","watched_services"]},"source_group_id":{"type":"string"},"version":{"type":"string"},"kill_switched":{"type":"array","items":{"type":"string"}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["agent_id","effective","source_group_id","version","kill_switched"]})j"},
 
     // ── SAM-29: the software lifecycle-rule and normalisation-curation twins. Each tool returns
     // field for field what its REST route returns in `data`, because both call the SAME function

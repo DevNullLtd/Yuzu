@@ -6,7 +6,7 @@
 #include "rbac_admin_hint.hpp"
 #include "rbac_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 /// @file rbac_admin_predicate.hpp

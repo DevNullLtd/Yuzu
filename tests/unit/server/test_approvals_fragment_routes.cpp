@@ -26,7 +26,7 @@
 #include "pg/pg_raii.hpp"
 #include "web_utils.hpp" // html_escape
 #include "test_approval_manager_pg_helper.hpp"
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <httplib.h>

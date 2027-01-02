@@ -360,7 +360,7 @@ A test that ran always answers `200`, whatever the token endpoint said:
 |---|---|
 | `ok` | the token endpoint issued a token the sender would accept |
 | `refused` | a `4xx` other than `408`, `425` and `429`: the endpoint refused this client |
-| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
+| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time, or this server's own addresses could not be read), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
 | `invalid_response` | any other status, or a `200` whose body the token rules refuse (one over 16 KiB, for example). A vendor that answers `200` with an error body for a refused secret reads this way too |
 
 `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply holds the numbers that
@@ -414,8 +414,8 @@ promote, and no call is made), `503` (the store or the audit log is unavailable,
 
 A connection that allows a class C mutation (a pack's `probe_reconcile` definition) also authorises that
 mutation's check request: the check need not be listed, and it is sent with the connection's credential to
-the connection's host. A check request cannot be submitted as a request of its own, whatever the connection
-allows.
+the connection's host. A check request, and a read that asks about a started job (a job poll), cannot be
+submitted as a request of its own, whatever the connection allows.
 
 ### The host check
 
@@ -426,12 +426,43 @@ token host), the host must be public:
 - a DNS name with a label of more than 63 bytes is refused as `bad_host` (`400`);
 - a DNS name is looked up once (at most three seconds, at most four such lookups at a time) and is
   refused if any answer is not public, or if it does not resolve. The reply does not say which
-  address or class was refused.
+  address or class was refused;
+- an address that is one of this server's own, or an IPv6 address that holds one (IPv4-mapped, SIIT,
+  IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix), is refused. The answer
+  is `400` with the text "destination refused: the host must be a public address that is not one
+  of this server's own"; for the token host the text says "the token host must be" in place of
+  "the host must be";
+- an IPv6 address is also judged by the IPv4 address it holds under each NAT64 prefix declared with
+  `--oidc-nat64-prefix` (see [Authentication](authentication.md#network-and-trust)), and refused
+  if any of them is not public. A declared prefix can only refuse. An outbound connection learns
+  no prefix by itself, so without that option none is applied.
+
+The cloud metadata addresses are refused with no switch: `169.254.169.254`, `100.100.100.200`,
+`168.63.129.16`, `192.0.0.192`, all of `fd00:ec2::/32`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
+
+This server's own addresses are every unicast address of every local network interface, read for
+each check, and each listen option whose host is a numeric address that is not the all-zero
+address. No name is looked up for them: a listen host that is a name or a gRPC URI adds nothing.
+If the interfaces cannot be read, or give no address, the host check answers `503` with `reason`
+`own_addresses_unavailable` and the text "this server's own addresses could not be determined". It
+stores nothing and writes one `failure` audit row. The answer is retryable: `error.retry_after_ms`
+is 5000 and there is no `Retry-After` header. It applies to the host and to the token host. The
+three-second limit above covers the name lookup only; the interface read is a local call outside
+it.
 
 A server with no working name resolution cannot create a connection to a named host. A replace that
 keeps the host (and the token host), and pause, resume and delete, look nothing up. **The check is advisory**: it catches
 mistakes and obvious internal names when a connection is written. A name can resolve differently
-later; a sender must judge every address again when it sends.
+later; a sender must judge every address again when it sends, and does, by the same rules,
+including this server's own addresses.
+
+**What the checks do not know.** A NAT64 prefix that was not declared is not recognised, so an
+address behind it is judged as the plain IPv6 address it is. An address the kernel accepts only
+through a local route, and that is on no interface, is known only if it is a numeric listen address.
+A listen name whose address is on no interface is not known; give the numeric address instead.
+The own-address check does not know a translated public address, a load balancer in front of this
+server, the container host, another Yuzu server in a highly available deployment, the database or
+the gateway.
 
 ### TLS trust settings
 
@@ -782,7 +813,7 @@ not configured.
 | `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`), or, on a replace, a body that leaves out `tls` for a connection that has TLS settings (`tls_required`), or, on a test, a client key that cannot be used or a client certificate that is out of date (`client_key_unavailable`, `client_certificate_expired`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `429` | a test of this connection ran in the last 60 seconds or is running (`test_too_soon`) |
-| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
+| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, this server's own addresses could not be determined (`own_addresses_unavailable`; a create, or a replace that changes the host or token host), two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
 
 ### Health
 
@@ -976,6 +1007,11 @@ means that the result is not recorded and the call may have been made: treat the
 - A token endpoint at another host or port than the connection's gets the version floor only, so the bundle
   and the pins do not protect the client secret there.
 - The host check at write time is advisory, as above.
+- A NAT64 prefix that was not declared is not recognised, and the own-address check does not
+  know an address the kernel accepts only through a local route (unless it is a numeric listen
+  address), a listen name whose address is on no interface (give the numeric address instead), a
+  translated public address, a load balancer, the container host, another replica, the database or
+  the gateway ([The host check](#the-host-check)).
 - No MCP create, replace or credential stage, promote, discard or test, and API tokens skip MFA.
 - The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is
   read; another replica shows it as unavailable. See [Panel](#panel).

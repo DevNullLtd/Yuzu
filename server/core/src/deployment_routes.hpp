@@ -32,7 +32,7 @@
 /// Machine-health / operational, not behavioural PII → set-and-proceed audit
 /// (`deployment.create` / `deployment.advance` / `deployment.delete`).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "authz_model.hpp"           // authz::VisibleSet
 #include "deployment_engine.hpp"     // deployment::PollFn / DispatchFn / EngineDeps

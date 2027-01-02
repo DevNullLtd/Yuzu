@@ -15,7 +15,7 @@
 #include "../../../server/core/src/mcp_jsonrpc.hpp"
 #include "../../../server/core/src/mcp_session.hpp"
 #include "../../../server/core/src/mcp_stream.hpp"
-#include <yuzu/server/auth.hpp>  // CredentialCheck is only forward-declared by mcp_stream.hpp
+#include <yuzu/server/auth_types.hpp> // CredentialCheck is only forward-declared by mcp_stream.hpp
 #include "../../../server/core/src/execution_tracker.hpp"
 #include "../../../server/core/src/mcp_stream_bridge.hpp"
 #include "../test_helpers.hpp"
