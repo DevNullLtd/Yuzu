@@ -910,6 +910,10 @@ three broken legs; it is one chokepoint. See Caveats item 1.
 
 ## Caveats and known gaps
 
+The `processes.connections` Instruction shares Echo's numeric socket walker.
+Echo retains DNS lookups and macOS socket deduplication. The Instruction skips
+DNS, keeps individual macOS holders and uses a separate nstat event queue.
+
 1. **No sample exercises a real action.** `execute()` returns `error|Echo database not initialized`
    with rc 1 whenever the plugin's database handle is null, and that handle is opened only by
    `init()` (through `EchoDatabase::open`), which the `plugin-capture` driver never calls. Every

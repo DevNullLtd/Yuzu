@@ -255,6 +255,13 @@ echo_argv_fixture = executable(
   install: false,
 )
 
+# A process that replaces its own program (test_connection_evidence.cpp).
+program_swap_fixture = executable(
+  'program_swap_fixture',
+  files('fixtures/program_swap_fixture.cpp'),
+  install: false,
+)
+
 # ── Agent unit tests ──────────────────────────────────────────────────────────
 #
 # Proto-dep choice is platform-conditional (#572 + Windows MSVC follow-up):
@@ -659,6 +666,7 @@ agent_test_exe = executable(
                                                 # (Darwin-only, self-gated) -- same shape as
                                                 # test_wave3_pr31_macos_actions.cpp
     'unit/test_proc_access.cpp',              # WP13 UP14: /proc refusal tally (agents/shared/proc_access.hpp)
+    'unit/test_connection_evidence.cpp',
     'unit/test_netstat_parsers.cpp',          # gate-2 remediation: pure escape_pipes() CR/LF handling
                                                 # (netstat_parsers.hpp, portable, every host)
     'unit/test_proc_net_sockets.cpp',         # /proc/net address, port and TCP-state helpers (agents/shared/proc_net_sockets.hpp), [open_descriptors][agent], POSIX (no-op TU on Windows)
@@ -1204,6 +1212,7 @@ agent_test_exe = executable(
                 device_identity_plugin_lib,
                 disk_space_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real disk_space plugin by path
                 echo_argv_fixture,
+                program_swap_fixture,
                 event_logs_plugin_lib,
                 filesystem_posture_plugin_lib,
                 hardware_plugin_lib,

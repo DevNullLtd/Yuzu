@@ -593,7 +593,8 @@ public:
     /// the reader + query threads. Returns false off-macOS, if already
     /// running, or on any socket/ioctl/connect failure — callers fall back to
     /// the existing sysctl poll cleanly (memo §2: the poll is NOT deleted).
-    bool start();
+    /// A nonzero PID limits buffered lifecycle events before ring eviction.
+    bool start(std::uint32_t pid_filter = 0);
 
     /// Stops the threads (closing the socket first to unblock the reader's
     /// blocking recv) and joins them. Safe if not started.

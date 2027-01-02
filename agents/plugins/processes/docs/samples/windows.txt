@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 53a56c454793
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash dbce72710bae
 == action=list
 proc|0|[System Process]
 proc|4|System
@@ -661,3 +661,8 @@ descriptor|4036|612|file|C:\Windows\System32\es.dll|linked|4d856b8a94abd0ce998e1
 descriptor|4036|672|file|C:\Windows\System32\stdole2.tlb|linked|815d6c50ad934a42800e52faef5207dd9352ab8c386793422682084c8f604c5d|none||||||||||||||
 summary||||||||||||||complete||1|0|6|0|0|0
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=connections pid=35260
+observed|snapshot|1798560068061|tcp|127.0.0.1|65135|127.0.0.1|65136|ESTABLISHED|35260|stable|134430336679904544|python.exe|31648|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot+partial
+observed|snapshot|1798560068061|tcp|127.0.0.1|65135|0.0.0.0|0|LISTEN|35260|stable|134430336679904544|python.exe|31648|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot+partial
+[result_status] CONSTRAINED / PARTIAL / processes:connections:snapshot+partial

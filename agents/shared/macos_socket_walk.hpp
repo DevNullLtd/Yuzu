@@ -165,29 +165,43 @@ inline std::optional<SocketInfo> socket_info_of(pid_t pid, const struct socket_f
  * collapses to one row, keyed on proto+local_addr+local_port+remote_addr+
  * remote_port (first PID encountered wins) — matches netstat_plugin.cpp's
  * existing behaviour. When false, every (pid, fd) hit is emitted, including
- * duplicates. Empty on failure (no processes enumerable).
+ * duplicates. Empty on failure (no processes enumerable). `incomplete`, when given, is set when the
+ * walk failed or a limit cut it, never for a process this account may not read.
  */
-inline std::vector<SocketInfo> walk_sockets(bool dedup) {
+inline std::vector<SocketInfo> walk_sockets(bool dedup, size_t limit = 0, uint32_t filter = 0,
+                                            bool* incomplete = nullptr) {
     std::vector<SocketInfo> out;
+    bool ignored = false;
+    bool& cut = incomplete ? *incomplete : ignored;
+    cut = true; // until the process list is read
 
     int pid_count = proc_listallpids(nullptr, 0);
     if (pid_count <= 0)
         return out;
 
+    if (limit && pid_count > 65536)
+        return out;
     std::vector<pid_t> pids(static_cast<size_t>(pid_count) * 2); // over-allocate
     pid_count = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
     if (pid_count <= 0)
         return out;
     pids.resize(static_cast<size_t>(pid_count));
+    cut = false;
 
     std::unordered_map<std::string, bool> seen;
 
     for (pid_t pid : pids) {
+        if (filter && filter != static_cast<uint32_t>(pid))
+            continue;
         int buf_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nullptr, 0);
         if (buf_size <= 0)
             continue;
 
         auto fd_count = static_cast<size_t>(buf_size) / sizeof(struct proc_fdinfo);
+        if (limit && fd_count > 65536) {
+            cut = true;
+            continue;
+        }
         std::vector<struct proc_fdinfo> fds(fd_count);
         int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.data(),
                                   static_cast<int>(fds.size() * sizeof(struct proc_fdinfo)));
@@ -226,6 +240,10 @@ inline std::vector<SocketInfo> walk_sockets(bool dedup) {
             }
 
             out.push_back(std::move(info));
+            if (limit && out.size() >= limit) {
+                cut = true;
+                return out;
+            }
         }
     }
 

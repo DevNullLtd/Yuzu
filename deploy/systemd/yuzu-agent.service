@@ -99,7 +99,11 @@ NoNewPrivileges=true
 # CAP_DAC_READ_SEARCH lets the agent read root-only files, chiefly the 0400 DMI serial and UUID
 # under /sys/class/dmi/id. CAP_SYS_PTRACE lets it read other accounts' processes (exe, fd, environ,
 # maps, memory). Security review: docs/adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md.
-# Both are ambient capabilities and the bounding set is exactly these two. Every plugin runs in the
+# CAP_PERFMON permits privileged perf monitoring: system-wide events, and samples of any process's
+# registers and stack. On a mainline kernel it bypasses kernel.perf_event_paranoid; Debian and Ubuntu
+# should also ask for CAP_SYS_ADMIN at their default level, which is not granted (not measured). Security review:
+# docs/adr/0083-cap-perfmon-on-the-packaged-linux-agent.md.
+# The ambient and bounding sets contain exactly these three. Every plugin runs in the
 # agent process, so every plugin can read ANY file and any process's memory on the host:
 # root-equivalent for reading, credentials held in memory included. CAP_DAC_READ_SEARCH grants no
 # permission to write file contents; it also authorizes open_by_handle_at(2) and linkat(2) with
@@ -114,8 +118,8 @@ NoNewPrivileges=true
 # script, dmidecode) has no capabilities after execve. A host binary carrying one of these as a
 # file capability is an exception the ADR records; NoNewPrivileges alone does not remove it.
 # To opt out (a capability, or the block), see docs/user-manual/upgrading.md.
-AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON
 SystemCallFilter=~ptrace process_vm_writev pidfd_getfd
 SystemCallErrorNumber=EPERM
 ProtectSystem=strict

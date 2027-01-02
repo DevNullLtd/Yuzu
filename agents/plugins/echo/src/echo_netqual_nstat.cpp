@@ -509,6 +509,7 @@ inline std::int64_t nstat_mono_seconds() {
 } // namespace
 
 struct NstatClient::Impl {
+    std::uint32_t pid_filter{};
     int fd{-1};
     NstatFlowEventRing* ring{nullptr};
 
@@ -713,7 +714,7 @@ struct NstatClient::Impl {
                                            std::memory_order_relaxed);
                 }
             }
-            if (erased && erased->has_desc) {
+            if (erased && erased->has_desc && (!pid_filter || pid_filter == erased->pid)) {
                 // Only a flow whose identity we actually resolved is worth a
                 // close row; one that never got a SRC_DESC has nothing
                 // meaningful to report (memo §2 ADDED->DESC->COUNTS->REMOVED).
@@ -784,7 +785,7 @@ struct NstatClient::Impl {
                 flow_table_size->store(static_cast<std::int64_t>(flows.size()),
                                        std::memory_order_relaxed);
             }
-            if (first_desc)
+            if (first_desc && (!pid_filter || pid_filter == desc->pid))
                 ring->push(nstat_build_open_event(wall_now, *desc));
             last_event_ts->store(mono, std::memory_order_relaxed);
             return;
@@ -941,7 +942,7 @@ NstatClient::NstatClient(std::size_t ring_capacity) : ring_(ring_capacity) {}
 
 NstatClient::~NstatClient() { stop(); }
 
-bool NstatClient::start() {
+bool NstatClient::start(std::uint32_t pid_filter) {
     if (impl_)
         return false; // already running
 
@@ -1004,6 +1005,7 @@ bool NstatClient::start() {
 
     auto impl = std::make_unique<Impl>(&ring_, &kernel_dropped_, &last_event_ts_, &layout_mismatch_,
                                        &running_, &flow_reaped_, &flow_table_size_);
+    impl->pid_filter = pid_filter;
     impl->fd = sock.release(); // ownership transfers to Impl (~Impl closes it)
     Impl* raw = impl.get();
     impl_ = std::move(impl);
@@ -1169,7 +1171,7 @@ struct NstatClient::Impl {};
 NstatClient::NstatClient(std::size_t ring_capacity) : ring_(ring_capacity) {}
 NstatClient::~NstatClient() = default;
 
-bool NstatClient::start() { return false; }
+bool NstatClient::start(std::uint32_t) { return false; }
 void NstatClient::stop() {}
 bool NstatClient::running() const noexcept { return false; }
 std::vector<NstatFlowEvent> NstatClient::drain() { return {}; }

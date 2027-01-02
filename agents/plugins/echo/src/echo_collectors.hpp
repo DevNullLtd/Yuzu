@@ -108,6 +108,8 @@ struct NetConnection {
     // Wire-schema-gated emission: omitted when zero so old consumers and
     // pre-PR-9-pre snapshots stay byte-compatible (schema_minor 1 -> 2).
     int64_t last_seen_seconds_ago{0};
+    // Attribution view, Linux only: more than one process holds this socket.
+    bool shared{false};
 };
 
 struct ServiceInfo {
@@ -237,7 +239,14 @@ struct MapDriveHistory {
  * a silent lifecycle gap, mirroring the ES-stream-with-poll-fallback shape
  * used for the process source.
  */
-std::vector<NetConnection> enumerate_connections();
+// Echo keeps its existing DNS and deduplication semantics. For attribution,
+// skip DNS and retain each macOS holder. A Linux socket held by several processes
+// is marked shared: its PID is the filter's when that process holds it, else 0.
+// `incomplete` is set when a limit cut the walk or a table could not be read. It does not cover
+// sockets this account may not see.
+enum class SocketView { echo, attribution };
+std::vector<NetConnection> enumerate_connections(SocketView view = SocketView::echo, uint32_t filter = 0,
+                                                 bool* incomplete = nullptr);
 
 /**
  * Sample per-connection TCP quality (RTT + jitter + current loss + lifetime

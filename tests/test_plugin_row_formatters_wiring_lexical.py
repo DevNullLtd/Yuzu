@@ -9,7 +9,7 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
     format_hashed_row and format_tree_row, and no raw `std::format("proc|`; one report_unevaluated
     inside each of do_list, do_list_hashed, do_list_tree and do_query (#10690); exactly one
     build_open_files_answer call (every open_files row is written by it) and no raw
-    `"descriptor|` or `"summary|` row text in the shell;
+    `"descriptor|` or `"summary|` row text in the shell; exactly one connection_row call;
   * network_config_plugin.cpp: two format_bypass_row sites and no raw `std::format("bypass|`;
     network_config_parsers.hpp's `ie_proxy_rows` (the Windows proxy rows) one format_bypass_row and
     two format_proxy_address_row sites;
@@ -78,6 +78,10 @@ def check(files: dict) -> list:
                     f"{proc.count('yuzu::processes::build_open_files_answer(')}")
     if re.search(r'"(?:descriptor|summary)\|', proc):
         errs.append('processes_plugin.cpp: raw "descriptor|..." or "summary|..." row text in the shell')
+    # connections: every socket row goes through the neutralising connection_row.
+    if proc.count("processes::connection_row(") != 1:
+        errs.append("processes_plugin.cpp: expected 1 x processes::connection_row, got "
+                    f"{proc.count('processes::connection_row(')}")
     # The four listing actions report the processes a filter could not judge, each once and inside
     # its own body: a dropped call leaves a partial answer reading as whole (#10690).
     for action in ("do_list", "do_list_hashed", "do_list_tree", "do_query"):
@@ -196,6 +200,9 @@ def main() -> int:
     bad = dict(files)
     bad["processes"] = files["processes"].replace("yuzu::processes::build_open_files_answer(", "std::make_pair(", 1)
     assert check(bad), "self-check: a dropped build_open_files_answer call not caught"
+    bad = dict(files)
+    bad["processes"] = files["processes"].replace("processes::connection_row(", "std::format(\"{}|{}\", ", 1)
+    assert check(bad), "self-check: a dropped connection_row call not caught"
     for raw in ('std::format("descriptor|{}", 1)', 'std::string{"summary|"}'):
         bad = dict(files)
         bad["processes"] = files["processes"] + "\nauto row = " + raw + ";\n"

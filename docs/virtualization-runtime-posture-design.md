@@ -424,7 +424,7 @@ body, with no probe committed:
    trickling `/version` the client's total timeout ends the one request and no further request is sent, so
    `deadline_exhausted` alone is not the expected token); the elapsed time is recorded.
 5. `connect(2)` to a default runtime socket as an account holding what the packaged unit holds
-   (`CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, with the system call block) fails with `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
+   (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE` and `CAP_PERFMON`, with the system call block) fails with `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
    claim in section 1 is an expectation from `unix(7)`.
 6. `connect(2)` through `/proc/self/fd/<N>` of an `O_PATH` descriptor on a unix socket succeeds (section
    4). If it does not, the fallback and its residual are recorded here and in section 4.
@@ -465,7 +465,7 @@ body, with no probe committed:
 **Packaging impact.** Nothing in `yuzu-agent.service` changes, and no package script changes. The operator
 sets `YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT=/run/yuzu-agent/runtime.sock` in `/etc/yuzu-agent/yuzu-agent.env` (the
 unit's existing `EnvironmentFile=`) or in an `Environment=` drop-in, then restarts the agent. The unit
-keeps its two capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, and the system call block; connecting needs
+keeps its three capabilities, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE` and `CAP_PERFMON`, and the system call block; connecting needs
 the socket's write bit, which `CAP_DAC_READ_SEARCH` does not grant (section 9, item 5; the effect of
 `CAP_SYS_PTRACE` on connecting was not measured). The agent runs under `ProtectSystem=strict`, so `/run` is read-only to it and
 it cannot create the endpoint directory itself; connecting to a socket does not need a writable

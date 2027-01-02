@@ -22,4 +22,9 @@ if meson.can_run_host_binaries()
     dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep],
     install: false,
   )
+  # Explicit live test, using the native process image and ephemeral loopback sockets.
+  run_target('check-process-connections',
+    command: [yuzu_python, files('check_connections.py'), meson.project_build_root()],
+    depends: [plugin_capture_exe, processes_plugin_lib],
+  )
 endif
