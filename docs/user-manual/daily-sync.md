@@ -1,7 +1,7 @@
 # The daily sync
 
 Every agent sends a small, bounded, read-only summary of its machine once a day. That is the
-**daily sync** (ADR-0016): six **sources**, each on its own schedule, each answered by the server
+**daily sync** (ADR-0016): seven **sources**, each on its own schedule, each answered by the server
 with either "stored" or "send that in full". This page is the reference for how it behaves. The
 data each source produces is described in its own manual page; this page says what is collected and
 sent, when, under which bounds, how to steer it and how to switch it off.
@@ -27,6 +27,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
 | `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, per-volume disk encryption (volume, state, method) and the running state of the services an admin lists, as four sections with a status each (see "Protection state (`protection`)") | Where the `antivirus`, `bitlocker` and `services` plugins run | 16 products, 1 status row, 64 volumes and 16 watched services; 16 KiB per report; 24 hours | `protection_store` |
+| `os_support` | The support-end date the operating system itself declares, with the OS id and version (see "OS declared support-end date (`os_support`)") | Linux, where the `os_info` plugin runs and `/etc/os-release` (else `/usr/lib/os-release`) states `SUPPORT_END`; Windows and macOS declare no date and send nothing | One record per report; 24 hours | `software_lifecycle_store` |
 
 A source whose plugin is not loaded is idle: it sends nothing and checks again at its next slot. A
 source that cannot answer one day (`app_perf` with no rollup rows, `device_ci` with a failed
@@ -107,7 +108,7 @@ never answers `oversize`, it cuts (see "When a walk stops at a limit").
   daily sync").
 - **Weekly full, for the other sources.** `device_ci`, `app_usage`, `app_perf`,
   `software_licensing` and `protection` send a full payload at least every 7 days even when their hash has not moved,
-  as defence in depth against a cold server cache.
+  as defence in depth against a cold server cache. `os_support` sends its full record every cycle.
 - **A skipped cycle.** A source that cannot answer (its plugin not loaded, a required read that
   failed, a payload over its cap) skips the cycle, keeps its last hash and tries again one
   interval later; the reason is in the agent log. The installed-software source never skips: a
@@ -216,7 +217,9 @@ status (`unavailable` with its reason), and the rest of the record is unaffected
 The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
 `hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
 and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
-section. The `bitlocker` flag is shared with the `protection` source in the same way. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+section. The `bitlocker` flag is shared with the `protection` source in the same way, and the
+`os_info` flag by the `os_support` source and the `os_info` sections of `device_ci`. The flag keeps out the other bounded collector calls; the
+fifteen required `device_ci`
 actions and the operator-triggered dispatch do not take it.
 
 The other three sources and the fifteen required `device_ci` actions are not collected on workers:
@@ -230,12 +233,13 @@ interval later.
 60-second limit; when every section answers just inside its limit the section reads take at most
 1,020 seconds, and the fifteen required actions are not in that figure. A `protection`
 collection in progress is waited out too: at most 240 seconds, four calls of 60 seconds (180 seconds
-with no watched service).
+with no watched service). So is an
+`os_support` collection: at most 60 seconds, one call.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
 
-**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
+**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of any
 source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such
 workers, then exits with code 3 rather than unload a plugin under one (the log carries a critical
 `collector worker(s) still inside a plugin` line). A stop that lands while a source is still
@@ -894,6 +898,28 @@ this is the agent's side.
   carries the job's process id) and sends only each watched name and its state. No user name, file
   path or process id is sent or stored.
 
+## OS declared support-end date (`os_support`)
+
+Some operating systems state when their support ends. On Linux that is `SUPPORT_END` in
+`/etc/os-release`, else `/usr/lib/os-release`. Windows and macOS declare no such date.
+
+- **What is sent.** The agent reads the `os_info` plugin's `support_end` action and sends one record
+  with the OS id, the OS version and the date. When any of the three is missing, nothing is sent.
+- **Where it goes.** The server stores it as a declared end-of-support date for the reporting device
+  only ([Software lifecycle](inventory.md#software-lifecycle-server-store)). The next report
+  replaces it. A host that stops stating a date sends nothing, so the stored date stays until the
+  device is decommissioned. Decommissioning erases it, but a still-running agent's next report
+  stores it again: stop the agent first and run the decommission again. No route, MCP tool or page
+  returns it.
+- **A refused report.** A report that breaks the record grammar is acknowledged, not stored and
+  counted `yuzu_inventory_ingest_total{source="os_support",outcome="dropped"}`. The agent sends it
+  again each daily cycle, and it is refused again until the host's os-release values change. The
+  other outcomes are `stored`, `need_full` and `error`. The source is counted, not timed:
+  `yuzu_inventory_ingest_duration_seconds` has no `os_support` series.
+- **A skipped cycle.** When the `os_info` call gets no answer the cycle is skipped, retried on the
+  shared backoff, and named `os_info.support_end:<cause>`.
+- **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `os_support` or `all`.
+
 ## App usage inventory (`app_usage`)
 
 The `app_usage` source derives machine-scope executable usage evidence read-only from Echo's `usage` fold (`usage_daily`, `usage_daily_user` and `usage_live` inside `echo.db`). What the server stores, how it is read and what it counts is in [Installed-software inventory](inventory.md#app-usage-inventory-app_usage); this is the agent's side.
@@ -927,12 +953,14 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
   are stored.
 - **Stores.** Installed software, its facet state, change history and components are in
   `software_inventory_store`; the device record in `device_inventory_store`; usage in
-  `app_usage_store`; protection state in `protection_store`; licences and application performance
+  `app_usage_store`; protection state in `protection_store`; the OS declared support-end date in
+  `software_lifecycle_store`; licences and application performance
   in their own stores; any other source in the generic inventory store. Component rows are one per device, kind and path, and the
   facet's status and token are kept beside them, which is what the `current` and `unconfirmed`
   reads and the coverage filter use.
 - **Decommission.** Removing a device through `DELETE /api/v1/sle/agents/{agent_id}` erases its
-  rows from every store above, including its component rows, change history and protection state (see
+  rows from every store above, including its component rows, change history, protection state and
+  declared support-end date (see
   [REST API](rest-api.md)). Absence from a list is not decommission: a device that stops
   reporting keeps its last rows until then.
 - **Freshness.** `yuzu_inventory_stale_agents{source}` counts agents that have not synced a
@@ -948,7 +976,7 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
 | Collection time | `yuzu_software_facet_duration_ms{facet,quantile}`: it covers every measured section, status-only ones included (a section whose status is `full`, `delta`, `constrained`, `timeout` or `oversize` on an enabled facet), and it is each device's last **sent** section: a device whose facet did not change sends nothing, so its figure is that of the day it last sent one, not refreshed daily |
 | Settings delivery | `yuzu_server_inventory_settings_push_total` and the two related counters, alert `YuzuInventorySettingsPushLoop` |
 | Staleness | `yuzu_inventory_stale_agents{source}` |
-| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags, set by `protection`, the only source that names a skip reason in this build (every other source reports 0); the fleet gauge `yuzu_fleet_inventory_sync_skipping{source}` counts the devices whose streak is above 0 |
+| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags, set by the sources that name a skip reason (`protection` and `os_support`); the fleet gauge `yuzu_fleet_inventory_sync_skipping{source}` counts the devices whose streak is above 0 for `installed_software` and `protection` |
 
 Definitions, labels and the alerts are in [Metrics](metrics.md). Symptoms, causes and fixes for a
 quiet or failing sync (a plugin not loaded, a section stuck `constrained` or `timeout`, a refused
@@ -965,7 +993,7 @@ Every number in this document, with the named constant it comes from, where the 
 
 | Figure | Constant | File |
 |---|---|---|
-| 24 hours, the interval of every source | `SyncSource::interval`, set to `std::chrono::hours{24}` in each source's `make_*_source` | `agents/core/src/sync_source_installed_software.cpp`, `sync_source_device_ci.cpp`, `sync_source_app_usage.cpp`, `sync_source_app_perf.cpp`, `sync_source_software_licensing.cpp`, `sync_source_protection.cpp` |
+| 24 hours, the interval of every source | `SyncSource::interval`, set to `std::chrono::hours{24}` in each source's `make_*_source` | `agents/core/src/sync_source_installed_software.cpp`, `sync_source_device_ci.cpp`, `sync_source_app_usage.cpp`, `sync_source_app_perf.cpp`, `sync_source_software_licensing.cpp`, `sync_source_protection.cpp`, `sync_source_os_support.cpp` |
 | 01:00 to 05:00 local, the installed-software window | `src.window = SyncWindow{60, 300}` (minutes after midnight); the fleet default `kFleetDefault` | `agents/core/src/sync_source_installed_software.cpp`; `server/core/src/collection_settings_resolve.hpp` |
 | 1 hour to 7 days, the interval a setting may take | `kSettingsMinIntervalS` (3,600), `kSettingsMaxIntervalS` (604,800); server `kMinIntervalS`, `kMaxIntervalS` | `agents/core/src/collection_settings_agent.hpp`; `server/core/src/collection_settings_resolve.hpp` |
 | 4096 bytes, the largest settings document | `kSettingsDocumentMaxBytes` | `agents/core/src/collection_settings_agent.hpp` |

@@ -244,6 +244,8 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 `os_info` plugin (cross-platform). Platform reported in registration.
 
+The `os_support` daily-sync source stores the support-end date a Linux device's OS declares, for that device only; decommissioning the device erases it, and no route reads it in this build.
+
 ### 3.2 Hardware Inventory :white_check_mark: `T1`
 
 `hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `model_name`, `processors`, `swap`, `system`.
@@ -1074,7 +1076,7 @@ Recursive-descent `ScopeEngine` parser (`scope_engine.cpp`, 859 lines). 10 binar
 
 ### 19.8 Agent Decommission and Data Erasure :white_check_mark: `T2` *(new row, v4.1)*
 
-`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across eleven per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, the device's protection record, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
+`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across twelve per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, the device's protection record, the support-end date the device's operating system declared, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a store whose delete did not commit is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
 
 ---
 
@@ -1605,7 +1607,7 @@ Background catalogue rollup (`server/core/src/software_catalog_rollup.{hpp,cpp}`
 
 Not implemented — connector-fed sources and identity-merge consolidation remain the §25/§26 gap; confirmed no `Repository`/consolidation model exists (§26.1/26.2 stay Not Started).
 
-Other typed sources: the server's one `kTypedInventorySources` list (`server/core/src/typed_inventory_sources.hpp`) holds six — `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and `certificate_inventory`. The agent ships five `sync_source_*` writers (all but `certificate_inventory`, whose server-side receiver and `CertificateInventoryStore` exist with no agent collector yet, §41.2). `sync_source_app_perf.{hpp,cpp}` feeds §32 DEX; `sync_source_software_licensing.{hpp,cpp}` feeds §27 SLE (§27.6); `app_usage` is §35.6. `runtimes` (§7.8) and `middleware` (§7.10) are not separate sources: they feed the `installed_software` v3 sections through adapters.
+Other typed sources: the server's one `kTypedInventorySources` list (`server/core/src/typed_inventory_sources.hpp`) holds eight — `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `certificate_inventory`, `protection` and `os_support`. The agent ships seven `sync_source_*` writers (all but `certificate_inventory`, whose server-side receiver and `CertificateInventoryStore` exist with no agent collector yet, §41.2). `sync_source_app_perf.{hpp,cpp}` feeds §32 DEX; `sync_source_software_licensing.{hpp,cpp}` feeds §27 SLE (§27.6); `app_usage` is §35.6. `runtimes` (§7.8) and `middleware` (§7.10) are not separate sources: they feed the `installed_software` v3 sections through adapters.
 
 ### 35.6 App-Usage Inventory Source :white_check_mark: `T2` *(new row, v4.1)*
 

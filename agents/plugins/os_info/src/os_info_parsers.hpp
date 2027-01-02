@@ -17,6 +17,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -28,6 +29,8 @@
 
 #include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/string_utils.hpp>
+
+#include <protection_row_schema.hpp> // protection_date_ok: the strict YYYY-MM-DD check
 
 namespace yuzu::os_info {
 
@@ -233,6 +236,17 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
 
 // ---- os-release --------------------------------------------------------------------------------
 
+/// os-release(5): the file is /etc/os-release, and /usr/lib/os-release when that one is missing.
+/// `read_at(path)` returns the read result and `is_missing(result)` says the file is not there; any
+/// other failure is the answer, and the second file is not read.
+template <typename ReadAt, typename IsMissing>
+[[nodiscard]] auto read_os_release_file(ReadAt&& read_at, IsMissing&& is_missing) {
+    auto result = read_at("/etc/os-release");
+    if (is_missing(result))
+        return read_at("/usr/lib/os-release");
+    return result;
+}
+
 /// The value of `field` in /etc/os-release text, with a trailing CR and one matching pair of
 /// surrounding single or double quotes removed. Empty when the field is absent.
 [[nodiscard]] inline std::string os_release_field(std::string_view content, std::string_view field) {
@@ -251,6 +265,30 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
         return std::string(val);
     }
     return {};
+}
+
+/// What os-release declares about the end of support of this OS.
+struct SupportEndFacts {
+    std::string os_id;      ///< ID, empty when absent
+    std::string version_id; ///< VERSION_ID, empty when absent
+    Fact support_end;       ///< SUPPORT_END as YYYY-MM-DD; `bad_value` for any other text
+};
+
+/// An OS that declares no SUPPORT_END answers no value and no cause.
+[[nodiscard]] inline SupportEndFacts support_end_facts(std::string_view content) {
+    SupportEndFacts f{os_release_field(content, "ID"), os_release_field(content, "VERSION_ID"), {}};
+    auto date = os_release_field(content, "SUPPORT_END");
+    if (yuzu::shared::protection_date_ok(date))
+        f.support_end.value = std::move(date);
+    else if (!date.empty())
+        f.support_end.cause = "bad_value";
+    return f;
+}
+
+/// The three rows the `support_end` action writes. The `os_support` sync source reads them by key.
+[[nodiscard]] inline std::array<std::string, 3> support_end_rows(const SupportEndFacts& f) {
+    return {fact_row("os_id", f.os_id), fact_row("os_version_id", f.version_id),
+            fact_row("support_end", f.support_end.value)};
 }
 
 // ---- time zone ---------------------------------------------------------------------------------

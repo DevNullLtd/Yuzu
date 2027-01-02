@@ -18,7 +18,12 @@ silently:
     generic inventory GET (R11);
   * each degrade family must be pre-seeded at boot with every reason the store counts under THAT
     family (taken from its note_degrade call sites), so the first degrade reads as an increase
-    from 0 (R9, R10).
+    from 0 (R9, R10);
+  * both ingest services must be handed the store, and both entry points must call the os_support
+    seam behind an open-store guard and nack on a throw, or a declared date is silently dropped
+    (R12, R13; the seam has no injectable failure, so the guard is pinned here);
+  * the declared-fact table has one production writer, os_support_ingestion.cpp, which stores the
+    authenticated agent_id: a second writer is a new authority decision (R14).
 
 problems() is a pure function over the source text. The mutation table below applies each defect
 in memory and requires problems() to name the matching requirement; a mutation whose pattern no
@@ -70,6 +75,22 @@ FAMILIES = (
 STORE_CONST = re.compile(r'constexpr const char\* (k\w+) = "([^"]+)";')
 # The (family, reason) pairs the store really counts: note_degrade(metrics_, kXFamily, kReasonY).
 STORE_DEGRADE = re.compile(r"note_degrade\(\s*metrics_,\s*(k\w+Family),\s*(kReason\w+)\s*\)")
+SERVICE_WIRING = (
+    "agent_service_.set_software_lifecycle_store(software_lifecycle_store_.get());",
+    "gateway_service_->set_software_lifecycle_store(software_lifecycle_store_.get());",
+)
+NACK = 'response->add_need_full("os_support");'
+# (problems() argument, metrics argument of the call)
+ENTRY_POINTS = (("direct", "&metrics_"), ("proxy", "metrics_"))
+WRITER = "os_support_ingestion.cpp"
+
+
+def guarded_call(metrics: str) -> str:
+    return (
+        "if (software_lifecycle_store_ && software_lifecycle_store_->is_open()) { try { "
+        "ingest_os_support_report(*software_lifecycle_store_, agent_id, *request, *response, "
+        f"{metrics}); }} catch (const std::exception& ex) {{ {NACK}"
+    )
 
 
 def preseed_loops(server: str, family: str):
@@ -80,7 +101,7 @@ def preseed_loops(server: str, family: str):
     return [re.findall(r'"([^"]+)"', body) for body in re.findall(pat, server)]
 
 
-def problems(server: str, health: str, store: str) -> list:
+def problems(server: str, health: str, store: str, direct: str, proxy: str, writers: set) -> list:
     """One message per violated requirement; [] when clean."""
     out = []
     flat_server = re.sub(r"\s+", " ", server)
@@ -145,7 +166,30 @@ def problems(server: str, health: str, store: str) -> list:
     for fam, reason in sorted(pairs):
         if reason not in seeded.get(fam, ()):
             out.append(f"R10: reason '{reason}' of {fam} is not in that family's pre-seed loop in server.cpp")
+
+    for wiring in SERVICE_WIRING:
+        if wiring not in server:
+            out.append(f"R12: server.cpp lacks '{wiring}'")
+    for (name, metrics), text in zip(ENTRY_POINTS, (direct, proxy)):
+        code = re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", text))
+        if guarded_call(metrics) not in code or code.count(NACK) != 2:
+            out.append(f"R13: the {name} os_support ingest is not guarded by an open store and nacked on a throw")
+        if code.count("ingest_os_support_report(") != 1:
+            out.append(f"R13: the {name} entry point must call ingest_os_support_report exactly once")
+    if writers != {WRITER}:
+        out.append(f"R14: upsert_declared callers are {sorted(writers)}, expected only {WRITER}")
     return out
+
+
+def declared_writers() -> set:
+    """Server sources that call upsert_declared, the store's own two files aside."""
+    return {
+        p.name
+        for pattern in ("*.cpp", "*.hpp")
+        for p in SRC.rglob(pattern)
+        if not p.name.startswith("software_lifecycle_store.")
+        and "upsert_declared(" in re.sub(r"//[^\n]*", "", p.read_text(encoding="utf-8"))
+    }
 
 
 def edit_flag(arm: str, edit):
@@ -271,6 +315,20 @@ MUTATIONS = [
         lambda t: t + '\nconstexpr const char* kReasonBrandNew = "brand_new_reason";\n',
         "R10",
     ),
+    *(
+        (f"'{w}' dropped", "server", lambda t, w=w: t.replace(w.split("(")[0] + "(", "gone(", 1), "R12")
+        for w in SERVICE_WIRING
+    ),
+    *(
+        (f"{name} {what}", name, mutate, "R13")
+        for name, _ in ENTRY_POINTS
+        for what, mutate in (
+            ("call dropped", lambda t: t.replace("ingest_os_support_report(", "gone(", 1)),
+            ("nack dropped", lambda t: t.replace(NACK, "", 1)),
+            ("open guard dropped", lambda t: t.replace("software_lifecycle_store_->is_open()", "true", 1)),
+        )
+    ),
+    ("a second declared-fact writer", "writers", lambda w: w | {"rest_api_v1.cpp"}, "R14"),
 ]
 
 
@@ -284,10 +342,13 @@ class SoftwareLifecycleWiringLexical(unittest.TestCase):
             "server": read("server.cpp"),
             "health": read("health_routes.cpp"),
             "store": read("software_lifecycle_store.cpp"),
+            "direct": read("agent_service_impl.cpp"),
+            "proxy": read("gateway_service_impl.cpp"),
+            "writers": declared_writers(),
         }
 
     def test_source_is_clean(self):
-        p = problems(self.src["server"], self.src["health"], self.src["store"])
+        p = problems(**self.src)
         for m in p:
             print(f"::error::software lifecycle wiring: {m}", file=sys.stderr)
         self.assertEqual(p, [])
@@ -298,7 +359,7 @@ class SoftwareLifecycleWiringLexical(unittest.TestCase):
                 mutated = dict(self.src)
                 mutated[target] = mutate(self.src[target])
                 self.assertNotEqual(mutated[target], self.src[target], "mutation changed nothing (stale pattern)")
-                found = problems(mutated["server"], mutated["health"], mutated["store"])
+                found = problems(**mutated)
                 self.assertTrue(
                     any(m.startswith(rid + ":") for m in found),
                     f"{rid} was not reported; got {found}",
