@@ -5592,7 +5592,25 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         REQUIRE(members);
         REQUIRE(members->size() == 1);
         CHECK(members->front() == "agent-json");
+        CHECK_FALSE(members->missing_responders(1));
+        CHECK(members->missing_responders(2)); // two frames from one device cannot cover two devices
         CHECK(members->agents_failed == 0);
+    }
+    SECTION("a reaped responder is distinguishable from a definite non-match") {
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto* tier = &yuzu::server::test::forensics_plugin_set();
+        const auto empty = result_set_members(responses, tier, pending, 1, 10);
+        REQUIRE(empty);
+        CHECK(empty->missing_responders(1));
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        const auto known = result_set_members(responses, tier, pending, 1, 10);
+        REQUIRE(known);
+        CHECK(known->empty());
+        CHECK(known->agents_failed == 0);
+        CHECK_FALSE(known->missing_responders(1));
     }
     SECTION("a decisive Partial witness contradicts Full for each quantifier") {
         put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);

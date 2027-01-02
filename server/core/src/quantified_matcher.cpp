@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <set>
 
 namespace yuzu::server::rs_matcher {
 namespace {
@@ -277,6 +278,12 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
                     return RowMatch::MalformedValue;
                 echo = true;
                 columns = split_echo_cells(line.substr(11));
+                // SQLite permits duplicate aliases. Skipping a NULL cell must never
+                // make a later column the witness for the same name.
+                std::set<std::string_view> names;
+                for (const auto& column : columns)
+                    if (column.empty() || !names.insert(column).second)
+                        return RowMatch::MalformedValue;
                 continue;
             }
             if (line.starts_with("__total__|")) {

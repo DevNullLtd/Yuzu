@@ -2291,6 +2291,7 @@ void AgentServiceImpl::record_send_time(const std::string& command_id) {
 
 void AgentServiceImpl::erase_send_time_locked(
     std::unordered_map<std::string, std::chrono::steady_clock::time_point>::iterator it) {
+    cmd_first_seen_.erase(it->first);
     cmd_send_times_.erase(it);
     publish_send_times_gauge_locked();
 }
@@ -3150,10 +3151,10 @@ void AgentServiceImpl::publish_output_rows(const std::string& command_id, const 
     std::optional<std::chrono::milliseconds> elapsed;
     {
         std::lock_guard lock(cmd_times_mu_);
-        if (cmd_first_seen_.insert(command_id).second) {
-            if (const auto it = cmd_send_times_.find(command_id); it != cmd_send_times_.end())
-                elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - it->second);
+        if (const auto it = cmd_send_times_.find(command_id);
+            it != cmd_send_times_.end() && cmd_first_seen_.insert(command_id).second) {
+            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - it->second);
         }
     }
     if (elapsed)

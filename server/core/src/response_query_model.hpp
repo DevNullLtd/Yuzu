@@ -40,6 +40,9 @@
 
 namespace yuzu::server {
 
+/// A warning about this stored Echo row. Absence of a warning cannot prove full coverage.
+[[nodiscard]] bool echo_row_is_partial(const StoredResponse& r) noexcept;
+
 /// One response row for the instruction/command-ID-keyed query surface:
 /// legacy `GET /api/responses/{instruction_id}` mirrors this field set by
 /// convention (not by calling this function -- see file comment), its v1
@@ -47,6 +50,7 @@ namespace yuzu::server {
 /// `query_responses` calls it for both its instruction_id and execution_id
 /// paths. Superset of the legacy REST route's hand-rolled shape
 /// (id/instruction_id/agent_id/timestamp/status/output/error_detail) plus:
+///   - `echo_partial` -- the stored Echo warning displayed by the dashboard.
 ///   - `execution_id` -- the dispatch-correlation field `query_responses`
 ///     has always emitted (unchanged by this PR);
 ///   - `plugin` / `received_at_ms` -- genuinely useful, non-sensitive
@@ -66,13 +70,7 @@ namespace yuzu::server {
 /// here, `AggregationResult` carries nothing else.
 [[nodiscard]] nlohmann::json response_aggregate_row_json(const AggregationResult& r);
 
-/// CSV header row for the v1 export surface (`GET
-/// /api/v1/responses/{instruction_id}/export?format=csv`). Unlike the
-/// legacy export's 7-column CSV (which this PR does not touch), the v1 CSV
-/// export carries the SAME field set as `response_query_row_json` -- this
-/// is a brand-new endpoint with no positional-column consumer to keep
-/// compatible, so there is no reason to ship a narrower CSV next to the
-/// richer JSON shape on the same route.
+/// Preserve the ten positional CSV fields. JSON also carries the Echo warning.
 inline constexpr std::string_view kResponseExportCsvHeader =
     "id,instruction_id,agent_id,execution_id,status,output,error_detail,timestamp,plugin,"
     "received_at_ms\r\n";

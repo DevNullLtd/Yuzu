@@ -196,7 +196,16 @@ TEST_CASE("GET /api/v1/responses/:id: returns the widened row shape via the shar
 
     StoredResponse r = mk_resp("instr-get-1", "agent-A", 0, "hello", 1735689600);
     r.error_detail = "";
-    r.plugin = "shellexec";
+    const int warning = GENERATE(0, 1, 2, 3);
+    r.plugin = warning == 0 ? "shellexec" : "echo";
+    r.response_frame_repaired = warning <= 1;
+    if (warning == 2) {
+        r.response_attempt_id = "2a71fbae-97e5-4c44-857d-3f9087f9d511";
+        r.output.clear();
+        r.status = 1;
+        r.response_frame_count = 0;
+        r.response_completeness = 2;
+    }
     h.response_store->store(r);
 
     auto res = h.sink.Get("/api/v1/responses/instr-get-1");
@@ -208,11 +217,12 @@ TEST_CASE("GET /api/v1/responses/:id: returns the widened row shape via the shar
     const auto& row = body["data"][0];
     CHECK(row["agent_id"] == "agent-A");
     CHECK(row["instruction_id"] == "instr-get-1");
-    CHECK(row["output"] == "hello");
+    CHECK(row["output"] == r.output);
     CHECK(row.contains("id"));
     CHECK(row.contains("execution_id"));
     CHECK(row.contains("error_detail"));
-    CHECK(row["plugin"] == "shellexec");
+    CHECK(row["plugin"] == r.plugin);
+    CHECK(row.at("echo_partial") == (warning == 1 || warning == 2));
     CHECK(row.contains("received_at_ms"));
 
     bool audited_success = false;

@@ -69,6 +69,12 @@ struct ResultSetMembers : std::vector<std::string> {
     bool truncated{false};
     /// Whole-answer quantifiers need a proven response stream before publishing membership.
     bool quantified{false};
+    // Include decisive non-matches. Retention can remove every frame from a
+    // responding device without incrementing the ingest drop counter.
+    int64_t stored_responders{0};
+    [[nodiscard]] bool missing_responders(int64_t responded) const noexcept {
+        return quantified && stored_responders < responded;
+    }
     /// A maintenance walk exhausted its retries on a single page. No membership may be published.
     bool read_failed{false};
 };
@@ -232,6 +238,7 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
     auto finish_agent = [&] {
         if (agent.empty())
             return;
+        ++members.stored_responders;
         bool definite_true = false;
         bool definite_false = false;
         bool undecidable_full = false;

@@ -933,7 +933,7 @@
             .querySelector('[data-reason]');
           msg = span ? span.textContent : '';
         } catch (e) { msg = ''; }
-        setContext(msg || 'The request was refused. Nothing was sent.', true);
+        setContext(msg || 'Dispatch could not be verified. Check execution history before retrying.', true);
       }
     });
 

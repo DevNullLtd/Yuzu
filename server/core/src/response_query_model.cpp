@@ -1,8 +1,15 @@
 #include "response_query_model.hpp"
 
 #include "data_export.hpp"
+#include "result_set_matcher.hpp"
 
 namespace yuzu::server {
+
+bool echo_row_is_partial(const StoredResponse& r) noexcept {
+    return r.plugin == "echo" &&
+           (r.response_frame_repaired || r.plugin_result_status == rs_matcher::kPluginResultConstrained ||
+            r.response_completeness == 2);
+}
 
 nlohmann::json response_query_row_json(const StoredResponse& r) {
     return nlohmann::json{
@@ -16,6 +23,7 @@ nlohmann::json response_query_row_json(const StoredResponse& r) {
         {"timestamp", r.timestamp},
         {"plugin", r.plugin},
         {"received_at_ms", r.received_at_ms},
+        {"echo_partial", echo_row_is_partial(r)},
     };
 }
 

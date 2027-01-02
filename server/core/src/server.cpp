@@ -18482,7 +18482,8 @@ private:
                         {"result", "materialize_failed"}}).increment();
                     continue;
                 }
-                if (found->quantified && (count_unreadable || dropped > 0)) {
+                if (found->quantified && (count_unreadable || dropped > 0 ||
+                                          found->missing_responders(responded))) {
                     // The tracker counts devices with a dropped frame but does not
                     // identify them here. Publishing their remaining frames could
                     // turn an incomplete answer into evidence of absence.

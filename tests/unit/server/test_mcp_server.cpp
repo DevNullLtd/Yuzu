@@ -30085,7 +30085,8 @@ TEST_CASE("MCP query_responses: rows carry the widened field set (#2146 A2-R2 --
     REQUIRE(store.is_open());
     yuzu::server::StoredResponse r = mk_resp("exec-wide", "instr-wide", "agent-1", 1, "out", 500);
     r.error_detail = "boom";
-    r.plugin = "shellexec";
+    r.plugin = "echo";
+    r.plugin_result_status = 4; // CONSTRAINED
     store.store(r);
 
     McpTestServer ts;
@@ -30113,7 +30114,8 @@ TEST_CASE("MCP query_responses: rows carry the widened field set (#2146 A2-R2 --
         CHECK(row["output"] == "out");
         CHECK(row["error_detail"] == "boom");
         CHECK(row["timestamp"] == 500);
-        CHECK(row["plugin"] == "shellexec");
+        CHECK(row["plugin"] == "echo");
+        CHECK(row.at("echo_partial") == true);
         CHECK(row.contains("received_at_ms"));
     }
 }

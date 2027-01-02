@@ -9477,12 +9477,16 @@ filtered after the fact. The v1 twin of `GET /api/responses/{id}` above, MCP twi
   "data": [
     { "id": 42, "instruction_id": "instr-1", "agent_id": "agent-A", "execution_id": "exec-1",
       "status": 1, "output": "ok", "error_detail": "", "timestamp": 1735689600,
-      "plugin": "shellexec", "received_at_ms": 1735689600123 }
+      "plugin": "shellexec", "received_at_ms": 1735689600123, "echo_partial": false }
   ],
   "pagination": { "total": 1, "start": 0, "page_size": 50 },
   "meta": { "api_version": "v1" }
 }
 ```
+
+The dashboard shows a partial-data warning if any returned row has `echo_partial` set.
+This flag marks an Echo row with repaired output, constrained status or partial coverage.
+A false value cannot establish that all frames arrived.
 
 #### `GET /api/v1/responses/{id}/aggregate`
 
@@ -9522,10 +9526,9 @@ route's own behavior exactly (neither route rejects an unknown `format` with `40
 clamped to `[1,10000]` on both bounds (see the differences above). Does not accept `offset` (see
 above) — rejected with `400`, same non-unique-timestamp-ordering rationale as `GET
 /api/v1/responses/{id}`. Unlike the legacy export's
-narrower 7-column CSV, both formats here carry the same field set as `GET /api/v1/responses/{id}`
+narrower 7-column CSV, the v1 CSV preserves ten columns
 (`id, instruction_id, agent_id, execution_id, status, output, error_detail, timestamp, plugin,
-received_at_ms`) — this is a brand-new endpoint with no positional-column consumer to keep
-compatible. Both formats set `Content-Disposition: attachment`. The JSON format's envelope is the
+received_at_ms`). JSON also carries `echo_partial` as described above. Both formats set `Content-Disposition: attachment`. The JSON format's envelope is the
 standard v1 `{data, pagination, meta}` shape (same as `GET /api/v1/responses/{id}` above) -
 distinct from the legacy export's bespoke `{instruction_id, count, responses}` body. A cut is most
 consequential here since bulk export is this route's whole purpose: see "Detecting a cut export"
@@ -9540,7 +9543,7 @@ described above (inclusive, so de-duplicate on `id`).
   "data": [
     { "id": 42, "instruction_id": "instr-1", "agent_id": "agent-A", "execution_id": "exec-1",
       "status": 0, "output": "ok", "error_detail": "", "timestamp": 1735689600,
-      "plugin": "shellexec", "received_at_ms": 1735689600123 }
+      "plugin": "shellexec", "received_at_ms": 1735689600123, "echo_partial": false }
   ],
   "pagination": { "total": 1, "start": 0, "page_size": 50 },
   "meta": { "api_version": "v1" }

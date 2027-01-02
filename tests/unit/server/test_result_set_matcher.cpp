@@ -1536,6 +1536,12 @@ TEST_CASE("Quantified matcher preserves unknown until the selection boundary",
     const auto neg = make("none", {{"not",name}});
     CHECK(ParsedMatcher(neg).evaluate(kOk, "[{}]") == RowMatch::MissingValue);
     CHECK(response_matches(none, kOk, "__schema__|name\n__total__|0"));
+    for (const auto& ambiguous : {"__schema__|name|name\n|alpha\n__total__|1",
+                                  "__schema__|name|name\nbeta|alpha\n__total__|1",
+                                  "__schema__|name|\nalpha|beta\n__total__|1"}) {
+        CHECK(ParsedMatcher(any).evaluate(kOk, ambiguous) == RowMatch::MalformedValue);
+        CHECK(ParsedMatcher(none).evaluate(kOk, ambiguous) == RowMatch::MalformedValue);
+    }
     CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\n") == RowMatch::CoverageUnproven);
     CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\nx\n__total__|0") == RowMatch::MalformedValue);
     CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\n__total__|0\nextra") == RowMatch::MalformedValue);

@@ -39,6 +39,7 @@
 #include "response_templates_engine.hpp"
 #include "visualization_engine.hpp"
 #include "result_parsing.hpp"
+#include "response_query_model.hpp"
 #include "result_set_matcher.hpp" // result_schema_has_row_discriminator
 #include "tag_store.hpp"
 #include "web_utils.hpp"
@@ -3618,11 +3619,7 @@ std::string DashboardRoutes::render_results(
     // OOB: summary with group-creation affordance
     html += "<div id=\"result-summary\" hx-swap-oob=\"true\">";
     // Inspect only returned rows inside the operator's scope, including terminal-only rows.
-    if (std::ranges::any_of(responses, [](const StoredResponse& r) {
-            return r.plugin == "echo" && (r.response_frame_repaired ||
-                r.plugin_result_status == rs_matcher::kPluginResultConstrained ||
-                r.response_completeness == 2);
-        }))
+    if (std::ranges::any_of(responses, echo_row_is_partial))
         html += "<span class=\"result-degrade-banner\">The stored Echo results include partial data.</span>";
     if (store_degraded) {
         html += "<span class=\"result-degrade-banner\">store degraded — count unavailable</span>";
