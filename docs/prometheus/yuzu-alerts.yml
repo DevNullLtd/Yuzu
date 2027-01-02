@@ -5650,6 +5650,19 @@ groups:
         annotations:
           summary: "Yuzu PostgreSQL pool acquire p99 > 200ms"
 
+      - alert: YuzuResultSetOrderingRefused
+        expr: |
+          sum by (job) (increase(yuzu_server_result_set_ordering_refused_total[15m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Yuzu server job {{ $labels.job }} repeatedly refused inventory parent verification"
+          description: >-
+            Check result_set.create failures with reason=ordering_unavailable and the server
+            log for the cause. Verify the parent membership and PostgreSQL collation.
+            Rebuild affected indexes before refreshing the version and retry only after
+            repair. See PostgreSQL collation version in docs/user-manual/server-admin.md.
+
       - alert: YuzuPgCollationVersionMismatch
         # Checked at server start and then repeated (pg_collation_recheck.hpp): hourly once a
         # readable Ok or NotApplicable stands, every minute while a Mismatch stands, no check

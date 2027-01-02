@@ -1834,6 +1834,10 @@ public:
             metrics_.counter("yuzu_mcp_tool_args_too_large_total",
                              {{"tool", std::string(tool)}, {"reason", "arg_too_large"}});
         }
+        metrics_.describe("yuzu_server_result_set_ordering_refused_total",
+                          "Inventory queries refused because parent ordering or membership "
+                          "could not be verified", "counter");
+        metrics_.counter("yuzu_server_result_set_ordering_refused_total");
         // #2500 REST targeting refusals. Deliberately NOT the MCP counter above:
         // these are different surfaces with different gates, and folding them into
         // one series would make `yuzu_mcp_*` count calls that never touched MCP.

@@ -57,7 +57,7 @@ for retry.
 ```sql
 CREATE TABLE result_sets (
   id              TEXT PRIMARY KEY,        -- "rs_<ulid>", monotonic, lexically sortable
-  name            TEXT,                    -- nullable; operator-supplied alias (unique per owner)
+  name            TEXT,                    -- nullable; owner-scoped alias, may repeat
   owner_principal TEXT NOT NULL,           -- session principal; result sets are per-operator
   created_at      INTEGER NOT NULL,        -- epoch seconds
   ttl_at          INTEGER NOT NULL,        -- epoch seconds; row is GC'd when CURRENT_TIMESTAMP > ttl_at AND pinned=0
@@ -82,6 +82,10 @@ CREATE INDEX idx_result_set_members_dev ON result_set_members(device_id);
 ```
 
 The schema deliberately mirrors `audit_store` retention discipline: lineage edges and source payloads are immutable once written; `ttl_at` extension is the only post-write mutation. This makes the table a forensic record of the operator's reasoning chain — a `SELECT` walking `parent_id` reconstructs every narrowing step end to end, even after the underlying device state has moved on. Three documented exceptions to "immutable": ADR-0036 (`docs/adr/0036-result-set-store-postgres-migration.md`) lets `mark_failed` merge a failure reason into `source_payload` on a permanent-failure transition; the json-dump-depth-guard fix additionally lets that same `mark_failed` call DISCARD (not merge into) a `source_payload` that nests past `kMcpMaxJsonDepth`, replacing it with a small fixed placeholder so the row can still transition to `failed` without ever re-dumping the poisoned original; and #4493's `heal_poisoned_payload` is a THIRD, status-agnostic exception for a `materialized` or `failed` row `mark_failed`'s `status = 'pending'` gate cannot reach - it discards a poisoned payload the same way, but never transitions `status` (a materialized row's members stay real and scope-walkable regardless of its provenance blob), and is invoked from REST `/re-eval` and MCP `reevaluate_result_set` on read, not from a write path. This is a narrow, closed set - a future consumer of `source_payload` that parses it without its own depth check is NOT protected by any of the three and can still reopen the #2437 SIGSEGV class.
+
+An owner may reuse a name. Alias lookup selects the owner's most recent matching
+`created_at`. If several sets share that second, there is no tie-breaker.
+Use the canonical ID to select a particular set.
 
 ### 3.2 `source_payload` JSON shapes
 
@@ -124,10 +128,10 @@ All shapes carry enough information to **re-evaluate the query against the curre
 | Lifecycle stage | TTL behaviour |
 |---|---|
 | Default creation | `ttl_at = now + 3600` (1 hour) — enough for an active operator session, short enough that abandoned sets do not accumulate |
-| Pin | `pinned = 1`, `ttl_at = INT64_MAX`. Audit row written. Pin is reversible — unpinning restores `ttl_at = max(now + 3600, original_ttl_at)` |
+| Pin | `pinned = 1`, `ttl_at = INT64_MAX`. Audit row written. Pin is reversible — unpinning sets `ttl_at = now + 3600` |
 | Use as input scope | Touching a set as the scope of a new query or action extends `ttl_at` to `max(ttl_at, now + 3600)` so an operator working a chain does not lose the head of the chain mid-investigation |
 | Pin storm guard | Per-operator cap of 50 pinned result sets; further pins return `409 PIN_LIMIT`. Operator must unpin or delete before pinning more |
-| GC | Background sweep every 5 minutes deletes rows where `ttl_at < now AND pinned = 0`. Cascades via `ON DELETE CASCADE` to `result_set_members`. Audit row written summarising count of GC'd sets. Post-ADR-0036: one replica sweeps per pass (Postgres advisory lock); a retention-clock anomaly (unusable prior reading, big step, would-wipe) declines the pass once per distinct anomaly fact-set (routed-concern "Clock-guarded retention"); every accepted pass is capped (5,000 deletes) |
+| GC | Background sweep every 5 minutes deletes rows where `ttl_at < now AND pinned = 0`. Cascades via `ON DELETE CASCADE` to `result_set_members`. When the sweep deletes sets, the server logs the count and increments `yuzu_result_set_gc_total` by that count. Post-ADR-0036: one replica sweeps per pass (Postgres advisory lock); a retention-clock anomaly (unusable prior reading, big step, would-wipe) declines the pass once per distinct anomaly fact-set (routed-concern "Clock-guarded retention"); every accepted pass is capped (5,000 deletes) |
 
 Hard maximum cap: **10,000 result sets per operator** (enforced at create time, returns `429 RESULT_SET_QUOTA`). Prevents a runaway script from filling the table.
 
@@ -379,16 +383,16 @@ The chip dropdown lists the operator's active result sets plus the standard scop
 
 ## 9. Audit and observability
 
-Every state transition writes an `AuditEvent` per `docs/observability-conventions.md`. Action codes:
+Operator audit events follow `docs/observability-conventions.md`. The expiry sweep
+logs and counts deletions without emitting an aggregate audit event.
 
 | Action | Result | Notes |
 |---|---|---|
-| `result_set.create` | `success` / `failure` / `denied` | Includes source_kind (plus `execution_id` and the dispatched-agent count on the async producers); parent_id and device_count are not yet recorded (#4088). `denied` when a supplied `parent_id` names no parent set (#2500), with `detail=reason=parent_id_type\|parent_id_empty`, or when it exceeds 64 bytes (#4734), with `detail=reason=parent_id_too_long[ source_kind=<src_kind>]` -- audited on all five create surfaces but, unlike the shape-check refusal just named, never counted on `yuzu_server_dispatch_target_rejected_total`; also `denied` on `{id}/re-eval` when the original's live parent is gone but its persisted `scope_input_id` shows it was narrowed at creation (#4306), with `detail=reason=parent_gone source_kind=<orig source_kind> scope_input_id=<stale value>`, target_id=`<original id>` (`scope_input_id` added in the #4306 governance follow-up, run through `audit_token()`/`log_token` neutralisation like every other caller-influenced audit-detail token in this file, so the erased target is still forensically identifiable after the originating row TTL-expires when it is a canonical `rs_` id; when it is an ALIAS rather than a canonical id, the recorded string is only the caller's typed reference at creation time -- `resolve_alias`'s newest-wins lookup means the same alias may since be re-bound to a different set, so it must never be re-resolved later to mean "the erased target," only read as "what the caller typed"). `failure` on the inventory-query producer (#4496, extended by the #4496 follow-up) with `detail=reason=store_degraded\|query_truncated\|poison_excluded\|parse_error_excluded source_kind=inventory_query` |
+| `result_set.create` | `success` / `failure` / `denied` | Includes source_kind (plus `execution_id` and the dispatched-agent count on the async producers); parent_id and device_count are not yet recorded (#4088). `denied` when a supplied `parent_id` names no parent set (#2500), with `detail=reason=parent_id_type\|parent_id_empty`, or when it exceeds 64 bytes (#4734), with `detail=reason=parent_id_too_long[ source_kind=<src_kind>]` -- audited on all five create surfaces but, unlike the shape-check refusal just named, never counted on `yuzu_server_dispatch_target_rejected_total`; also `denied` on `{id}/re-eval` when the original's live parent is gone but its persisted `scope_input_id` shows it was narrowed at creation (#4306), with `detail=reason=parent_gone source_kind=<orig source_kind> scope_input_id=<stale value>`, target_id=`<original id>` (`scope_input_id` added in the #4306 governance follow-up, run through `audit_token()`/`log_token` neutralisation like every other caller-influenced audit-detail token in this file, so the erased target is still forensically identifiable after the originating row TTL-expires when it is a canonical `rs_` id; when it is an ALIAS rather than a canonical id, the recorded string is only the caller's typed reference at creation time -- `resolve_alias`'s newest-wins lookup means the same alias may since be re-bound to a different set, so it must never be re-resolved later to mean "the erased target," only read as "what the caller typed"). `failure` on the inventory-query producer (#4496, extended by the #4496 follow-up) with `detail=reason=store_degraded\|ordering_unavailable\|query_truncated\|poison_excluded\|parse_error_excluded source_kind=inventory_query`. Ordering refusals append `cause=<cause>`. Truncation appends `cap=row_cap` or `cap=byte_cap`. |
 | `result_set.live_reeval` | `success` / `failure` | Design only: no shipped handler writes this verb (`re-eval` writes `result_set.create`). Would include original_id, new_id, device_count_delta |
 | `result_set.heal` | `success` / `failure` | #4493: written by REST `/re-eval` and MCP `reevaluate_result_set` when the stored `source_payload` is found nested past `kMcpMaxJsonDepth`. `success` = `heal_poisoned_payload` discarded the poisoned payload; `failure` = the caller's own depth check found poison but `heal_poisoned_payload`'s return was `false` - a genuine write failure (row unchanged, still poisoned), a benign race where a concurrent caller already healed the row first (row unchanged, already healthy), or the row was deleted between heal's own SELECT and UPDATE (#4540: a concurrent `delete_set` or the TTL GC sweep, neither holding a shared lock) and no longer exists at all - the three are not currently distinguished (#4524). Not written on a row already healthy at the caller's own check (heal is a no-op there, nothing to audit). |
 | `result_set.pin` / `result_set.unpin` | `success` | |
 | `result_set.delete` | `success` | Pinned sets require explicit unpin first; `delete` of an unpinned set is single-action |
-| `result_set.gc_sweep` | `success` | Aggregate row, written once per sweep with the count |
 | `instruction.scope_resolution_failed` | `failure` | When invocation-time resolve fails (set absent, expired, or not owned). `detail` = `INSTRUCTION_SCOPE_RESOLUTION_FAILED command=<command_id> ref=<result-set id-or-alias> reason=...`; `target_id` = the ref. The `command_id` is the per-dispatch correlation id (joins to the execution/response records). Also increments `yuzu_scope_resolution_failed_total`. |
 
 Prometheus metrics:
@@ -399,6 +403,7 @@ Prometheus metrics:
 | `yuzu_result_sets_alive` | gauge | `pinned` |
 | `yuzu_result_set_resolve_seconds` | histogram | `cardinality_bucket` (1, 10, 100, 1k, 10k, 100k+) |
 | `yuzu_result_set_gc_total` | counter | |
+| `yuzu_server_result_set_ordering_refused_total` | counter | none |
 | `yuzu_result_set_quota_rejected` | counter | |
 
 Enforcement of the per-operator 10,000 cap and the per-operator pin cap fires `result_set_quota_rejected` so SREs can see runaway scripts before they wedge the table.

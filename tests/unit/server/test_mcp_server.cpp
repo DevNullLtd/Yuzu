@@ -54294,6 +54294,139 @@ TEST_CASE("MCP create_result_set_from_echo_query: a post-dispatch DbError from c
             PGRES_COMMAND_OK);
 }
 
+TEST_CASE("MCP result-set creation audits a parent lost at child insert",
+          "[pg][mcp][integration][result-sets][inventory][pagination]") {
+    yuzu::test::ResultSetStorePg store;
+    yuzu::server::InventoryStore inventory{store.pool()};
+    REQUIRE(inventory.is_open());
+    CreateRequest cr;
+    cr.owner_principal = "test-user";
+    cr.name = "parent";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    const auto row = store->create_materialized(cr, {"device"});
+    REQUIRE(row);
+    const auto& parent = row->id;
+    yuzu::test::delete_parent_before_child_insert(store.dsn());
+
+    using Mode = yuzu::test::ChildCreation;
+    const auto mode = GENERATE(Mode::InventoryProducer, Mode::DirectManual, Mode::DirectInventory);
+    CAPTURE(mode);
+    nlohmann::json request{{"name", "child"}, {"parent_id", parent}};
+    if (mode == Mode::InventoryProducer) {
+        inventory.upsert("device", "custom", R"({"field1":"match"})", 1);
+        request["conditions"] = nlohmann::json::parse(
+            R"([{"plugin":"custom","field":"field1","op":"exists","value":""}])");
+    } else {
+        request["source_kind"] = mode == Mode::DirectManual ? "manual_curate" : "inventory_query";
+    }
+    McpTestServer ts;
+    ts.result_set_store_for_test = store.get();
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const auto tool = mode == Mode::InventoryProducer ? "create_result_set_from_inventory_query"
+                                                      : "create_result_set";
+    const auto body = mcp_tool_call(ts, tool, request.dump());
+    REQUIRE(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+    REQUIRE(mcp_audits(ts, "result_set.access|denied") == 1);
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i) {
+        if (ts.audit_log[i] == "result_set.access|denied") {
+            CHECK(ts.audit_target_ids.at(i) == parent);
+            CHECK(ts.audit_details.at(i).starts_with("not found or not owned correlation_id="));
+        }
+    }
+    yuzu::test::check_child_insert_rollback(store.dsn(), parent);
+}
+
+TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation leaves no child",
+          "[pg][mcp][integration][result-sets][pagination]") {
+    yuzu::test::ResultSetStorePg store;
+    yuzu::server::InventoryStore inventory{store.pool()};
+    REQUIRE(inventory.is_open());
+    CreateRequest cr;
+    cr.owner_principal = "test-user";
+    cr.name = "paged-parent";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto parent = store->create_materialized(cr, yuzu::test::seed_paged_inventory(store.dsn()));
+    REQUIRE(parent.has_value());
+    using Fault = yuzu::test::ParentReadFault;
+    const auto fault =
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
+                 Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
+    CAPTURE(fault);
+    std::string cause;
+    if (fault == Fault::MissingPayload)
+        yuzu::test::lose_inventory_payload(store.dsn());
+    else if (fault == Fault::Vanished)
+        yuzu::test::hide_parent_in_paging_snapshot(store.dsn());
+    else if (fault == Fault::CatalogPermission)
+        yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
+    else if (fault == Fault::SilentOmission) {
+        yuzu::test::hide_indexed_parent_members(store.dsn());
+        cause = "coverage_mismatch";
+    } else if (fault == Fault::StaleOrdering) {
+        const auto reason = yuzu::test::seed_stale_result_set_collation(store.dsn());
+        cause = reason == "version mismatch" ? "version_mismatch" : "version_unavailable";
+    } else
+        yuzu::test::fail_on_second_result_page(store.dsn());
+
+    yuzu::MetricsRegistry metrics;
+    McpTestServer ts;
+    ts.metrics_for_test = &metrics;
+    ts.result_set_store_for_test = store.get();
+    ts.inventory_store_for_test = &inventory;
+    if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
+        ts.audit_throw_action_result_ = "result_set.create|failure";
+    ts.start();
+    auto request = nlohmann::json::parse(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"create_result_set_from_inventory_query","arguments":{"name":"child","conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]}}})");
+    request["params"]["arguments"]["parent_id"] = parent->id;
+    auto res = ts.call(request.dump());
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["code"] == (fault == Fault::Vanished ? kInvalidParams : kInternalError));
+    CHECK(metrics.counter("yuzu_server_result_set_ordering_refused_total").value() ==
+          (cause.empty() ? 0.0 : 1.0));
+    if (fault == Fault::Vanished) {
+        CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+        const auto denials = mcp_audit_details(ts, "result_set.access|denied");
+        REQUIRE(denials.size() == 1);
+        CHECK(denials.front().starts_with("not found or not owned correlation_id="));
+    } else if (fault == Fault::MissingPayload) {
+        CHECK(body["error"]["message"] == "inventory store degraded");
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(body["error"]["data"].at("audit_persisted") == false);
+    } else if (fault == Fault::CatalogPermission) {
+        CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
+        const auto& detail = body["error"]["data"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("audit_persisted") == false);
+        CHECK(detail.at("remediation") ==
+              "restore catalog privileges for the Yuzu PostgreSQL role");
+    } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
+        CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
+              std::string::npos);
+        const auto& detail = body["error"]["data"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "check database collation and parent membership, then retry only after repair");
+        const auto expected = "reason=ordering_unavailable source_kind=inventory_query cause=" + cause;
+        CHECK(mcp_audit_details(ts, "result_set.create|failure") ==
+              std::vector<std::string>{expected});
+    } else {
+        CHECK(body["error"]["message"].get<std::string>().find("parent set's members") !=
+              std::string::npos);
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(mcp_audit_details(ts, "result_set.create|failure") ==
+              std::vector<std::string>{"reason=store_degraded source_kind=inventory_query"});
+    }
+    auto count = store->count_for_owner_checked("test-user");
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
 TEST_CASE("MCP create_result_set_from_inventory_query: a degraded members-table read on the "
           "parent-narrowing loop refuses rather than materialising an unnarrowed result set "
           "(#4306 finding 3)",
@@ -54456,6 +54589,71 @@ TEST_CASE("MCP get_result_set_members: a degraded members-table read refuses "
 
     REQUIRE(pg::exec_params(locker.get(), "ROLLBACK", std::vector<std::string>{}).status() ==
             PGRES_COMMAND_OK);
+}
+
+TEST_CASE("MCP get_result_set_members: deletion after ownership validation returns not found "
+          "instead of a successful empty page",
+          "[pg][mcp][integration][result-sets][security][members][pagination]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    CreateRequest cr;
+    cr.owner_principal = "test-user";
+    cr.name = "deleted-before-page";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto seeded = rs_bundle.get()->create_materialized(cr, {"dev-01"});
+    REQUIRE(seeded.has_value());
+
+    std::atomic<bool> deleted{false};
+    McpTestServer ts;
+    ts.result_set_store_for_test = rs_bundle.get();
+    // The fleet gate runs between rs_load_owned and members_checked.
+    ts.fleet_read_fn_for_test = [&](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        deleted.store(rs_bundle.get()->delete_set(seeded->id).has_value());
+        return {.admitted = true, .scope = std::nullopt};
+    };
+    ts.start();
+    const std::string request =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_result_set_members","arguments":{"id":")" +
+        seeded->id + R"("}}})";
+    auto res = ts.call(request);
+    REQUIRE(res);
+    REQUIRE(deleted.load());
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body.contains("result"));
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_NOT_FOUND") !=
+          std::string::npos);
+    const auto& data = body.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    CHECK(data.at("retry_after_ms").is_null());
+
+    const auto token = "correlation_id=" + data.at("correlation_id").get<std::string>();
+    CHECK(std::count_if(ts.audit_details.begin(), ts.audit_details.end(),
+                        [&](const auto& detail) { return detail.ends_with(token); }) == 2);
+
+    // An initially missing set must return the same public failure shape.
+    auto again = ts.call(request);
+    REQUIRE(again);
+    const auto missing = nlohmann::json::parse(again->body).at("error");
+    CHECK(missing.at("code") == body.at("error").at("code"));
+    CHECK(missing.at("message") == body.at("error").at("message"));
+    CHECK_FALSE(missing.at("data").at("correlation_id").get<std::string>().empty());
+    CHECK(missing.at("data").at("retry_after_ms").is_null());
+
+    // Caller text cannot supply a second audit field, even when the access sink fails.
+    ts.audit_throw_action_result_ = "result_set.access|denied";
+    auto invalid = nlohmann::json::parse(request);
+    invalid["params"]["arguments"]["id"] = "rs_bad correlation_id=fake";
+    auto refused = ts.call(invalid.dump());
+    REQUIRE(refused);
+    const auto err = nlohmann::json::parse(refused->body).at("error");
+    CHECK(err.at("message") == missing.at("message"));
+    CHECK_FALSE(err.at("data").at("audit_persisted").get<bool>());
+    for (const auto& detail : ts.audit_details)
+        CHECK(detail.find(" correlation_id=fake") == std::string::npos);
 }
 
 TEST_CASE("MCP get_result_set_members: the caller's CURRENT fleet-read scope reaches the SQL "
@@ -77461,6 +77659,14 @@ TEST_CASE("MCP create_result_set_from_inventory_query: the served schema takes a
     std::map<std::string, std::string> schemas;
     for (const auto& row : input_schemas_for_test())
         schemas.emplace(row.name, row.schema_json);
+    const auto props = nlohmann::json::parse(schemas.at("create_result_set_from_inventory_query"))
+                           .at("properties");
+    const auto& conditions = props.at("conditions");
+    CHECK(conditions.at("maxItems") == yuzu::server::kMaxInventoryConditions);
+    for (const auto* key : {"name", "combine", "conditions"})
+        CHECK_FALSE(props.at(key).at("description").empty());
+    for (const auto* key : {"plugin", "field"})
+        CHECK_FALSE(conditions.at("items").at("properties").at(key).at("description").empty());
     auto c = compile_input_schema(schemas.at("create_result_set_from_inventory_query"));
     REQUIRE(c);
     const auto with = [](const nlohmann::json& value) {

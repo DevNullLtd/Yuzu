@@ -21,6 +21,8 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
+#include "test_result_set_store_pg_helper.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -256,6 +258,27 @@ TEST_CASE("build_members_page_sql: the visibility predicate precedes the keyset 
         CHECK(b.sql.find("AND 1=0") < b.sql.find("ORDER BY"));
         CHECK(b.sql.find("ANY(") == std::string::npos);
     }
+}
+
+TEST_CASE("ResultSetStore: member pages distinguish a missing set from an empty visible page",
+          "[pg][result_set][members][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    auto rs = store.create_materialized(req("alice", "page-existence"), {"dev-a"});
+    REQUIRE(rs.has_value());
+    auto last = store.members_checked(rs->id, "dev-a", 1);
+    REQUIRE(last.has_value());
+    CHECK(last->device_ids.empty());
+    CHECK(last->next_cursor.empty());
+    REQUIRE(store.delete_set(rs->id).has_value());
+    auto gone = store.members_checked(rs->id, "dev-a", 1);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error() == ResultSetError::NotFound);
+    auto hidden = store.members_checked(rs->id, "", 1, authz::deny_all());
+    REQUIRE_FALSE(hidden.has_value());
+    CHECK(hidden.error() == ResultSetError::NotFound);
 }
 
 TEST_CASE("ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids "
@@ -1349,6 +1372,300 @@ TEST_CASE("ResultSetStore: lineage terminates on a parent_id cycle", "[pg][resul
     auto chain = store.lineage(a->id, "alice"); // must not spin forever
     CHECK(chain.size() <= static_cast<size_t>(ResultSetStore::kLineageDepthCap));
     CHECK(chain.size() >= 1);
+}
+
+TEST_CASE("ResultSetStore: inventory parent access is rechecked in the paging snapshot",
+          "[pg][result_set][pagination][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ResultSetStore store(pool);
+    auto parent = store.create_materialized(req("alice"), {"device"});
+    REQUIRE(parent);
+    const auto& id = parent->id;
+    const auto check_refusal = [&](const std::string& owner, ResultSetError reason) {
+        for (const auto& filter : {std::unordered_set<std::string>{"device"},
+                                   std::unordered_set<std::string>{}}) {
+            const auto result = store.matching_parent_members(id, owner, filter);
+            REQUIRE_FALSE(result);
+            CHECK(result.error() == reason);
+            CHECK(pool.in_use() == 0);
+        }
+    };
+    SECTION("an earlier successful owner lookup cannot authorize a deleted parent") {
+        REQUIRE(store.delete_set(id));
+        check_refusal("alice", ResultSetError::NotFound);
+    }
+    SECTION("a foreign owner and a change of owner both hide the parent") {
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET owner_principal='bob'");
+        check_refusal("alice", ResultSetError::NotFound);
+        const auto result = store.matching_parent_members(id, "bob", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("expiry is enforced before the next GC pass, except for a pinned parent") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2");
+        check_refusal("alice", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET pinned=true");
+        const auto result = store.matching_parent_members(id, "alice", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("only the owner can distinguish pending from failed and neither permits paging") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='pending'");
+        check_refusal("alice", ResultSetError::NotReady);
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='failed'");
+        check_refusal("alice", ResultSetError::Failed);
+        check_refusal("bob", ResultSetError::NotFound);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET status='unknown'");
+        check_refusal("alice", ResultSetError::DbError);
+    }
+    SECTION("deletion after the snapshot fails the child insert as a missing parent") {
+        auto matches = store.matching_parent_members(id, "alice", {"device"});
+        REQUIRE(matches);
+        REQUIRE(store.delete_set(id));
+        auto child_request = req("alice", "child", id);
+        child_request.source_kind = GENERATE(std::string(source_kind::kInventoryQuery),
+                                             std::string(source_kind::kManualCurate));
+        CAPTURE(child_request.source_kind);
+        auto child = store.create_materialized(child_request, *matches);
+        REQUIRE_FALSE(child);
+        CHECK(child.error() == ResultSetError::NotFound);
+        CHECK(store.count_for_owner_checked("alice").value() == 0);
+    }
+}
+
+TEST_CASE("ResultSetStore: parent verification caps statement time only inside the snapshot",
+          "[pg][result_set][pagination]") {
+    const int operator_ms = GENERATE(0, 60000, 1500);
+    CAPTURE(operator_ms);
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ResultSetStore store(pool);
+    const auto parent = store.create_materialized(req("alice"), {"device"});
+    REQUIRE(parent);
+
+    int backend = 0;
+    std::string original;
+    {
+        auto lease = pool.try_acquire_for(std::chrono::seconds(1));
+        REQUIRE(lease);
+        backend = PQbackendPID(lease.get());
+        const auto configured = pg::exec_params(
+            lease.get(), "SELECT pg_catalog.set_config('statement_timeout', $1, false)",
+            std::vector<std::string>{std::to_string(operator_ms)});
+        REQUIRE(configured.status() == PGRES_TUPLES_OK);
+        original = PQgetvalue(configured.get(), 0, 0);
+    }
+
+    SECTION("the indexed page and the independent check both see the tighter bound") {
+        // Observe the actual deadline in milliseconds on each read without racing a timer.
+        exec_sql(db.dsn(), std::format(R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT * FROM result_set_store.source_members
+            WHERE (SELECT setting::integer FROM pg_catalog.pg_settings
+                   WHERE name = 'statement_timeout') = {}
+        )sql", operator_ms == 1500 ? 1500 : 30000));
+        const auto result = store.matching_parent_members(parent->id, "alice", {"device"});
+        REQUIRE(result);
+        CHECK(*result == std::vector<std::string>{"device"});
+    }
+    SECTION("a failed verification rolls back the transaction-local deadline") {
+        yuzu::test::fail_on_second_result_page(db.dsn());
+        const auto result = store.matching_parent_members(parent->id, "alice", {"device"});
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == ResultSetError::DbError);
+    }
+
+    auto lease = pool.try_acquire_for(std::chrono::seconds(1));
+    REQUIRE(lease);
+    CHECK(PQbackendPID(lease.get()) == backend);
+    CHECK(PQtransactionStatus(lease.get()) == PQTRANS_IDLE);
+    PgResult restored{PQexec(lease.get(), "SHOW statement_timeout")};
+    REQUIRE(restored.status() == PGRES_TUPLES_OK);
+    CHECK(original == PQgetvalue(restored.get(), 0, 0));
+}
+
+TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
+          "[pg][result_set][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2, .lock_timeout_ms = 150}};
+    ResultSetStore store(pool);
+    std::vector<std::string> parent_ids, expected;
+    std::unordered_set<std::string> candidates{"outside-parent"};
+    for (int i = 0; i < 4500; ++i) {
+        auto id = std::format("device-{:04}", i);
+        parent_ids.push_back(id);
+        if (i % 2 == 0) {
+            expected.push_back(id);
+            candidates.insert(id);
+        }
+    }
+    auto parent = store.create_materialized(req("alice"), parent_ids);
+    REQUIRE(parent.has_value());
+    // Each section uses its disposable database. The view observes the actual production
+    // connection, without sleeps, thread scheduling or a test hook in the paging loop.
+    SECTION("read every page using repeatable read") {
+        exec_sql(db.dsn(),
+                 "ALTER TABLE result_set_store.result_set_members RENAME TO source_members");
+        exec_sql(db.dsn(), "CREATE VIEW result_set_store.result_set_members AS "
+                           "SELECT * FROM result_set_store.source_members "
+                           "WHERE current_setting('transaction_isolation') = 'repeatable read' "
+                           "AND current_setting('transaction_read_only') = 'on'");
+        auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE(intersection.has_value());
+        CHECK(*intersection == expected);
+    }
+    SECTION("a silently shortened continuation is detected even when the header count looks right") {
+        // The view simulates a stale index missing one candidate only in the keyset
+        // query. The independent bytewise read sees the actual membership.
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT * FROM result_set_store.source_members
+            WHERE device_id <> 'device-4200' OR position('device_id >' in current_query()) = 0
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
+    }
+    SECTION("a false empty page is independently checked") {
+        yuzu::test::hide_indexed_parent_members(db.dsn());
+        const auto intersection = store.matching_parent_members(parent->id, "alice", {"device-0000"});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
+    }
+    SECTION("an empty candidate filter and a genuine miss both succeed") {
+        for (const auto& filter : {std::unordered_set<std::string>{},
+                                   std::unordered_set<std::string>{"outside-parent"}}) {
+            const auto intersection = store.matching_parent_members(parent->id, "alice", filter);
+            REQUIRE(intersection);
+            CHECK(intersection->empty());
+        }
+    }
+    SECTION("a different candidate at the same cardinality is not a valid intersection") {
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT result_set_id, CASE WHEN device_id = 'device-4200'
+                     AND position('ORDER BY device_id' in current_query()) > 0
+                THEN 'outside-parent' ELSE device_id END AS device_id
+            FROM result_set_store.source_members
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
+    }
+    SECTION("a repeated ID cannot hide a missing device") {
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT result_set_id, CASE WHEN device_id = 'device-4200'
+                THEN 'device-4202' ELSE device_id END AS device_id
+            FROM result_set_store.source_members
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
+    }
+    SECTION("a coverage statement failure discards every indexed match") {
+        // A single indexed page succeeds. The second statement is the independent check.
+        yuzu::test::fail_on_second_result_page(db.dsn());
+        const auto intersection = store.matching_parent_members(parent->id, "alice", {"device-0000"});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::DbError);
+    }
+    SECTION("bytewise coverage compares only candidates belonging to this parent") {
+        const std::vector<std::string> ids{"NULL", "a,b", "quoted\"id", "path\\id", "x", "X"};
+        auto other = store.create_materialized(req("alice"), ids);
+        REQUIRE(other);
+        std::unordered_set<std::string> selected(ids.begin(), ids.end());
+        selected.insert("device-0000");
+        const auto intersection = store.matching_parent_members(other->id, "alice", std::move(selected));
+        REQUIRE(intersection);
+        CHECK(intersection->size() == ids.size());
+        CHECK(std::unordered_set<std::string>(intersection->begin(), intersection->end()) ==
+              std::unordered_set<std::string>(ids.begin(), ids.end()));
+    }
+    SECTION("a NUL candidate cannot be silently rewritten by the text-array encoder") {
+        const auto intersection =
+            store.matching_parent_members(parent->id, "alice", {std::string("device-0000\0", 12)});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::ParentCoverageMismatch);
+    }
+    SECTION("a recorded collation mismatch or unreadable version refuses the intersection") {
+        const auto expected_reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
+        yuzu::test::LogCapture logs{spdlog::level::warn};
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection.has_value());
+        CHECK(parent_ordering_cause(intersection.error()) ==
+              (expected_reason == "version mismatch" ? "version_mismatch" : "version_unavailable"));
+        logs.stop();
+        CHECK(logs.text().find("parent intersection refused: " + expected_reason) !=
+              std::string::npos);
+    }
+    SECTION("an invalid result-set index holds a database whose collation versions agree") {
+        PgConn admin{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(admin.get()) == CONNECTION_OK);
+        if (PQserverVersion(admin.get()) < 150000)
+            SKIP("database collation version requires PostgreSQL 15 or newer");
+        PgResult versions{
+            PQexec(admin.get(), "SELECT datcollversion = pg_database_collation_actual_version(oid) "
+                                "FROM pg_database WHERE datname=current_database()")};
+        REQUIRE(versions.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(versions.get()) == 1);
+        if (std::string_view(PQgetvalue(versions.get(), 0, 0)) != "t")
+            SKIP("the invalid index hold applies when the recorded and actual versions agree");
+
+        // A unique parent ID index cannot complete on this multi-member parent. PostgreSQL
+        // retains its invalid index stub exclusively in this test's database clone.
+        PgResult create{PQexec(admin.get(),
+                               "CREATE UNIQUE INDEX CONCURRENTLY yuzu_test_invalid "
+                               "ON result_set_store.result_set_members (result_set_id)")};
+        REQUIRE(create.status() == PGRES_FATAL_ERROR);
+        const char* sqlstate = PQresultErrorField(create.get(), PG_DIAG_SQLSTATE);
+        REQUIRE(sqlstate != nullptr);
+        REQUIRE(std::string_view(sqlstate) == "23505");
+        yuzu::test::LogCapture logs{spdlog::level::warn};
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection.has_value());
+        CHECK(intersection.error() == ResultSetError::InvalidParentIndex);
+        CHECK(parent_ordering_cause(intersection.error()) == "invalid_index");
+        logs.stop();
+        CHECK(logs.text().find("parent intersection refused: invalid result-set index") !=
+              std::string::npos);
+    }
+    SECTION("a catalog query error is a store fault and yields no matches") {
+        PgConn locker{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(locker.get()) == CONNECTION_OK);
+        PgResult tx{PQexec(locker.get(), "BEGIN")};
+        REQUIRE(tx.ok());
+        // pg_attribute is local to the disposable clone. A short store lock timeout
+        // exercises the real failed-query path without changing global role grants.
+        PgResult lock{
+            PQexec(locker.get(), "LOCK TABLE pg_catalog.pg_attribute IN ACCESS EXCLUSIVE MODE")};
+        const char* sqlstate = PQresultErrorField(lock.get(), PG_DIAG_SQLSTATE);
+        if (!lock.ok() && sqlstate && std::string_view(sqlstate) == "42501")
+            SKIP("locking the disposable database catalog needs a privileged fixture role");
+        REQUIRE(lock.ok());
+        yuzu::test::LogCapture logs{spdlog::level::err};
+        const auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection.has_value());
+        CHECK(intersection.error() == ResultSetError::DbError);
+        logs.stop();
+        CHECK(logs.text().find("parent intersection collation query failed:") != std::string::npos);
+    }
+    SECTION("a database fault after the first page discards the accumulated matches") {
+        yuzu::test::fail_on_second_result_page(db.dsn());
+        yuzu::test::LogCapture logs{spdlog::level::err};
+        auto intersection = store.matching_parent_members(parent->id, "alice", std::move(candidates));
+        REQUIRE_FALSE(intersection.has_value());
+        CHECK(intersection.error() == ResultSetError::DbError);
+        logs.stop();
+        CHECK(logs.text().find("injected result-set continuation failure") != std::string::npos);
+    }
 }
 
 TEST_CASE("ResultSetStore: members paginate past the page size", "[pg][result_set][pagination]") {
