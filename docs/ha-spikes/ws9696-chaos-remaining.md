@@ -154,9 +154,92 @@ re-registration time.
 with `server_lost_state` flat. The other rounds' breakdowns were not each read; the `server_lost_state` delta
 column is 0 in all nine.
 
+## Rerun with the harness fixed (2026-12-31, #11034)
+
+The sections above report the first runs and are kept as they were measured, and so do "Confounds",
+"What this does and does not show" and "Evidence kept" below. This section reports a rerun of all
+three scenarios after the harness faults that #11034 tracks were fixed. Same images (`s6-57f31114f8`), same
+topology on a recreated rig, 100 agents, `max_connections=300` for every run [observed, not kept in the run
+directories]. The citable rerun runs are `chaos-cooldown-010117`, `chaos-degraded-read-013044` and
+`chaos-back-to-back-023435`. **It does not lift the gate.**
+
+**What changed in the harness [code].** The cooldown watches the counter for 35 s after the rows are back before
+it records a hold. Degraded-read and back-to-back count from the end of one window to the end of the next, so a
+late replay is counted. A full replay that no trial, window or round counted now fails the run. Back-to-back
+fails a round in which the replicas never accept a login again, or in which a replica had exited on its own before a
+restart (that last check was added after the runs below). The faults injected are the same.
+
+**Scripts [measured].** The cooldown and degraded-read runs are commit `fa8e99d8f6` (script hash
+`cb287fe3f452`, `dirty_paths=0`). Under that commit an uncounted replay was printed but did not fail the cooldown
+run; the line read 0. Later commits change pass/fail and reporting only. One further cooldown trial at
+`b214929859` (`chaos-cooldown-023143`, script hash `72f8481ad25d`, nominal gap 5 s) held, with 0 harness failures.
+
+### Cooldown (`chaos-cooldown-010117`)
+
+| Result [measured] | Count |
+|---|---|
+| Trials started, first replay fired | 16, 16 |
+| Second drop at a measured gap under 60 s (33 to 36 s and 50 to 51 s): no second full replay | **8 of 8**, 0 fired |
+| Second drop at a measured gap of 60 or 61 s: a second full replay | **8 of 8** fired |
+| Full replays not counted by any trial | 0 |
+| Harness failures | 0 |
+
+[measured] As in the first run, the gap is timed to when the outcome was seen and falls in clusters, so the
+nominal gaps are not four test points, and binning the fires this way is partly circular [inferred]. The 60 s edge
+is also resolved only to about 2 s (1 s polling, and up to 1 s of jitter before a replay starts [code]). In the
+gateway-1 log of this run the eight second replays start 60.1 to 61.7 s after the first ones [measured].
+
+The `server_lost_state` total across the three gateways went from 0 to 24: 16 first replays and 8 second ones. The
+`notify_loss`, `manual` and `breaker` labels stayed 0.
+
+### Degraded read (`chaos-degraded-read-013044`)
+
+| Result [measured] | Arm A | Arm B |
+|---|---|---|
+| Windows proven degraded | 6 of 6 | 6 of 6 |
+| Windows with a full replay, start of window to end of its 70 s gap | 0 of 6 | **1 of 6** (B2) |
+| Deleted row replayed after the fault was undone | n/a | 6 of 6, in 9 to 26 s |
+
+Failed lookups per window were 55 to 69, lower than in the first run (84 to 93). No full replay went uncounted and
+there were 0 harness failures.
+
+**Arm B did not reproduce the first run's proportion** (5 of 6 by snapshots there). The gateway-1 log for this run
+has one full-replay line, in window B2: the directory did not know 1 of the 2 sessions of a heartbeat batch, and 33
+agents were replayed [measured]. A request holding three or more heartbeats does not meet the rule with one unknown
+session [code], which would explain the other five windows [inferred]; the request size is logged only when a full
+replay starts, and the other things that suppress the trigger were not excluded. So do not read either run's
+proportion as a property of the fault: it depends on something neither run controlled.
+
+### Back-to-back
+
+The first rerun (`chaos-back-to-back-020059`, commit `fa8e99d8f6`) is **not** nine good rounds. In round 45 s, 1, one replica logged
+`Failed to start gRPC server` on restart, shut itself down and stayed down (the rig sets no restart policy) until
+the next round restarted it about six minutes later [measured from its log; that the process exited is inferred].
+The same message is tracked in #5181, there on a first boot. The harness gave up on the login after 240 s, recorded
+295 s as that round's time and reported 0 harness failures. That was a second way for this harness to report a clean
+run that was not one; it is fixed in `e0983b3cfc`.
+
+The second rerun (`chaos-back-to-back-023435`, commit `e0983b3cfc`, script hash `f4dc9aa1687e`,
+`dirty_paths=0`) is the citable one [measured]:
+
+| Gap | Rounds | Rounds with a full replay | Seconds from the first restart until login works again after the second |
+|---|---|---|---|
+| 20 s | 3 | 0 | 30, 31, 31 |
+| 45 s | 3 | 0 | 55, 56, 56 |
+| 75 s | 3 | 0 | 85, 85, 86 |
+
+No full replay went uncounted and there were 0 harness failures. As in the first run, the last column is REST login
+latency, not agent re-registration.
+
+### Evidence
+
+Run directories as above, under the rig's state directory, each with a SHA-256 manifest. One replica's log (server-1, 02:08 to 02:16) and the three
+gateway logs (01:01 to 01:59, so not covering the back-to-back runs) are in `~/.local/share/yuzu/evidence/11034-b2b-hang/` with a `SHA256SUMS`. All of it is on the measuring host
+only, with no retention period set.
+
 ## Harness limits, stated
 
-Found in review and not fixed here; this is a lab harness run by hand, one run at a time.
+Found in review; not fixed unless a bullet says so; this is a lab harness run by hand, one run at a time.
 
 - **No run lock.** Nothing locks the rig state directory; `chaos_begin` undoes any leftover fault, so a second
   run started during the first run's fault window would void it. The output directory is named by time of day
@@ -170,12 +253,13 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   cause. No window here had zero deltas, so none was voided.
 - **"Held" in the cooldown means the rows came back.** Lease renewal could in principle restore rows without a
   replay, and an absent queue-depth metric reads as idle, which would shorten the measured gap.
-- **"Harness failures: 0" is not "every outcome read correctly".** The cooldown reads the counter and then the
-  rows, so a replay landing between the two is recorded as a hold (trial 12), and the degraded-read snapshot is
-  taken when the row is back, before a later full replay. Neither raises a harness failure. A fix would re-read
-  the counter after declaring a hold, and take the degraded-read delta from one window's start to the next.
-  Neither is done here (tracked in #11034), and no run was repeated; the corrections above come from reading the runs' own counter
-  snapshots.
+- **"Harness failures: 0" was not "every outcome read correctly" in the first runs.** The cooldown read the counter
+  and then the rows, so a replay landing between the two was recorded as a hold (trial 12), and the degraded-read
+  snapshot was taken when the row was back, before a later full replay. Neither raised a harness failure; the
+  corrections above come from reading those runs' own counter snapshots. Both are fixed (#11034, see the rerun
+  section). Two limits remain [code]: a replay first seen during the cooldown's 35 s watch is binned by when it
+  was seen. `chaos ch3` was not changed: its inside-cooldown trials read the counter once, 40 s after the second
+  drop, and it does not check the whole run for uncounted full replays.
 - **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
   in between leaves neither.
 
@@ -208,9 +292,8 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   registered again before the next trial, and the run's restore record shows the rows were back each time. It
   stayed valid at `max_connections=100` because its reads happened to succeed then; the starvation that voided
   the earlier degraded-read runs was seen there and not in this run.
-- **HEAD is not any run's script.** The script at the commit that carries this record differs from all three
-  run versions (later commits fix the cooldown void-trial wait, an unbound variable and comments). No run was
-  repeated on it.
+- **HEAD is not any first run's script.** The script has changed since all three first-run versions. The rerun
+  section names the commits its own runs used.
 - **Small counts, one host, 100 agents.** About 50 times fewer sessions than the 4096 a gateway holds at its
   cap.
 

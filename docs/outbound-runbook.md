@@ -148,7 +148,8 @@ unclear after that point (a timeout or a reset after bytes were written, a serve
 treats as ambiguous, a worker that threw, or a claim that expired after the intent), the request
 waits here. So does one whose answer arrived, a 2xx included, when the pack's conditions could not be
 read from it or a rule of the pack calls it unclear, for example because only part of the work was
-done; the request does not show that this is why. In every case the request cannot be repeated safely
+done, and so does one whose answer says the vendor started a job (the server does not poll); the
+request does not show that this is why. In every case the request cannot be repeated safely
 and cannot be called failed. It waits for you.
 
 A request of a class C pack does not wait for you at once: it waits for the sender's own check first
@@ -191,14 +192,19 @@ Do not guess. Look at the vendor first.
    resolve (the MCP get shows it too).
 2. Look in the vendor for the record the request would have created. Use the vendor's own search,
    with whatever identifies the request in its content. A reference Yuzu held, if any, is in
-   `external_ref`; it is untrusted vendor text.
+   `external_ref`; it is untrusted vendor text. When the definition has a `job` block in its pack (see
+   [Requests waiting for an operator](#requests-waiting-for-an-operator)), the
+   vendor may hold a started job and Yuzu stores no reference to it: look at the job's state at the vendor
+   (running, done, done in part, failed) before you decide. The server does not poll and does not follow a
+   link the vendor returned.
 3. Decide:
 
 | What you found | Action | Result |
 |---|---|---|
-| The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
-| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
-| No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
+| The record exists (for a job: the vendor's job has ended and succeeded) | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
+| The record exists, but only part of the work was done (for a job: it ended with part of the work done) | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
+| The vendor's job is running | Wait and look again. `delivered` at this point would record work that is not done, and `send_again` would start a second job | the request stays in `needs_resolution` |
+| No record, and you are sure the request never took effect (for a job: the vendor has no job, or you have seen that the vendor's job failed and changed nothing) | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
 
@@ -1341,15 +1347,28 @@ when it began.
 `YuzuOutboundNeedsResolution`, `YuzuOutboundNeedsResolutionBacklog` and
 `YuzuOutboundNeedsResolutionOverdue`.
 
-- **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
-  ambiguous send waits for you. A class C request waits for the sender's check first and counts here
+- **Meaning.** An ambiguous send waits for you. That is the designed behaviour for a pack of class A or
+  class D (the one pack shipped, ServiceNow, is class D), and for a definition with a `job`. A class C
+  request waits for the sender's check first and counts here
   only once its check has ended (see [Why a request waits in
-  needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
+  needs_resolution](#why-a-request-waits-in-needs_resolution)). A request whose answer says the vendor
+  started a job waits here too, whether or not the job has finished, because the server does not poll. So
+  these alerts can fire for a healthy job. To see whether a request may be one, look at its definition: the
+  single get of the request shows its `pack`, `pack_version` and `definition_id` (the list leaves out the version), and in
+  that version of the pack the definition has a `job` block. Read the text with
+  `GET /api/v1/outbound/packs/{id}/content`, where the id is that of the entry in `GET /api/v1/outbound/packs`
+  with the same `name` and `version`. Both need `OutboundPack:Read`, which only an `Administrator` holds unless it
+  is granted, so ask one if you do not have it. The file under `content/packs/` in the source of your release also
+  shows it, if its `version` is the same. Do not read another version: it may have a `job` where this one has none,
+  or none where this one has one. If the list does not have that version, use the
+  source file of that version. While `YuzuOutboundStoredPackMismatch` fires, compare the stored text with the source
+  file of the same version, and if either has the `job`, treat the request as a possible started job. Such a request is a started job or a
+  send that failed unclearly; the request does not show which, so look at the vendor. The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
   answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan
   for](outbound-pack-format.md#conditions-when)). The overdue alert says the oldest has waited over 4 hours: a possible
-  duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
+  duplicate or lost action is ageing, or a job has run that long, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
   Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
   submitter's requests, and the panel also needs `OutboundConnection:Read`. The gauges

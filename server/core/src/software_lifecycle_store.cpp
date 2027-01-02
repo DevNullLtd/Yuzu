@@ -19,6 +19,7 @@
 #include <set>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace yuzu::server {
 
@@ -36,8 +37,6 @@ constexpr const char* kReasonCorruptRow = "corrupt_row";
 constexpr const char* kReasonRowCap = "row_cap";
 constexpr const char* kReasonTxnFailed = "txn_failed";
 
-/// Most declared rows one read returns; more is a degrade, never a truncated answer.
-constexpr int kDeclaredReadCap = 20000;
 /// Bound for the seed-load transaction (startup, one writer).
 constexpr std::chrono::milliseconds kWriteTimeout{5000};
 /// Log the first degrade of a log class (see note_degrade) and every 100th after it.
@@ -46,9 +45,9 @@ constexpr std::uint64_t kLogSample = 100;
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the migration
     // transaction. Runtime statements below schema-qualify explicitly.
-    // ponytail: lifecycle_declared has no prune - a superseded date stays, a few rows per product
-    // version. Nothing writes it until the host support-end source lands; that change adds
-    // clock-guarded retention (docs/clock-guarded-retention.md).
+    // lifecycle_declared has no prune: the evaluator uses a stale declared fact when nothing else
+    // is known. Its primary key bounds it at one row per endpoint per event (migration 2), and a
+    // decommission erases an endpoint's rows (docs/clock-guarded-retention.md).
     static const std::vector<pg::PgMigration> kMigrations = {
         {1,
          "CREATE TABLE lifecycle_rule ("
@@ -69,6 +68,14 @@ const std::vector<pg::PgMigration>& migrations() {
          "  event_date  DATE NOT NULL,"
          "  last_seen   BIGINT NOT NULL,"
          "  PRIMARY KEY (product_key, version, event, event_date));"},
+        // A declared fact belongs to the endpoint that reported it, so a row with no reporter
+        // cannot be kept. One row per endpoint per event.
+        // ponytail: one fact per endpoint per event; a product-level producer widens the key.
+        {2,
+         "DELETE FROM lifecycle_declared;"
+         "ALTER TABLE lifecycle_declared DROP CONSTRAINT lifecycle_declared_pkey;"
+         "ALTER TABLE lifecycle_declared ADD COLUMN agent_id TEXT NOT NULL;"
+         "ALTER TABLE lifecycle_declared ADD PRIMARY KEY (agent_id, event);"},
     };
     return kMigrations;
 }
@@ -131,7 +138,7 @@ SoftwareLifecycleStore::SoftwareLifecycleStore(pg::PgPool& pool) : pool_(pool) {
     static constexpr Projection kProjections[] = {
         {"lifecycle_rule",
          "rule_id, product_key, version_prefix, event, event_date, source, source_ref, loaded_at"},
-        {"lifecycle_declared", "product_key, version, event, event_date, last_seen"},
+        {"lifecycle_declared", "agent_id, product_key, version, event, event_date, last_seen"},
     };
     for (const auto& p : kProjections) {
         const std::string sql = std::string("SELECT ") + p.columns + " FROM " + kStoreName + "." +
@@ -241,24 +248,26 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
                      facts.size(), kLifecycleDeclaredBatchMax);
         return false;
     }
-    // One row per distinct fact, newest last_seen: a repeated key in one INSERT ... ON CONFLICT
-    // statement is an error in Postgres.
-    std::map<std::tuple<std::string, std::string, LifecycleEvent, std::string>, std::int64_t> distinct;
+    // One fact per (agent_id, event), the newest last_seen: a repeated key in one
+    // INSERT ... ON CONFLICT statement is an error in Postgres.
+    std::map<std::pair<std::string, LifecycleEvent>, const DeclaredFact*> newest;
     for (const auto& f : facts) {
         if (const auto bad = validate_declared_fact(f)) {
             spdlog::warn("SoftwareLifecycleStore: upsert_declared refused a fact: {}", *bad);
             return false;
         }
-        auto& seen = distinct[{f.product_key, f.version, f.event, f.date}];
-        seen = std::max(seen, f.last_seen);
+        auto& kept = newest[{f.agent_id, f.event}];
+        if (!kept || f.last_seen >= kept->last_seen)
+            kept = &f;
     }
-    std::vector<std::string> keys, versions, events, dates, seens;
-    for (const auto& [k, last_seen] : distinct) {
-        keys.push_back(std::get<0>(k));
-        versions.push_back(std::get<1>(k));
-        events.push_back(event_text(std::get<2>(k)));
-        dates.push_back(std::get<3>(k));
-        seens.push_back(std::to_string(last_seen));
+    std::vector<std::string> agents, keys, versions, events, dates, seens;
+    for (const auto& [k, f] : newest) {
+        agents.push_back(f->agent_id);
+        keys.push_back(f->product_key);
+        versions.push_back(f->version);
+        events.push_back(event_text(f->event));
+        dates.push_back(f->date);
+        seens.push_back(std::to_string(f->last_seen));
     }
     auto lease = pool_.try_acquire_for(timeout_);
     if (!lease) {
@@ -267,21 +276,56 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
                          pool_.last_error());
         return false;
     }
+    // The latest report received replaces the stored row. Each replica stamps last_seen from its
+    // own clock, so the stamps of two reports do not order them.
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO software_lifecycle_store.lifecycle_declared "
-        "(product_key, version, event, event_date, last_seen) "
-        "SELECT k, v, e, d::date, s::bigint "
-        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) "
-        "  AS t(k, v, e, d, s) "
-        "ON CONFLICT (product_key, version, event, event_date) DO UPDATE SET "
-        "  last_seen = GREATEST(lifecycle_declared.last_seen, EXCLUDED.last_seen)",
-        std::vector<std::string>{pg::to_text_array(views(keys)), pg::to_text_array(views(versions)),
+        "(agent_id, product_key, version, event, event_date, last_seen) "
+        "SELECT a, k, v, e, d::date, s::bigint "
+        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) "
+        "  AS t(a, k, v, e, d, s) "
+        "ON CONFLICT (agent_id, event) DO UPDATE SET product_key = EXCLUDED.product_key, "
+        "  version = EXCLUDED.version, event_date = EXCLUDED.event_date, "
+        "  last_seen = EXCLUDED.last_seen",
+        std::vector<std::string>{pg::to_text_array(views(agents)), pg::to_text_array(views(keys)),
+                                 pg::to_text_array(views(versions)),
                                  pg::to_text_array(views(events)), pg::to_text_array(views(dates)),
                                  pg::to_text_array(views(seens))});
     if (res.status() != PGRES_COMMAND_OK) {
         if (note_degrade(metrics_, kWriteFamily, kReasonQueryError))
             spdlog::warn("SoftwareLifecycleStore: upsert_declared degraded - query failed "
+                         "(SQLSTATE {})",
+                         sqlstate(res));
+        return false;
+    }
+    return true;
+}
+
+bool SoftwareLifecycleStore::delete_agent(std::string_view agent_id) {
+    if (agent_id.empty()) {
+        spdlog::warn("SoftwareLifecycleStore: delete_agent refused an empty agent_id");
+        return false;
+    }
+    if (!open_) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonStoreNotOpen))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - store not open");
+        return false;
+    }
+    auto lease = pool_.try_acquire_for(timeout_);
+    if (!lease) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonPoolTimeout))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - no connection ({})",
+                         pool_.last_error());
+        return false;
+    }
+    // One autocommit statement: a command-ok answer is the commit.
+    pg::PgResult res = pg::exec_params(
+        lease.get(), "DELETE FROM software_lifecycle_store.lifecycle_declared WHERE agent_id = $1",
+        std::vector<std::string>{std::string{agent_id}});
+    if (res.status() != PGRES_COMMAND_OK) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonQueryError))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - query failed "
                          "(SQLSTATE {})",
                          sqlstate(res));
         return false;
@@ -416,8 +460,9 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
     std::vector<DeclaredFact> out;
     if (lookups.empty())
         return out;
-    std::vector<std::string> keys, versions;
+    std::vector<std::string> agents, keys, versions;
     for (const auto& l : lookups) {
+        agents.push_back(l.agent_id);
         keys.push_back(l.product_key);
         versions.push_back(l.version);
     }
@@ -428,16 +473,19 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
                          pool_.last_error());
         return std::nullopt;
     }
-    const std::string sql =
-        "SELECT d.product_key, d.version, d.event, to_char(d.event_date, 'YYYY-MM-DD'), d.last_seen "
-        "FROM software_lifecycle_store.lifecycle_declared d "
-        "JOIN (SELECT DISTINCT k, v FROM unnest($1::text[], $2::text[]) AS t(k, v)) q "
-        "  ON d.product_key = q.k AND d.version = q.v "
-        "ORDER BY d.product_key, d.version, d.event, d.event_date LIMIT " +
-        std::to_string(kDeclaredReadCap + 1);
+    // Bounded without a LIMIT: the primary key allows two rows per lookup, one per event. An empty
+    // agent_id matches no row.
     pg::PgResult res = pg::exec_params(
-        lease.get(), sql.c_str(),
-        std::vector<std::string>{pg::to_text_array(views(keys)), pg::to_text_array(views(versions))});
+        lease.get(),
+        "SELECT d.agent_id, d.product_key, d.version, d.event, "
+        "to_char(d.event_date, 'YYYY-MM-DD'), d.last_seen "
+        "FROM software_lifecycle_store.lifecycle_declared d "
+        "JOIN (SELECT DISTINCT a, k, v FROM unnest($1::text[], $2::text[], $3::text[]) "
+        "  AS t(a, k, v)) q "
+        "  ON d.agent_id = q.a AND d.product_key = q.k AND d.version = q.v "
+        "ORDER BY d.agent_id, d.event",
+        std::vector<std::string>{pg::to_text_array(views(agents)), pg::to_text_array(views(keys)),
+                                 pg::to_text_array(views(versions))});
     if (res.status() != PGRES_TUPLES_OK) {
         if (note_degrade(metrics_, kReadFamily, kReasonQueryError))
             spdlog::warn("SoftwareLifecycleStore: declared_for degraded - query failed "
@@ -446,24 +494,19 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
         return std::nullopt;
     }
     const int n = PQntuples(res.get());
-    if (n > kDeclaredReadCap) {
-        if (note_degrade(metrics_, kReadFamily, kReasonRowCap))
-            spdlog::error("SoftwareLifecycleStore: declared_for found more than {} rows",
-                          kDeclaredReadCap);
-        return std::nullopt;
-    }
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
-        const auto ev = parse_lifecycle_event(PQgetvalue(res.get(), i, 2));
+        const auto ev = parse_lifecycle_event(PQgetvalue(res.get(), i, 3));
         if (!ev) {
             if (note_degrade(metrics_, kReadFamily, kReasonCorruptRow))
                 spdlog::error("SoftwareLifecycleStore: declared_for found a row with an unknown "
                               "event for {}",
-                              PQgetvalue(res.get(), i, 0));
+                              PQgetvalue(res.get(), i, 1));
             return std::nullopt;
         }
-        out.push_back(DeclaredFact{PQgetvalue(res.get(), i, 0), PQgetvalue(res.get(), i, 1), *ev,
-                                   PQgetvalue(res.get(), i, 3), cell_i64(res, i, 4)});
+        out.push_back(DeclaredFact{PQgetvalue(res.get(), i, 0), PQgetvalue(res.get(), i, 1),
+                                   PQgetvalue(res.get(), i, 2), *ev, PQgetvalue(res.get(), i, 4),
+                                   cell_i64(res, i, 5)});
     }
     return out;
 }
@@ -509,7 +552,7 @@ SoftwareLifecycleStore::evaluate_batch(const std::vector<LifecycleLookup>& looku
     for (const auto& l : lookups) {
         const auto r = rules_by_key.find(l.product_key);
         const auto d = declared_by_key.find(l.product_key);
-        out.push_back(evaluate_lifecycle(l.product_key, l.version,
+        out.push_back(evaluate_lifecycle(l.product_key, l.version, l.agent_id,
                                          r == rules_by_key.end() ? kNoRules : r->second,
                                          d == declared_by_key.end() ? kNoFacts : d->second, today,
                                          now_secs, software_catalogue::kStaleWindowSecs));

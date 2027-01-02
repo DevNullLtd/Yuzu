@@ -140,7 +140,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
-| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request, which no connection setting makes submittable | for a used key, read the stored request first (it can be this one, stored under another version of its pack) and use a new key only for a different request or when it ended without being delivered; otherwise fix the connection; a check request cannot be submitted |
+| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request or a job poll, which no connection setting makes submittable | for a used key, read the stored request first (it can be this one, stored under another version of its pack) and use a new key only for a different request or when it ended without being delivered; otherwise fix the connection; a check request and a job poll cannot be submitted |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
 | `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
@@ -166,9 +166,10 @@ The enqueue service refuses a submit, and stores nothing, when:
    characters of letters, digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
 3. no loaded pack has the definition (`unknown_definition`), or the definition is a check request, a
    read that declares `matches` (the probe of a `probe_reconcile` mutation, see the [pack
-   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)). A check request is
-   refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
-   no submitter queues a check, and the sender refuses a queued one itself (`definition_not_allowed`). It sends the check of a `probe_reconcile`
+   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)), or a job poll, a read
+   that holds a job reference (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)).
+   Either is refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
+   no submitter queues one, and the sender refuses a queued one of either kind itself (`definition_not_allowed`, before it opens the credential). It sends the check of a `probe_reconcile`
    mutation of unclear outcome only as that mutation's own check ([the check of an unclear send](#the-check-of-an-unclear-class-c-send));
 4. the connection does not exist (a connection store failure is an error, never "no such
    connection"), is paused, or does not allow the definition;
@@ -178,7 +179,7 @@ The enqueue service refuses a submit, and stores nothing, when:
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the
-check, so the sender repeats each of them on the claimed request ([outbound
+check, so the sender repeats checks 3 to 5 on the claimed request ([outbound
 sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a credential.
 
 ## Caller key and deduplication
@@ -1008,6 +1009,11 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 
 ## Known limits
 
+- **A started job waits for an operator.** A mutation whose pack declares a `job` can end with an answer that
+  says only that the vendor started a job. The server does not poll and does not follow a link the vendor
+  returns. The request goes to `needs_resolution` as for any unclear send, and the sender never marks it
+  `delivered`. The vendor holds a job: look at it before you choose `send_again`, because sending again can
+  start a second one ([how to decide](outbound-runbook.md#how-to-decide-delivered-or-not-delivered)).
 - **Variable values are kept for 30 days after the request ended, the rest of the request for 180.** A
   request that has ended (delivered, dead without an ordering key, cancelled, expired or abandoned) has its variable values
   removed 30 days after it ended and is deleted, with its attempt records, 180 days after it ended.

@@ -1882,3 +1882,211 @@ TEST_CASE("decode_canonical_variables: the inverse of canonical_variable_bytes, 
     CHECK(decode_canonical_variables(one + b).has_value());
     CHECK_FALSE(decode_canonical_variables(b + one).has_value());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The job reference of a started job
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// The read that asks about a started job: GET /jobs/<reference>/state.
+RequestDefinition poll_in_path() {
+    RequestDefinition d = bare();
+    d.id = "read_job";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.guarantee.reset();
+    d.rules.clear();
+    d.path_segments = {Constant{"jobs"}, JobRef{}, Constant{"state"}};
+    return d;
+}
+
+/// The same read with the reference as a query value: GET /jobs?id=<reference>&v=2.
+RequestDefinition poll_in_query() {
+    RequestDefinition d = poll_in_path();
+    d.path_segments = {Constant{"jobs"}};
+    d.query = {QueryParam{"id", JobRef{}}, QueryParam{"v", Constant{"2"}}};
+    return d;
+}
+
+/// render() of `d` with a job reference and nothing else to fill.
+std::expected<RenderedRequest, RenderFault> go_ref(const RequestDefinition& d, std::string_view ref,
+                                                   std::string_view prefix = "",
+                                                   const AuthInjection& auth = {}) {
+    const Vals none{};
+    return render(d, RenderInput{prefix, auth, none, "", "", ref});
+}
+
+std::optional<RenderFault> ref_fault(const RequestDefinition& d, std::string_view ref) {
+    const auto r = go_ref(d, ref);
+    return r ? std::nullopt : std::optional<RenderFault>{r.error()};
+}
+
+} // namespace
+
+TEST_CASE("T-JOB render: the job reference is one path segment or one query value",
+          "[outbound_render]") {
+    auto r = go_ref(poll_in_path(), "job-42");
+    REQUIRE(r.has_value());
+    CHECK(r->method == HttpMethod::Get);
+    CHECK(r->path_and_query == "/jobs/job-42/state");
+    CHECK(r->body.empty());
+    CHECK(r->content_type.empty());
+    CHECK(r->headers.empty());
+
+    r = go_ref(poll_in_path(), "job-42", "/api/v1");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/api/v1/jobs/job-42/state");
+
+    r = go_ref(poll_in_query(), "job-42");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/jobs?id=job-42&v=2");
+
+    // Each byte the position's encoder does not pass is percent-encoded, so the reference cannot
+    // add a slash, a query or a second value.
+    r = go_ref(poll_in_path(), "a:b+c=d&e@f");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/jobs/a%3Ab%2Bc%3Dd%26e%40f/state");
+    r = go_ref(poll_in_query(), "a:b+c=d&e@f");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/jobs?id=a%3Ab%2Bc%3Dd%26e%40f&v=2");
+
+    // Dots inside a reference are plain bytes.
+    r = go_ref(poll_in_path(), "a.b");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/jobs/a.b/state");
+}
+
+TEST_CASE("T-JOB render: a reference that is not a job reference is refused in both positions",
+          "[outbound_render]") {
+    const std::vector<std::pair<const char*, std::string>> bad = {
+        {"empty", ""},
+        {"one dot", "."},
+        {"two dots", ".."},
+        {"dots first", "..a"},
+        {"dots last", "a.."},
+        {"three dots", "..."},
+        {"dots inside", "a..b"},
+        {"a slash", "a/b"},
+        {"an encoded slash", "a%2Fb"},
+        {"a backslash", "a\\b"},
+        {"a percent", "a%b"},
+        {"a question mark", "a?b"},
+        {"a hash", "a#b"},
+        {"a space", "a b"},
+        {"a tab", "a\tb"},
+        {"a line feed", "a\nb"},
+        {"a NUL", std::string("a\0b", 3)},
+        {"a delete byte", "a\x7f"},
+        {"a byte of 0x80 or above", "caf\xc3\xa9"},
+        {"257 bytes", std::string(257, 'a')},
+    };
+    for (const auto& [label, ref] : bad) {
+        INFO(label);
+        CHECK(ref_fault(poll_in_path(), ref) == Fault::BadServerValue);
+        CHECK(ref_fault(poll_in_query(), ref) == Fault::BadServerValue);
+    }
+    // The edges that pass: one byte, the longest, and the visible ASCII that is not refused.
+    for (const std::string& ok : {std::string("a"), std::string(256, 'a'), std::string("0Az~"),
+                                  std::string("!$'()*,;=:@-_.|")}) {
+        INFO(ok);
+        CHECK_FALSE(ref_fault(poll_in_path(), ok).has_value());
+        CHECK_FALSE(ref_fault(poll_in_query(), ok).has_value());
+    }
+    // A reference at the cap makes a path and query that still fit.
+    const auto longest = go_ref(poll_in_path(), std::string(256, 'a'));
+    REQUIRE(longest.has_value());
+    CHECK(longest->path_and_query == "/jobs/" + std::string(256, 'a') + "/state");
+}
+
+TEST_CASE("T-JOB render: a reference is rendered exactly when it is a job reference",
+          "[outbound_render]") {
+    // Every string of one to three bytes over an alphabet of the bytes that matter, and the
+    // samples that name the dots. An accepted one is a path segment and a query value as it is
+    // (after encoding) and leaves no ".." in the request target; a refused one is never rendered.
+    std::vector<std::string> samples = {"..a",   "a..", "...", "a..b", "a.b",
+                                        "a.b.c", ".a",  "a.",  ".."};
+    const std::string alphabet = ".a%/ ~-";
+    for (const char c1 : alphabet) {
+        samples.emplace_back(1, c1);
+        for (const char c2 : alphabet) {
+            samples.push_back(std::string{c1, c2});
+            for (const char c3 : alphabet)
+                samples.push_back(std::string{c1, c2, c3});
+        }
+    }
+    std::size_t accepted = 0;
+    for (const auto& ref : samples) {
+        INFO(ref);
+        const bool allowed = is_job_reference(ref);
+        const auto in_path = go_ref(poll_in_path(), ref);
+        const auto in_query = go_ref(poll_in_query(), ref);
+        CHECK(in_path.has_value() == allowed);
+        CHECK(in_query.has_value() == allowed);
+        if (!allowed) {
+            CHECK(ref_fault(poll_in_path(), ref) == Fault::BadServerValue);
+            CHECK(ref_fault(poll_in_query(), ref) == Fault::BadServerValue);
+            continue;
+        }
+        ++accepted;
+        REQUIRE(in_path.has_value());
+        REQUIRE(in_query.has_value());
+        CHECK(in_path->path_and_query.find("..") == std::string::npos);
+        CHECK(in_query->path_and_query.find("..") == std::string::npos);
+    }
+    CHECK(accepted > 0);
+    // The dot samples in particular: none that holds ".." renders, and the ones that do not do.
+    for (const char* dotted : {"..a", "a..", "...", "a..b"}) {
+        INFO(dotted);
+        CHECK_FALSE(is_job_reference(dotted));
+        CHECK(ref_fault(poll_in_path(), dotted) == Fault::BadServerValue);
+        CHECK(ref_fault(poll_in_query(), dotted) == Fault::BadServerValue);
+    }
+    for (const char* plain : {"a.b", "a.b.c", ".a", "a."}) {
+        INFO(plain);
+        CHECK(is_job_reference(plain));
+        CHECK_FALSE(ref_fault(poll_in_path(), plain).has_value());
+        CHECK_FALSE(ref_fault(poll_in_query(), plain).has_value());
+    }
+}
+
+TEST_CASE("T-JOB render: the reference is never a header value or a body leaf",
+          "[outbound_render]") {
+    auto header = poll_in_path();
+    header.headers = {HeaderTemplate{"X-Job", {JobRef{}}}};
+    CHECK(ref_fault(header, "job-42") == Fault::BadDefinition);
+    header.headers = {HeaderTemplate{"X-Job", {Constant{"j-"}, JobRef{}}}};
+    CHECK(ref_fault(header, "job-42") == Fault::BadDefinition);
+
+    RequestDefinition body = bare();
+    body.body_template = json::parse(R"({"id":{"$job_ref":true}})");
+    CHECK(ref_fault(body, "job-42") == Fault::BadDefinition);
+    body.body_template = json::parse(R"({"id":{"$job_ref":false}})");
+    CHECK(ref_fault(body, "job-42") == Fault::BadDefinition);
+}
+
+TEST_CASE("T-JOB render: a definition with no job reference ignores the value",
+          "[outbound_render]") {
+    const auto plain = go(mutation_d(), kHello);
+    REQUIRE(plain.has_value());
+    for (const std::string_view ref : {std::string_view{"job-42"}, std::string_view{"a/b"}}) {
+        const auto r = render(mutation_d(), RenderInput{"", {}, kHello, "", "", ref});
+        REQUIRE(r.has_value());
+        CHECK(r->path_and_query == plain->path_and_query);
+        CHECK(r->body == plain->body);
+        CHECK(r->headers == plain->headers);
+    }
+    // A poll renders with no other input: its variables are none.
+    CHECK_FALSE(ref_fault(poll_in_path(), "job-42").has_value());
+}
+
+TEST_CASE("T-JOB render: the reference is checked where it is met, after the auth check",
+          "[outbound_render]") {
+    const AuthInjection wrong{AuthScheme::None, "X-Key"}; // a scheme that takes no header name
+    CHECK(go_ref(poll_in_path(), "a/b", "", wrong).error() == Fault::BadAuthHeader);
+    CHECK(go_ref(poll_in_path(), "a/b").error() == Fault::BadServerValue);
+    // A path that fails first is the path's fault, not the reference's.
+    auto d = poll_in_path();
+    d.path_segments.insert(d.path_segments.begin() + 1, Constant{".."});
+    CHECK(go_ref(d, "a/b").error() == Fault::Path);
+}
