@@ -168,7 +168,8 @@ inline Result sock_state(const SockStateLayout& at, const unsigned char* data, s
 // Follows a socket from connect() to its outcome. The kernel reports SYN_SENT in the task that
 // called connect(), but usually reports the outcome from the receive path on any CPU, in whatever
 // task was running there. So only SYN_SENT supplies a PID, and the outcome is matched to it by
-// socket. The socket address is compared here and never leaves this class.
+// socket. The socket address is compared here and never leaves this class. A filter of 0 follows
+// every process.
 class SockStateTracker {
     static constexpr std::size_t kMaxHeld = 65536;
     std::uint32_t filter;
@@ -179,7 +180,13 @@ class SockStateTracker {
         if (s.state == kSynSent) {
             // A new attempt always replaces what the address meant before: it may be a reused socket.
             pending.erase(s.token);
-            if (s.pid != filter)
+            // The kernel gives PID 0 (or -1) for a process outside the agent's PID namespace. Its
+            // connection belongs to another container or the host, so it is never reported.
+            if (!s.pid || s.pid == UINT32_MAX) {
+                out.truncated |= !filter;
+                return;
+            }
+            if (filter && s.pid != filter)
                 return;
             Observation e{"perf",         "attempt", s.v6 ? "tcp6" : "tcp",
                           s.local,        s.local_port, s.remote,

@@ -336,6 +336,35 @@ TEST_CASE("A connection outcome is matched to its attempt by socket, not by PID"
         REQUIRE(out.rows.size() == 1);
         REQUIRE(out.truncated);
     }
+    SECTION("without a filter every process's attempt and outcome is reported") {
+        out.filter = 0;
+        decode::SockStateTracker all(0);
+        for (auto& e : {event(10, 72, kSynSent, 1), event(20, 80, kSynSent, 2, 35001),
+                        event(30, 0, kEstablished, 2, 35001), event(40, 999, kEstablished, 1)})
+            all.hold(out, e);
+        all.release(out, UINT64_MAX);
+        REQUIRE(out.rows.size() == 4);
+        REQUIRE(out.rows[2].event == "established");
+        REQUIRE(out.rows[2].pid == 80);
+        REQUIRE(out.rows[3].pid == 72);
+        REQUIRE_FALSE(out.truncated);
+    }
+    SECTION("a process outside the agent's PID namespace is never reported") {
+        out.filter = 0;
+        for (const std::uint32_t outside : {0U, UINT32_MAX}) {
+            decode::SockStateTracker all(0);
+            all.hold(out, event(10, outside, kSynSent, 1));
+            all.hold(out, event(20, 72, kEstablished, 1));
+            all.release(out, UINT64_MAX);
+        }
+        REQUIRE(out.rows.empty());
+        REQUIRE(out.truncated);
+        // It cannot be the process a PID query names, so that answer stays complete.
+        out.truncated = false;
+        run({event(10, 0, kSynSent, 1)});
+        REQUIRE(out.rows.empty());
+        REQUIRE_FALSE(out.truncated);
+    }
     SECTION("records newer than the cut wait for the next pass") {
         tracker.hold(out, event(20, 0, kEstablished, 1));
         tracker.release(out, 15);

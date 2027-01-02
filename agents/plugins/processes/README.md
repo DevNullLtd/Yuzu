@@ -34,15 +34,23 @@ an in-place exec. The SHA-256 describes the on-disk file at inspection time.
 An empty hash is missing evidence. A close or attempt alone cannot prove
 establishment. Snapshots and event windows always report partial coverage because OS visibility can omit sockets.
 
-Linux reports Netlink destroy events without inferring a PID. With a PID and a
-positive window it also traces TCP state changes on every CPU using perf, when
-tracefs access and perf permissions allow it (`+perf_all_cpus`). The PID comes
+Linux reports Netlink destroy events without inferring a PID. With a positive
+window it also traces TCP state changes on every CPU using perf, when tracefs
+access and perf permissions allow it (`+perf_all_cpus`). Without a `pid` it
+reports the attempts of every process, so a busy host can fill the 3,072 rows
+kept for events before the window ends. The answer then says `+incomplete`;
+name a `pid` to see one process for the whole window. The PID comes
 from the attempt, and its outcome is matched to it by socket, so connections of
 every thread and to remote peers are reported. A connection that began before
 the window, or that the process accepted, gives no event; the snapshot can still
-show it. Other processes' records are dropped in the agent. A lost record marks
-the answer `+incomplete`. The packaged Linux unit grants CAP_PERFMON to the
-whole agent, including all in-process plugins (ADR-0082).
+show it. With a `pid`, other processes' records are dropped in the agent. A lost
+record marks the answer `+incomplete`. The packaged Linux unit grants CAP_PERFMON
+to the whole agent, including all in-process plugins (ADR-0082).
+
+The trace covers every network namespace on the kernel, so an agent on a container
+host also reports the connections of its containers. Do not grant `CAP_PERFMON` to
+an agent that shares a kernel with another tenant (ADR-0082, "Multi-tenant and
+container hosts").
 
 A Linux socket that several processes hold carries `+shared_socket` in its
 coverage. A PID query returns it for each holder you ask about. Without a PID its
@@ -145,8 +153,8 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
-| `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. On Linux a positive event window with a PID also traces its TCP attempts and their outcomes with perf when permitted. |
-| `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Zero or omitted requests a snapshot only. |
+| `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. Omit it to cover every process. |
+| `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Zero or omitted requests a snapshot only. On Linux this traces TCP attempts and their outcomes with perf when permitted. |
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
 | `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, is left out and counted as unevaluated. A Linux kernel thread has no image: it is left out that way only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. On Windows the name is compared without regard to ASCII case by the OS's own ordinal comparison. |
 | `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. An id is compared by its value. A name is resolved once to the account's id, and processes are compared by that id (on Windows by its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with each owner's name instead: exactly on Linux and macOS, without regard to ASCII case on Windows. A process whose owner has no name is then counted as unevaluated, so a host with owners that no account has reads partial. A value over 512 bytes is refused. |

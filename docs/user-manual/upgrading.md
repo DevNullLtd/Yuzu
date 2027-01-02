@@ -1618,11 +1618,13 @@ the `Forensics` securable and the approval gate control who can use it.
 
 ## ⚠️ Breaking: the packaged Linux agent can monitor every process with perf (#11169)
 
-**What changed.** The `.deb` and `.rpm` agent's systemd unit grants `CAP_PERFMON` in addition to `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`. It is on by default. The `processes.connections` Instruction uses it to report TCP attempts, establishments and closes for one process.
+**What changed.** The `.deb` and `.rpm` agent's systemd unit grants `CAP_PERFMON` in addition to `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`. It is on by default. The `processes.connections` Instruction uses it to report TCP attempts, establishments and closes, for one process or for all of them.
 
 **What it allows.** The grant belongs to the whole agent process, so every plugin has it all the time, whether or not anyone collects connections. Code in the agent can open system-wide kernel events and can sample the registers and part of the stack of any account's processes, which can hold credentials. The capability bypasses `kernel.perf_event_paranoid`, so a host that sets that value to restrict perf does not restrict the agent. The system call block does not cover `perf_event_open`. [ADR-0082](../adr/0082-cap-perfmon-on-the-packaged-linux-agent.md) records the risk and its acceptance.
 
-**What the shipped collector does.** Only for a request with a `pid` and a positive `window_ms`, it traces TCP state changes on every CPU for up to five seconds. It drops other processes' records inside the agent and reads no registers, stack or packet data.
+**What the shipped collector does.** Only for a request with a positive `window_ms`, it traces TCP state changes on every CPU for up to five seconds. With a `pid` it drops other processes' records inside the agent. Without one it reports the connections of every process on the host, including those in containers. It reads no registers, stack or packet data.
+
+**Shared hosts.** The trace is not limited to one container, network namespace or tenant. Do not grant this capability to an agent that shares a kernel with another tenant: use opt-out 1 there. [ADR-0082](../adr/0082-cap-perfmon-on-the-packaged-linux-agent.md) lists what has to change first.
 
 **What to do.** Decide whether you accept the grant. To remove it, use opt-out 5 (this capability only) or opt-out 1 (this one and `CAP_SYS_PTRACE`) in [the next section](#breaking-the-packaged-linux-agent-reads-other-accounts-processes-and-what-it-starts-cannot-use-ptrace-process_vm_writev-or-pidfd_getfd-8072). Dropping `CAP_SYS_PTRACE` alone does not stop memory sampling. The verify command there shows the mask. Unreadable tracefs files, host policy or a local system call allow list can also prevent collection: coverage then says `perf_unavailable`, and the socket snapshot is still returned.
 

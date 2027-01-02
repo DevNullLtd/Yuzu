@@ -1,1 +1,1 @@
-- Added `crossplatform.process.connections`: TCP and UDP sockets with process start tokens and executable SHA-256, and an optional TCP event window of up to five seconds.
+- Added `crossplatform.process.connections`: TCP and UDP sockets with process start tokens and executable SHA-256, and an optional TCP event window of up to five seconds, for one process or the whole device.

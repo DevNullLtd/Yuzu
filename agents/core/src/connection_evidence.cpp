@@ -196,10 +196,12 @@ struct PerfRing {
     ScopedFd fd;
     std::unique_ptr<void, Unmap> memory; // unmapped before fd closes
 };
-// One tracepoint, sock:inet_sock_set_state, on every CPU for the length of the window. A single-task
-// event misses worker threads and any connection a remote peer completes, because the kernel reports
-// that from the receive path in another task (see SockStateTracker). Other processes' records are
-// read and dropped here. Never grant capabilities, alter tracefs or export skaddr.
+// One tracepoint, sock:inet_sock_set_state, on every CPU for the length of the window. A
+// single-task event misses worker threads and any connection a remote peer completes, because the
+// kernel reports that from the receive path in another task (see SockStateTracker). With a PID,
+// other processes' records are read and dropped here. The tracepoint is not limited to the agent's
+// network namespace (ADR-0082, "Multi-tenant and container hosts"). Never grant capabilities, alter
+// tracefs or export skaddr.
 class Perf {
     static constexpr std::size_t kRingBytes = 32768; // rounded up to one page when pages are larger
     std::size_t page{}, size{};
@@ -331,16 +333,17 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     bool net =
         sock.get() >= 0 && bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
     Perf perf(pid);
-    const bool traced = pid && pid <= 2147483647U && perf.start();
+    const bool traced = pid <= 2147483647U && perf.start();
     out.coverage = net ? "netlink" : "netlink_unavailable";
-    if (pid)
-        out.coverage += traced ? "+perf_all_cpus" : "+perf_unavailable";
+    out.coverage += traced ? "+perf_all_cpus" : "+perf_unavailable";
     // Destroy messages have no reliable PID. A PID filter must never leak unrelated rows.
     if (pid && !traced) {
         out.coverage = "perf_unavailable";
         return;
     }
+    // Held back so that closes, which name no process, never take the place of rows that do.
     std::vector<Observation> destroys;
+    const std::size_t destroy_limit = traced ? kMaxRows / 4 : kMaxRows * 3 / 4;
     bool overflow = false;
     const auto until = Clock::now() + window;
     pollfd pfd{net ? sock.get() : -1, POLLIN, 0};
@@ -371,10 +374,12 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
                 net = false; // The stream can no longer be trusted. Perf continues.
                 pfd.fd = -1;
             }
+            const auto seen = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
             for (auto& destroy : batch) {
-                if (!pid)
-                    out.add(std::move(destroy));
-                else if (destroys.size() < kMaxRows / 4)
+                destroy.observed_ms = seen;
+                if (destroys.size() < destroy_limit)
                     destroys.push_back(std::move(destroy));
                 else
                     overflow = true;
@@ -383,12 +388,17 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     }
     if (traced)
         perf.finish(out);
-    out.truncated |= overflow;
-    if (pid && !out.truncated) {
+    // A full table ends the window early, so the answer does not cover all of it.
+    out.truncated |= overflow || out.rows.size() >= kMaxRows * 3 / 4;
+    if (!pid) {
+        for (auto& row : destroys)
+            out.add(std::move(row));
+    } else if (!out.truncated) {
         for (auto& row : destroys)
             out.rows.push_back(std::move(row));
-        mark_peer_matches(out.rows);
     }
+    if (!out.truncated)
+        mark_peer_matches(out.rows);
 }
 #else
 void events(Capture& out, std::chrono::milliseconds, std::uint32_t) {

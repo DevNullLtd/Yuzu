@@ -983,8 +983,7 @@ spec:
         type: int64
         displayName: Process ID
         description: >
-          Limit output to this PID. On Linux a positive event window with a PID
-          also traces its TCP attempts and their outcomes with perf when permitted.
+          Limit output to this PID. Omit it to cover every process.
         validation:
           minimum: 1
           maximum: 2147483647
@@ -993,7 +992,8 @@ spec:
         displayName: TCP observation window in milliseconds
         description: >
           Observe TCP events for up to 5000 ms before sampling current sockets.
-          Zero or omitted requests a snapshot only.
+          Zero or omitted requests a snapshot only. On Linux this traces TCP attempts
+          and their outcomes with perf when permitted.
         validation:
           minimum: 0
           maximum: 5000
