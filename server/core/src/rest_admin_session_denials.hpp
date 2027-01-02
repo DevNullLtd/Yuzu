@@ -29,7 +29,7 @@
 #include "rest_a4_envelope_http.hpp"
 #include "rest_audit.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <functional>
 #include <string>

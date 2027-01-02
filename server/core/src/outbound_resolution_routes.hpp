@@ -90,7 +90,7 @@
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "audited_write.hpp" // WriteGate
 #include "http_route_sink.hpp"

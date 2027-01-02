@@ -247,7 +247,7 @@ namespace yuzu {
 class MetricsRegistry;
 }
 
-// Defined in <yuzu/server/auth.hpp>. Opaquely forward-declared (the underlying type is pinned
+// Defined in <yuzu/server/auth_types.hpp>. Opaquely forward-declared (the underlying type is pinned
 // there) so this header stays off the auth header's include cost, as mcp_stream.hpp does.
 namespace yuzu::server::auth {
 enum class CredentialCheck : int;

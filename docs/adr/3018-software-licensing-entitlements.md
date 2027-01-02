@@ -511,6 +511,12 @@ Decision numbers are stable, since other documents cite them.
     row records the groups the device left (`management_group_memberships.groups=<n>:<ids>`, or `<n>:unrecorded` when the ids could not be copied after the delete committed). A group-scoped
     holder, if one could exist, cannot re-issue a partial decommission once the memberships are gone; a
     tag-confined token is not affected by that, because tags survive.)*
+    *(Update 2027-01-01, #11243: the cascade covers **twelve** stores. `ProtectionStore` (schema
+    `protection_store`, public key `protection`: the endpoint protection and disk encryption record) and
+    `SoftwareLifecycleStore` (schema `software_lifecycle_store`, public key `software_lifecycle`: the
+    device's `lifecycle_declared` rows, the support-end date the agent reported about itself, which has no
+    read surface) are erased by their `delete_agent`. Management-group memberships stay registered last. A
+    still-running agent's next report stores both again.)*
     There is **no row-level erasure API**, a stated gap. The cascade's
     production trigger is `DELETE /api/v1/sle/agents/{id}`, authorized by the scoped
     `SoftwareLicensing:Delete` **AND** `Inventory:Delete` **AND** `GuaranteedState:Delete`

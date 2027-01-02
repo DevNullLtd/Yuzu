@@ -368,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_heartbeat.cpp', # rung 9c PR-3
     'unit/test_guardian_baseline_heartbeat.cpp', # #5605
     'unit/test_guardian_health_heartbeat.cpp',
+    'unit/test_guardian_resend_tail.cpp', # #11101: the agent's copy of sent reports
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
@@ -771,6 +772,7 @@ agent_test_exe = executable(
     'unit/test_msi_installer_records.cpp',   # SAM-46: pure Installer-records builder over a real SYSTEM capture fixture (packed GUID codec, path gate, caps, row-level reasons), runs on every OS
     'unit/test_msi_database_read.cpp',   # SAM-46: agent-core bounded MSI Property-table read (single-flight slot on every OS; real-API cases Windows-only)
     'unit/test_install_row_attributes.cpp',   # SAM-46: shared install-row attribute field (canonical form, closed key table), portable
+    'unit/test_iso_date.cpp',                  # install_date text form (agents/shared/iso_date.hpp), pure
     'unit/test_installed_apps_macos_enrich.cpp', # Wave 4 PR4.3a gate-1 fix: SecStaticCode signed/unsigned
                                                 # discrimination (macOS-only; a no-op TU elsewhere)
     'unit/test_installed_apps_macos_receipts.cpp', # round-3 sync-speed fix: pure receipt-plist byte
@@ -827,6 +829,7 @@ agent_test_exe = executable(
     'unit/test_echo_local_dispatcher.cpp',        # #1567/#1846: real echo plugin via LocalDispatcher + KvStore-backed StandalonePluginContext, unguarded on every OS
     'unit/test_sync_source_app_usage.cpp',       # Wave 7b PR7b.3: app_usage daily-sync source
     'unit/test_sync_source_protection.cpp',      # protection daily-sync source: row schema, parser, report, bounded collection
+    'unit/test_sync_source_os_support.cpp',      # os_support daily-sync source: report bytes and the cycles that send nothing
     'unit/test_execution_artifacts_parsers.cpp',   # Wave 7b PR7b.1: pure binary parsers over REAL CAPTURE fixtures + mutation fuzz
     'unit/test_execution_artifacts_local_dispatcher.cpp',  # Wave 7b PR7b.1: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_execution_artifacts_win_local.cpp',  # Wave 7b PR7b.1: Windows leg shape assertions, unguarded TU
@@ -2459,6 +2462,7 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_server_own_addresses.cpp', # own-address comparison (embedded forms, declared prefixes) and the own-address reader
       'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
@@ -3022,6 +3026,7 @@ if build_server
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
       'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
+      'unit/server/test_os_support_ingestion.cpp',  # os_support daily-sync source: ingest seam
       'unit/server/test_protection_schema_parity.cpp',  # #11013: agents/shared/protection_row_schema.hpp against the server parser's caps, grammars and vocabularies
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
@@ -5993,6 +5998,15 @@ test('agent tag key custody lexical gate',
   timeout: 30,
 )
 
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: ['server', 'docs'],
+  timeout: 30,
+)
+
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
 # the single-flight driver or names a win_*.hpp test seam, and its bounded_call sites are frozen
 # file by file. Lexical; carries its own mutation self-test.
@@ -6381,6 +6395,15 @@ test('status-tag class table completeness lexical gate (ADR-0073 D1)',
 test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #11101: the agent's copy of sent Guardian reports is wired into AgentImpl send, signal, stream
+# and teardown paths that have no gRPC seam. Carries its own in-memory mutation self-test.
+test('agent guardian report resend wiring lexical gate (#11101)',
+  _python3_test,
+  args: [files('test_agent_guardian_resend_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

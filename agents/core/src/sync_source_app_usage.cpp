@@ -3,6 +3,8 @@
 #include "local_dispatcher.hpp"
 #include "sync_canonical.hpp" // clamp_field / sha256_hex
 
+#include <pipe_rows.hpp>
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -19,6 +21,10 @@ namespace yuzu::agent {
 
 namespace {
 
+using yuzu::shared::find_unescaped_pipe;
+using yuzu::shared::split_pipe;
+using yuzu::shared::unescape_pipes;
+
 // Caps — mirrors the server seam (app_usage_ingestion.cpp, comment-coordinated;
 // the repo has no shared agent/server constants, C-2). A one-sided cap
 // reintroduces the agent-sends/server-drops tight loop (UP-7): the agent must
@@ -30,59 +36,6 @@ constexpr std::size_t kMaxFieldLen = 512;
 // Per-call capture cap for the `app_usage last_used` dispatch — one line per
 // distinct exe_key, well under the 4 MiB gRPC receive ceiling.
 constexpr std::size_t kCaptureCap = 2u * 1024 * 1024; // 2 MiB
-
-// ── Escape-aware pipe splitting (adjudication P5) ──────────────────────────
-// The plugin escapes a literal '|' inside exe_key as `\|` so the line stays a
-// well-formed pipe record. This is a local mirror of
-// server/core/src/result_parsing.hpp:79-90's find_unescaped_pipe /
-// unescape_pipes (that header is not reachable from agent core — kept a
-// small, independent copy rather than a cross-module include).
-
-/// Find the next unescaped '|' at/after `pos`. Returns npos if none.
-std::size_t find_unescaped_pipe(std::string_view s, std::size_t pos) {
-    while (pos < s.size()) {
-        std::size_t p = s.find('|', pos);
-        if (p == std::string_view::npos)
-            return std::string_view::npos;
-        if (p > 0 && s[p - 1] == '\\') {
-            pos = p + 1;
-            continue;
-        }
-        return p;
-    }
-    return std::string_view::npos;
-}
-
-/// Remove backslash-escaping from pipe characters: "foo\|bar" -> "foo|bar".
-std::string unescape_pipes(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '|')
-            continue;
-        out += s[i];
-    }
-    return out;
-}
-
-// Split `line` on UNESCAPED '|' into at most `max_tokens` pieces. Tokens are
-// returned raw (still escaped) — the caller unescapes the fields that may
-// carry a literal pipe (exe_key); the remaining fields are numeric and never
-// need it.
-std::vector<std::string_view> split_pipe(std::string_view line, std::size_t max_tokens) {
-    std::vector<std::string_view> tok;
-    std::size_t fp = 0;
-    while (tok.size() < max_tokens) {
-        std::size_t bar = find_unescaped_pipe(line, fp);
-        if (bar == std::string_view::npos) {
-            tok.push_back(line.substr(fp));
-            break;
-        }
-        tok.push_back(line.substr(fp, bar - fp));
-        fp = bar + 1;
-    }
-    return tok;
-}
 
 std::int64_t parse_i64(std::string_view s) {
     std::int64_t v = 0;

@@ -24,7 +24,7 @@
 #include "fragment_states.hpp" // access::Unavailable and access::NotFound live there
 #include "rbac_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <cstddef>
 #include <string>

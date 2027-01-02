@@ -28,6 +28,7 @@
  */
 
 #include "agent_service_impl.hpp"
+#include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 

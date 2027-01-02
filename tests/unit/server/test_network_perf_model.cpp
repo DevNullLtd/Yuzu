@@ -18,7 +18,7 @@
 #include "test_network_api_double.hpp"
 #include "test_route_sink.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>

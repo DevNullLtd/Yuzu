@@ -1716,12 +1716,12 @@ AuthManager::elevate_session(const std::string& token, std::chrono::seconds dura
     if (until <= now)
         return std::nullopt;
     it->second.elevated_until = until;
-    // Stamp the max-delta anchor together with elevated_until (auth.hpp
+    // Stamp the max-delta anchor together with elevated_until (auth_types.hpp
     // is_elevated ceiling, ADR-2002 §4): the granted window `until - now` is
     // already ≤ the caller-clamped duration, so it passes kMaxElevationWindow;
     // the anchor lets that ceiling re-check the invariant on every read.
     it->second.elevation_issued_at = now;
-    // The steady deadline is what is_elevated adjudicates against (auth.hpp);
+    // The steady deadline is what is_elevated adjudicates against (auth_types.hpp);
     // set it from the same window (legacy no-store path — this host's clock is
     // the authority, so steady_now + the granted duration).
     it->second.steady_elevated_until =
@@ -1801,7 +1801,7 @@ std::expected<bool, std::string> AuthManager::revoke_elevation(const std::string
         return false;
     const bool was_elevated = is_elevated(it->second);
     it->second.elevated_until = {};        // clear → effective role reverts to base
-    it->second.elevation_issued_at = {};   // clear the anchor together (auth.hpp)
+    it->second.elevation_issued_at = {};   // clear the anchor together (auth_types.hpp)
     it->second.steady_elevated_until = {}; // the field is_elevated reads
     return was_elevated;
 }
@@ -1881,7 +1881,7 @@ std::optional<std::string> AuthManager::reap_expired_elevation(const std::string
         return std::nullopt;
     if (it->second.elevated_until.time_since_epoch().count() != 0 && !is_elevated(it->second)) {
         it->second.elevated_until = {};
-        it->second.elevation_issued_at = {}; // clear the anchor together (auth.hpp)
+        it->second.elevation_issued_at = {}; // clear the anchor together (auth_types.hpp)
         it->second.steady_elevated_until = {};
         return it->second.username;
     }
@@ -2018,7 +2018,7 @@ std::expected<int, std::string> AuthManager::revoke_user_elevations(const std::s
     for (auto& [token, s] : sessions_) {
         if (s.username == username && is_elevated(s)) {
             s.elevated_until = {};
-            s.elevation_issued_at = {};    // clear the anchor together (auth.hpp)
+            s.elevation_issued_at = {};   // clear the anchor together (auth_types.hpp)
             s.steady_elevated_until = {}; // the field is_elevated reads
             ++cleared;
         }
@@ -3666,7 +3666,7 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     // NameID (the pre-attributes behaviour, so a SAML deployment that never
     // configures --saml-name-attribute/--saml-email-attribute renders exactly
     // as before). `display_name` is UI/audit-detail only, NEVER authz
-    // (auth.hpp Session contract), and `saml_email` — like OIDC — is used only
+    // (auth_types.hpp Session contract), and `saml_email` — like OIDC — is used only
     // as a display fallback + logged, never written to the account row (it is only the session's
     // display name for the life of that session).
     const std::string resolved_display =

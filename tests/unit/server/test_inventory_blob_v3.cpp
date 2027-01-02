@@ -59,9 +59,9 @@ std::string sec(std::string_view facet, std::string_view status, std::string_vie
 // `+` record with the 16 row slots (slot 14 is the attribute field: empty or canonical).
 std::string plus(std::string_view name, std::string_view source,
                  std::string_view install_location = "", std::string_view slot14 = "",
-                 std::string_view version = "1.0") {
-    return rec({"+", name, version, "Pub", "2026-01-01", "app", "windows", "", "", "x64", "", "",
-                "", install_location, slot14, "pkg-id", source});
+                 std::string_view version = "1.0", std::string_view date = "2026-01-01") {
+    return rec({"+", name, version, "Pub", date, "app", "windows", "", "", "x64", "", "", "",
+                install_location, slot14, "pkg-id", source});
 }
 
 constexpr std::string_view kApps = "installed_apps.list_inventory";
@@ -261,6 +261,18 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
         {"a slot 14 over the field cap",
          sec(kApps, "full") + plus("A", kApps, "", std::string(1100, 'a')),
          V3Refusal::kBadAttributes},
+        {"an install_date in a local date-and-time form",
+         sec(kApps, "full") + plus("A", kApps, "", "", "1.0", "21/05/2026, 10:04"),
+         V3Refusal::kBadInstallDate},
+        {"an install_date with month 13",
+         sec(kApps, "full") + plus("A", kApps, "", "", "1.0", "2026-13-01"),
+         V3Refusal::kBadInstallDate},
+        {"an install_date in epoch digits",
+         sec(kApps, "full") + plus("A", kApps, "", "", "1.0", "1767225600"),
+         V3Refusal::kBadInstallDate},
+        {"an install_date with trailing text",
+         sec(kApps, "full") + plus("A", kApps, "", "", "1.0", "2026-01-01 10:04"),
+         V3Refusal::kBadInstallDate},
         {"a bad slot 14 in a delta section",
          sec(kApps, "delta", "b") + plus("A", kApps, "", "junk"), V3Refusal::kBadAttributes},
         {"an unknown comp version_source",
@@ -621,6 +633,18 @@ TEST_CASE("v3 slot 14 is the attribute field: kept when canonical, empty as befo
         REQUIRE(after->rows.size() == 1);
         CHECK(after->rows[0].attributes == kUpgradeCode);
     }
+}
+
+TEST_CASE("v3 install_date: an ISO date and an empty one parse, and the refusal is named",
+          "[server][inventory_blob_v3]") {
+    CHECK(v3_refusal_name(V3Refusal::kBadInstallDate) == "bad_install_date");
+    const V3Report r = parse_ok(header() + sec(kApps, "full") + plus("Dated", kApps) +
+                                plus("Undated", kApps, "", "", "1.0", ""));
+    REQUIRE(r.sections.size() == 1);
+    CHECK(r.sections[0].refusal == V3Refusal::kNone);
+    REQUIRE(r.sections[0].rows.size() == 2);
+    CHECK(r.sections[0].rows[0].install_date == "2026-01-01");
+    CHECK(r.sections[0].rows[1].install_date.empty());
 }
 
 TEST_CASE("v3 a 0x1E or 0x1F byte inside a field frames the record and never reaches a parsed "

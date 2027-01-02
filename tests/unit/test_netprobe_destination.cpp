@@ -47,8 +47,8 @@ TEST_CASE("netprobe: loopback, metadata, unspecified, multicast and reserved tar
           "[agent][netprobe][destination][security][8277]") {
     REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/false);
-    for (const char* target : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1",
-                               "240.0.0.1", "168.63.129.16", "100.100.100.200"}) {
+    for (const char* target : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "240.0.0.1",
+                               "168.63.129.16", "100.100.100.200", "192.0.0.192"}) {
         INFO(target);
         for (const char* action : {"tcp", "icmp"}) {
             INFO(action);
@@ -71,7 +71,7 @@ TEST_CASE("netprobe: the loopback opt-in admits loopback only, never the never-a
     CHECK(has(lo.captured, "127.0.0.1|tcp:1"));
     // The never-allowed tier has no switch.
     for (const char* target : {"169.254.169.254", "0.0.0.0", "224.0.0.1", "240.0.0.1",
-                               "168.63.129.16", "100.100.100.200"}) {
+                               "168.63.129.16", "100.100.100.200", "192.0.0.192"}) {
         INFO(target);
         const auto r = sink.run("tcp", probe(target, "port", "443"));
         CHECK(has(r.captured, "refused-destination"));

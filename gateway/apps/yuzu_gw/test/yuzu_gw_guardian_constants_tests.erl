@@ -31,7 +31,13 @@ the_values_are_pinned_test() ->
     %% the agent's own words (agents/core/src/guardian_engine.cpp, agent.cpp): a FAILURE reply
     %% proves "no copy" only when it starts with one of them
     ?assertEqual([<<"unknown __guard__ action">>, <<"guardian engine not initialised">>],
-                 C:no_copy_failure_prefixes()).
+                 C:no_copy_failure_prefixes()),
+    %% the acknowledgement's wire contract, which the agent's twin pins too
+    ?assertEqual(<<"ack">>, C:ack_action()),
+    ?assertEqual(<<"ack1">>, C:ack_marker()),
+    ?assertEqual(16, C:ack_ref_bytes()),
+    ?assertEqual(256, C:ack_max_refs()),
+    ?assertEqual(16384, C:ack_pending_max()).
 
 %% The tail is a count and a size that agree: 384 entries of the report cap would be far over
 %% the byte tail, so the byte figure is its own number (768 KiB), and the per-agent minimum is
@@ -42,10 +48,8 @@ the_tail_and_the_cap_agree_test() ->
     ?assertEqual(768 * 1024, C:tail_bytes()),
     ?assert(C:tail_bytes() =< 1024 * 1024).
 
-%% The agent keeps a report longer than the gateway holds it, by at least five minutes: the
-%% gateway's hold gives a report up after hold_ttl_ms and may then ask the agent for it, so the
-%% agent must still have it (the freeze a `hold' puts on the agent's trim is a second guard, not
-%% the first). An agent's replay floor is under the shortest ask timeout, so a `busy' is never
+%% The age at which the agent resends an unacknowledged report is longer than the gateway holds
+%% one, by at least five minutes, so it does not resend what the gateway still has. An agent's replay floor is under the shortest ask timeout, so a `busy' is never
 %% read as no answer.
 the_trim_age_outlives_the_hold_test() ->
     C = yuzu_gw_guardian_constants,

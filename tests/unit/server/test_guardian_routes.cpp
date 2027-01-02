@@ -45,7 +45,7 @@
 #include "../test_log_capture.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>

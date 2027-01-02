@@ -181,7 +181,7 @@ owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
 %% UP-15): between an owner's death and its successor's registration the registry has
 %% none although the stream is alive and the agent will not resend, and a mark skipped then
 %% is a report nobody ever sends again. A row for an agent that has no session, and never
-%% will, costs one small row, which the signal tick deletes after 120 s of absence. The row
+%% will, costs one small row, which the signal tick deletes after 600 s of absence. The row
 %% takes the session and peer of Origin (the held entry's, or the session's own at an
 %% admission refusal), so that a signal and a later session end can tell whose row it is.
 -spec give_up(binary(), reason()) -> ok.
@@ -220,10 +220,12 @@ custody_reason(false) -> no_custody_refused.
 %% the row says the agent keeps no copy (the mark leaves it alone and nothing is sent: the report
 %% is lost, #10803), `ok' for every other outcome.
 %%
-%% A give-up of an older session's entry that meets the live session's row leaves the row (the
-%% reconnect resent that entry). The reverse is the race of #10803: the row is an OLDER
-%% session's (made by an earlier give-up, its hold cast to the live session's process and not yet
-%% handled, which will delete it) and this entry is the LIVE session's: it is owed under the live
+%% A give-up of an older session's entry that meets the live session's row leaves the row: the
+%% replay asked of the live session sends every report the agent has had no ack for, that one
+%% included (a row still `owed' or `asked' has that round to come, and a `settled' one had it). The
+%% reverse is the race of #10803: the row is an OLDER session's (made by an earlier give-up, its
+%% hold cast to the live session's process and not yet handled) and this entry is the LIVE
+%% session's: it is owed under the live
 %% session (the row is replaced, a first hold goes to the live session). This holds for a give-up
 %% from either side, the upstream process for a held entry or the agent's own session for a refusal
 %% at admission: the registry, not the side, says whether the session is the live one, because a
@@ -233,17 +235,17 @@ custody_reason(false) -> no_custody_refused.
 %% (yuzu_gw_guardian_store:replace_row/4), never a write over whatever is there by then: a newer
 %% session that marked its own row since keeps it, and the decision is taken again from a fresh
 %% read (at most ?OWE_TRIES times, then the row is left). A registry that names ANOTHER live session
-%% keeps the row from being replaced (a session that is neither is not reachable, and an agent build
-%% that keeps its own copy resends it when it connects). A registry that names NO session (an owner
+%% keeps the row from being replaced (a session that is neither is not reachable; a session that
+%% registers, or is found by a signal, takes the row over, yuzu_gw_agent). A registry that names NO session (an owner
 %% mid-restart, UP-15, or no registry at all) cannot say which of the two sessions is the older, so
 %% neither is preferred: the row, whichever it is, is taken for no session
 %% (yuzu_gw_guardian_store:adopt_row/3, or for a `no_custody' row, which keeps its proof for the older
 %% session only, replaced by a fresh sessionless `owed' one: silent_adopt/5) and kept owed for whichever
-%% session comes back, so the
-%% returning owner's stale-session clause deletes it neither when the entry is the live session's
-%% and the row an older one's, nor when the row is the live session's and the entry an older one's;
-%% if no session ever answers it is deleted after 120 s of absence like any row, and a new session
-%% that registers clears it (its copy is resent). A mark never waits for the registry beyond one
+%% session comes back, so it is
+%% still owed to that session both when the entry is the live session's and the row an older one's,
+%% and when the row is the live session's and the entry an older one's;
+%% if no session ever answers it is deleted after 600 s of absence like any owed row, and a new session
+%% that registers takes it over and is asked (#11101). A mark never waits for the registry beyond one
 %% local ETS read.
 owe(AgentId, Origin) ->
     owe(AgentId, Origin, yuzu_gw_guardian_signal:new_id()).

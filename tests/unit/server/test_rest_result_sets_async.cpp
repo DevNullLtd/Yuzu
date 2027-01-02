@@ -36,11 +36,13 @@
 #include "result_set_matcher.hpp"
 #include "scope_engine.hpp"
 #include "test_forensics_tier_fixture.hpp"
+#include "test_result_set_store_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
 #include <yuzu/metrics.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -162,6 +164,7 @@ struct AsyncHarness {
     /// surface as `Sec-Audit-Failed: true` on the response rather than being
     /// swallowed — a refusal nobody can prove happened is not fail-closed.
     bool audit_ok{true};
+    std::string throw_on_audit_action;
 
     // Fake-dispatch knobs / recording.
     std::vector<DispatchCall> calls;
@@ -212,6 +215,7 @@ struct AsyncHarness {
     /// the gate at all (same idiom as ScopeV1Harness's fleet_read_fn_reached
     /// in test_rest_scope_v1_routes.cpp).
     bool fleet_read_fn_reached{false};
+    std::function<void()> on_fleet_read;
 
     /// #4983: the presence-merged agent-id universe `POST /api/v1/result-sets`
     /// checks a non-empty device_ids against, via `set_all_agent_ids_fn`.
@@ -288,6 +292,8 @@ struct AsyncHarness {
                     r.status = 403;
                     return {};
                 }
+                if (on_fleet_read)
+                    on_fleet_read();
                 return {.admitted = true, .scope = fleet_read_scope_override};
             };
         }
@@ -295,6 +301,8 @@ struct AsyncHarness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             audits.push_back({action, result, detail, target_id});
+            if (!throw_on_audit_action.empty() && action == throw_on_audit_action)
+                throw std::runtime_error("injected audit failure");
             return audit_ok;
         };
 
@@ -4673,6 +4681,120 @@ TEST_CASE("from-echo-query: a DbError from create_pending AFTER a successful dis
     CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
 }
 
+TEST_CASE("REST result-set creation audits a parent lost at child insert",
+          "[pg][result_set][inventory][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const auto parent = h.seed_materialized("parent", {"device"});
+    yuzu::test::delete_parent_before_child_insert(db.dsn());
+
+    using Mode = yuzu::test::ChildCreation;
+    const auto mode = GENERATE(Mode::InventoryProducer, Mode::DirectManual, Mode::DirectInventory);
+    CAPTURE(mode);
+    nlohmann::json request{{"name", "child"}, {"parent_id", parent}};
+    if (mode == Mode::InventoryProducer) {
+        inventory.upsert("device", "custom", R"({"field1":"match"})", 1);
+        request["conditions"] = nlohmann::json::parse(
+            R"([{"plugin":"custom","field":"field1","op":"exists","value":""}])");
+    } else {
+        request["source_kind"] = mode == Mode::DirectManual ? "manual_curate" : "inventory_query";
+    }
+    const auto path = mode == Mode::InventoryProducer ? "/api/v1/result-sets/from-inventory-query"
+                                                      : "/api/v1/result-sets";
+    int status = 0;
+    const auto body = h.post(path, request.dump(), status);
+    REQUIRE(status == 404);
+    CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().action == "result_set.access");
+    CHECK(h.audits.back().target_id == parent);
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail == "not found or not owned");
+    yuzu::test::check_child_insert_rollback(db.dsn(), parent);
+}
+
+TEST_CASE("from-inventory-query: a failed continuation does not create a partial child",
+          "[pg][result_set][async][inventory][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const auto ids = yuzu::test::seed_paged_inventory(db.dsn());
+    const auto parent = h.seed_materialized("paged-parent", ids);
+    using Fault = yuzu::test::ParentReadFault;
+    const auto fault =
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
+                 Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
+    CAPTURE(fault);
+    std::string cause;
+    if (fault == Fault::MissingPayload)
+        yuzu::test::lose_inventory_payload(db.dsn());
+    else if (fault == Fault::Vanished)
+        yuzu::test::hide_parent_in_paging_snapshot(db.dsn());
+    else if (fault == Fault::CatalogPermission)
+        yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
+    else if (fault == Fault::SilentOmission) {
+        yuzu::test::hide_indexed_parent_members(db.dsn());
+        cause = "coverage_mismatch";
+    } else if (fault == Fault::StaleOrdering) {
+        const auto reason = yuzu::test::seed_stale_result_set_collation(db.dsn());
+        cause = reason == "version mismatch" ? "version_mismatch" : "version_unavailable";
+    } else
+        yuzu::test::fail_on_second_result_page(db.dsn());
+
+    if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
+        h.throw_on_audit_action = "result_set.create";
+    int status = 0;
+    auto request = nlohmann::json::parse(
+        R"({"name":"child","conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})");
+    request["parent_id"] = parent;
+    const auto body = h.post("/api/v1/result-sets/from-inventory-query", request.dump(), status);
+    REQUIRE(status == (fault == Fault::Vanished ? 404 : 503));
+    CHECK(h.metrics.counter("yuzu_server_result_set_ordering_refused_total").value() ==
+          (cause.empty() ? 0.0 : 1.0));
+    if (fault == Fault::Vanished) {
+        CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().action == "result_set.access");
+        CHECK(h.audits.back().result == "denied");
+        CHECK(h.audits.back().detail == "not found or not owned");
+    } else if (fault == Fault::MissingPayload) {
+        CHECK(body["error"]["message"] == "inventory store degraded");
+        CHECK(body["error"]["retry_after_ms"] == 5000);
+        CHECK(h.last_sec_audit_failed == "true");
+    } else if (fault == Fault::CatalogPermission) {
+        CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
+        const auto& detail = body["error"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(h.last_sec_audit_failed == "true");
+        CHECK(detail.at("remediation") ==
+              "restore catalog privileges for the Yuzu PostgreSQL role");
+    } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
+        CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
+              std::string::npos);
+        const auto& detail = body["error"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "check database collation and parent membership, then retry only after repair");
+        const auto expected = "reason=ordering_unavailable source_kind=inventory_query cause=" + cause;
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().detail == expected);
+    } else {
+        CHECK(body["error"]["message"].get<std::string>().find("parent set's members") !=
+              std::string::npos);
+        CHECK(body["error"]["retry_after_ms"] == 5000);
+        REQUIRE_FALSE(h.audits.empty());
+        CHECK(h.audits.back().detail == "reason=store_degraded source_kind=inventory_query");
+    }
+    auto count = h.store->count_for_owner_checked("operator-1");
+    REQUIRE(count.has_value());
+    CHECK(*count == 1);
+}
+
 TEST_CASE("from-inventory-query: a degraded members-table read on the parent-narrowing loop "
           "refuses rather than materialising an unnarrowed result set (#4306 finding 3)",
           "[pg][result_set][async][inventory][security][4306]") {
@@ -4780,6 +4902,61 @@ TEST_CASE("GET /api/v1/result-sets and /{id}/members: a malformed limit is a 400
         REQUIRE(ok);
         CHECK(ok->status == 200);
     }
+}
+
+TEST_CASE("GET /api/v1/result-sets/{id}/members: deletion after ownership check refuses "
+          "the page instead of reporting a successful end of membership",
+          "[pg][result_set][pagination][8595]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto id = h.seed_materialized("vanishing-members", {"a", "b"});
+    std::string path = "/api/v1/result-sets/" + id + "/members?limit=1";
+
+    const bool continuation = GENERATE(false, true);
+    CAPTURE(continuation);
+    if (continuation) {
+        const auto first = h.sink.Get(path);
+        REQUIRE(first);
+        REQUIRE(first->status == 200);
+        const auto cursor =
+            nlohmann::json::parse(first->body).at("data").at("next_cursor").get<std::string>();
+        REQUIRE_FALSE(cursor.empty());
+        path += "&cursor=" + cursor;
+    }
+
+    // Exercise both sides of the ownership check with a healthy or degraded sink.
+    enum class AuditResult { Persisted, Rejected, Threw };
+    const auto audit = GENERATE(AuditResult::Persisted, AuditResult::Rejected, AuditResult::Threw);
+    const bool delete_before_request = GENERATE(false, true);
+    CAPTURE(audit, delete_before_request);
+    h.audits.clear();
+    h.audit_ok = audit != AuditResult::Rejected;
+    if (audit == AuditResult::Threw)
+        h.throw_on_audit_action = "result_set.access";
+    bool deleted = false;
+    auto remove_set = [&] { deleted = h.store->delete_set(id).has_value(); };
+    if (delete_before_request)
+        remove_set();
+    else
+        h.on_fleet_read = remove_set;
+    const auto res = h.sink.Get(path);
+    REQUIRE(deleted);
+    REQUIRE(res);
+    REQUIRE(res->status == 404);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits.front().action == "result_set.access");
+    CHECK(h.audits.front().result == "denied");
+    CHECK(h.audits.front().target_id == id);
+    CHECK(h.audits.front().detail == "not found or not owned");
+    if (audit == AuditResult::Persisted)
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    else
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.at("error").at("message").get<std::string>().starts_with("RESULT_SET_NOT_FOUND"));
+    CHECK_FALSE(body.contains("data"));
 }
 
 TEST_CASE("GET /api/v1/result-sets/{id}/members: a degraded members-table read refuses "
@@ -6805,6 +6982,23 @@ TEST_CASE("REST from-inventory-query: a device with a non-comparable version mak
     const auto with = child_of(parent_of({"dev-ok", "dev-build"}), "with");
     CHECK(with["agents_unanswered"] == 1);
     CHECK(with["partial"] == true);
+
+    SECTION("parent paging retains both unjudged causes without admitting either device") {
+        exec_sql(db.dsn(),
+                 "INSERT INTO inventory_store.inventory_data (agent_id, plugin, data_json, collected_at) "
+                 "SELECT 'dev-heavy', 'other-' || i, '{}', 100 FROM generate_series(1, " +
+                     std::to_string(kBulkReadMaxRowsPerAgent + 1) + ") AS g(i)");
+        const auto mixed = child_of(parent_of({"dev-ok", "dev-heavy", "dev-build"}), "mixed");
+        CHECK(mixed.at("excluded_agent_count") == 1);
+        CHECK(mixed.at("agents_unanswered") == 2);
+        CHECK(mixed.at("partial") == true);
+        CHECK(h.store->members(mixed.at("id").get<std::string>(), "", 100, next_member) ==
+              std::vector<std::string>{"dev-ok"});
+        const auto no_matches = child_of(parent_of({"dev-heavy", "dev-build"}), "unjudged");
+        CHECK(no_matches.at("device_count") == 0);
+        CHECK(no_matches.at("agents_unanswered") == 2);
+        CHECK(no_matches.at("partial") == true);
+    }
 
     SECTION("a definitive match on another condition keeps the set complete") {
         auto only = h.post("/api/v1/result-sets/from-inventory-query",

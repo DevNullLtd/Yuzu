@@ -51,7 +51,7 @@
 #include "route_inventory.hpp"
 #include "step_up_policy.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 #include <atomic>

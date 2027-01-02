@@ -31,15 +31,21 @@
 ///
 /// What render() builds:
 ///   - path: each segment is a pack constant used as is, a variable encoded as one path segment,
-///     or the wire key (a body-carried class A key or a class C key only); then joined under
-///     `path_prefix` (join_and_canonicalise). A constant that is "." or holds ".." is refused
-///     (Path): the join alone would accept "..." and "a..b".
+///     the wire key (a body-carried class A key or a class C key only), or the job reference
+///     (`RenderInput::job_ref`) encoded as one path segment; then joined under `path_prefix`
+///     (join_and_canonicalise). A constant that is "." or holds ".." is refused (Path): the join
+///     alone would accept "..." and "a..b".
 ///   - query: `name=value` joined by "&" after a "?", in definition order, values percent-encoded;
 ///     no query, no "?". A key filter value (KeyFilter) is built as `field=<wire key>`
 ///     (build_equality_filter) and percent-encoded as one value, so the check request of a class C
 ///     mutation holds `name=field%3Dkey`. A key filter renders only in a query value of a read
-///     with `matches`, and anywhere else it is BadDefinition. The path and query together are at
-///     most kMaxPathAndQueryBytes.
+///     with `matches`, and anywhere else it is BadDefinition. A job reference in a query value is
+///     percent-encoded as one value. The path and query together are at most
+///     kMaxPathAndQueryBytes.
+///   - a job reference is a path segment or a query value only. A definition that has one needs
+///     `RenderInput::job_ref` to pass is_job_reference, else BadServerValue, found where the part
+///     is met. In a header value or a body it is BadDefinition. A definition without one ignores
+///     `job_ref`.
 ///   - headers: in definition order, each value the concatenation of its parts. A variable part is
 ///     checked for control and non-ASCII bytes, then the WHOLE value is checked (control bytes,
 ///     non-ASCII bytes, a leading or trailing space) and held to kMaxHeaderValueBytes. An empty
@@ -125,6 +131,10 @@ struct RenderInput {
     /// default. A definition without that placeholder ignores it; one with it needs a valid
     /// wire-key-shaped value (is_wire_key) or render refuses with BadServerValue.
     std::string_view request_id{};
+    /// The job reference the vendor returned, for a definition whose path or query holds a job
+    /// reference part. Empty by default. A definition without that part ignores it; one with it
+    /// needs a value that passes is_job_reference or render refuses with BadServerValue.
+    std::string_view job_ref{};
 };
 
 /// Why a request was not rendered. `kCount` is the number of codes, not a code.
@@ -140,7 +150,7 @@ enum class RenderFault : std::uint8_t {
     HeaderValue,         ///< a header value is refused, or is over kMaxHeaderValueBytes
     AuthHeaderClash,     ///< the auth header is also a header of the request
     BadAuthHeader,  ///< auth header name: scheme takes none, or connection_header_allowed fails
-    BadServerValue, ///< a value the server supplies (the request id) is empty or not a valid id
+    BadServerValue, ///< the request id or the job reference is empty or not valid
     BadDefinition,  ///< the definition cannot be rendered as written (not validated)
     Unimplemented,  ///< an enumerator with no case (the sweep tests catch this)
     kCount,

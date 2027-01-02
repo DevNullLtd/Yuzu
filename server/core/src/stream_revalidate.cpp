@@ -1,6 +1,6 @@
 #include "stream_revalidate.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <algorithm>
 #include <cstddef>

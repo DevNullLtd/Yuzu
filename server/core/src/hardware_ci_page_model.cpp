@@ -4,7 +4,7 @@
 #include "list_keyset.hpp"               // the strict base64url codec shared by every cursor
 #include "model_param_helpers.hpp"       // shared param/cursor helpers (one copy across models)
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <algorithm>
 #include <charconv>

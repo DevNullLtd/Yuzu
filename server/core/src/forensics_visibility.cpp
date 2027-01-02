@@ -5,7 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "auth_routes.hpp"
 #include "dispatch_destructive_gate.hpp" // kForensicsSecurable

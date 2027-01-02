@@ -22,7 +22,7 @@
 #include <string>
 
 #include <httplib.h>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "http_route_sink.hpp"
 #include "outbound_pack_admin.hpp"

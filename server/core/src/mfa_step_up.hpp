@@ -82,7 +82,7 @@
 
 #include "mfa_factor_state.hpp"
 #include "rest_a4_envelope.hpp"
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 #include <chrono>
