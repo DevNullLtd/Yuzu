@@ -31,6 +31,9 @@ namespace ie = instruction_execute;
 
 /// One increment per answer of the results read, at its three exits (see `handle_results`).
 constexpr const char* kResultsMetric = "yuzu_file_search_job_results_total";
+/// The job runner's counter of audit rows that did not persist; the create rows written here count
+/// on it too.
+constexpr const char* kAuditFailedMetric = "yuzu_file_search_job_audit_failed_total";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
 
@@ -205,6 +208,17 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
     return ::yuzu::log_token(approval_id.substr(0, 8));
 }
 
+/// How an audit row names a selector: the expression, bounded and neutralised, and its arm.
+[[nodiscard]] std::string selector_text(const software_sync::Selector& sel) {
+    return "scope=" + software_sync::audit_token(sel.expr) +
+           " arm=" + std::string(dispatch_arm_label(sel.arm));
+}
+
+/// The end of a create row of a selector request; empty for one that names its devices by id.
+[[nodiscard]] std::string selector_tail(const api::CreateRequest& rq) {
+    return rq.selector ? " " + selector_text(*rq.selector) : std::string{};
+}
+
 /// The creator needs an approval and named none: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
@@ -217,7 +231,7 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
                                  std::string_view cause = {}) {
         if (metrics != nullptr)
             metrics->counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).increment();
-        (void)audit(result, std::string("reason=") + reason + std::string(cause));
+        (void)audit(result, std::string("reason=") + reason + std::string(cause) + selector_tail(rq));
         return refused(reason);
     };
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
@@ -227,7 +241,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         // row. Under `role_or_approval`, `create` judged it moments ago and passed: a fault since.
         if (rule == ApprovalRule::approval_always && subject.error() != "unavailable")
             (void)audit("denied", "reason=" + subject.error() +
-                                      " targets=" + std::to_string(rq.agent_ids.size()));
+                                      " targets=" + std::to_string(rq.agent_ids.size()) +
+                                      selector_tail(rq));
         return refused(subject.error());
     }
     const auto pending = p.pending_count_for(username);
@@ -237,7 +252,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         return refuse_mint(ie::kReasonApprovalCapReached, "denied");
     // ADR-0033 section 9: no audit row, no mutation. The attempt is written before the mint, and a
     // row that does not persist mints nothing.
-    if (!audit("attempted", "step=approval_mint targets=" + std::to_string(rq.agent_ids.size())))
+    if (!audit("attempted", "step=approval_mint targets=" + std::to_string(rq.agent_ids.size()) +
+                                selector_tail(rq)))
         return refused("audit_unavailable");
     auto minted = p.mint(username, *subject);
     if (!minted) {
@@ -247,8 +263,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
     }
     // The outcome row reports what the mint did: set-and-proceed, its loss is flagged on the
     // response (`Sec-Audit-Failed`).
-    (void)audit("pending", "approval=" + head_of(*minted) +
-                               " targets=" + std::to_string(rq.agent_ids.size()));
+    (void)audit("pending", "approval=" + head_of(*minted) + " targets=" +
+                               std::to_string(rq.agent_ids.size()) + selector_tail(rq));
     return {StartOutcome::Kind::pending_approval, std::move(*minted), {}};
 }
 
@@ -270,7 +286,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
             return {StartOutcome::Kind::joined, (*started)->job_id, {}};
         // ADR-0033 section 9: the attempt is written before the spend, and a row that does not
         // persist spends nothing and creates nothing. A joined answer wrote no row.
-        if (!audit("attempted", "step=approval_spend approval=" + head_of(rq.approval_id)))
+        if (!audit("attempted",
+                   "step=approval_spend approval=" + head_of(rq.approval_id) + selector_tail(rq)))
             return refused("audit_unavailable");
         const auto spent = p.spend(rq.approval_id, username, request_match(*subject));
         // A store that cannot answer spends nothing and creates nothing. Every other refusal of the
@@ -287,11 +304,12 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         p.create(rq.spec, rq.agent_ids, rq.confirm, username, rq.approval_id, origin));
 }
 
-} // namespace
-
-StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
-                   const api::CreateRequest& rq, const std::string& username,
-                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+/// The create sequence for a request that names its devices by id.
+[[nodiscard]] StartOutcome create_or_approve(const Ports& ports, yuzu::MetricsRegistry* metrics,
+                                             ApprovalRule rule, const api::CreateRequest& rq,
+                                             const std::string& username,
+                                             const FileSearchJobRunner::Origin& origin,
+                                             const CreateAudit& audit) {
     if (!rq.approval_id.empty())
         return ticket_arm(ports, rq, username, origin, audit);
     if (rule == ApprovalRule::role_or_approval) {
@@ -300,6 +318,71 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
             return from_create(std::move(made));
     }
     return mint_approval(ports, metrics, rule, rq, username, audit);
+}
+
+/// The devices a `scope` / `scope_expression` request names, or the refusal token. Runs before
+/// anything is judged, minted or spent. An answer the server cannot give is `unavailable`, never
+/// the fleet and never nobody.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+resolve_selector(const Ports& p, const auth::Session& session, const software_sync::Selector& sel) {
+    const std::optional<bool> unfiltered = p.caller_unfiltered(session);
+    const std::optional<bool> fleet_admin = p.fleet_admin(session);
+    if (!unfiltered || !fleet_admin)
+        return std::unexpected("unavailable");
+    // A failed visibility read is never "sees no device": `caller_unfiltered` then has no answer
+    // and the resolver aborts. The second ask guards an answer that changed between two reads, so
+    // a refusal of all devices, or an empty set, is believed only while it stays the same.
+    const auto visibility_held = [&] { return p.caller_unfiltered(session) == unfiltered; };
+    // Who may name all devices is software sync's rule, decided before the fleet is read.
+    if (software_sync::fleet_wide_denied(sel.arm, *unfiltered, *fleet_admin))
+        return std::unexpected(visibility_held() ? "fleet_wide_required" : "unavailable");
+    software_sync::Resolved out = p.resolve(session, sel);
+    using Status = software_sync::Resolved::Status;
+    if (sel.arm == DispatchArm::Scope && out.status == Status::InvalidScope)
+        return std::unexpected("invalid_scope"); // the parser's own text is not echoed
+    // One answer for a result set that is absent, another account's, failed or incomplete, so it
+    // does not say whether the set exists.
+    if (sel.arm == DispatchArm::Scope && out.status == Status::Aborted && out.abort_permanent)
+        return std::unexpected("result_set_unusable");
+    // A list that may be missing devices, or a resolver that disagrees about the caller's
+    // visibility, is not a target set.
+    if (out.status != Status::Ok || out.partial_list || out.caller_unfiltered != *unfiltered)
+        return std::unexpected("unavailable");
+    if (out.ids.empty() && !visibility_held())
+        return std::unexpected("unavailable");
+    return std::move(out.ids);
+}
+
+} // namespace
+
+StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
+                   const api::CreateRequest& rq, const auth::Session& session,
+                   const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+    // Every create row written from here is counted when it does not persist, on both surfaces.
+    const CreateAudit counted = [&](std::string_view result, const std::string& detail_text) {
+        const bool persisted = audit(result, detail_text);
+        if (!persisted && metrics != nullptr)
+            metrics->counter(kAuditFailedMetric).increment();
+        return persisted;
+    };
+    if (!rq.selector)
+        return create_or_approve(ports, metrics, rule, rq, session.username, origin, counted);
+    auto ids = resolve_selector(ports, session, *rq.selector);
+    if (!ids) {
+        // A refusal of the selector is the caller's and leaves one `denied` row; a fault of the
+        // server leaves none. An expression the scope ladder could not evaluate also has the
+        // ladder's own rows (`resolve`).
+        if (ids.error() != "unavailable")
+            (void)counted("denied", "reason=" + ids.error() + " " + selector_text(*rq.selector));
+        return refused(ids.error());
+    }
+    // From here a selector request is the id request of the devices it names: the same judgment,
+    // approval subject and audit counts. Every create row of it also names the selector.
+    api::CreateRequest named = rq;
+    named.agent_ids = std::move(*ids);
+    FileSearchJobRunner::Origin named_origin = origin;
+    named_origin.target_selector = selector_text(*rq.selector);
+    return create_or_approve(ports, metrics, rule, named, session.username, named_origin, counted);
 }
 
 FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
@@ -312,7 +395,8 @@ FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for
             .source_ip = std::move(ev.source_ip),
             .user_agent = std::move(ev.user_agent),
             .session_id = std::move(ev.session_id),
-            .principal_class = std::move(ev.principal_class)};
+            .principal_class = std::move(ev.principal_class),
+            .target_selector = {}}; // `start` fills it for a selector request
 }
 
 void count_results(yuzu::MetricsRegistry* metrics, std::string_view result) {
@@ -328,7 +412,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
     detail::ensure_correlation_id(res);
     const Ports& p = d.ports;
     if (!wired(d) || !p.precheck || !p.create || !p.find_started || !p.spend || !p.pending_count_for ||
-        !p.mint)
+        !p.mint || !p.caller_unfiltered || !p.fleet_admin || !p.resolve)
         return send_unconfigured(res);
     const auto session = admit(d, req, res, kCreateVerb, true, "");
     if (!session)
@@ -350,7 +434,7 @@ void handle_create(const Deps& d, const httplib::Request& req, httplib::Response
                                              kTargetType, "", detail_text);
     };
     const StartOutcome out = start(d.ports, d.metrics, ApprovalRule::role_or_approval, *parsed,
-                                   session->username, origin, audit);
+                                   *session, origin, audit);
     if (out.kind == StartOutcome::Kind::refused)
         return send_token(res, out.token);
     send_data(res, 202, api::start_json(out.kind, out.id));

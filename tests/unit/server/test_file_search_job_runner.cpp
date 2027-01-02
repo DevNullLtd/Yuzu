@@ -2136,7 +2136,13 @@ TEST_CASE("FileSearchJobRunner: the row cap counts distinct matches across a cur
     CHECK_FALSE(fx.device(job, "agent-1").row_capped);
     CHECK(fx.device(job, "agent-1").state == "in_flight");
 
-    reply(ok_answer(match_rows(40, 51))); // eleven new: the 51st does not fit
+    reply(ok_answer(match_rows(40, 51), "c3")); // eleven new: the 51st does not fit
+    // The page is full, the search is not over: the device is sent the cursor again.
+    CHECK(fx.device(job, "agent-1").state == "in_flight");
+    CHECK(fx.device(job, "agent-1").row_capped);
+    CHECK(fx.sent.back().parameters.at("cursor") == "c3");
+
+    reply(ok_answer(match_rows(51, 55))); // the last slice: nothing more fits
     const auto row = fx.device(job, "agent-1");
     CHECK(row.state == "capped");
     CHECK(row.row_capped);
@@ -2608,7 +2614,8 @@ TEST_CASE("FileSearchJobRunner create writes one denied row for every refusal th
         .arming_check = [&](const std::string&, const std::string&, const std::string&,
                             const std::unordered_map<std::string, std::string>&) { return arming; },
     }};
-    const FileSearchJobRunner::Origin origin{"Operator", "10.0.0.7", "curl/8", "sess-1", "human"};
+    const FileSearchJobRunner::Origin origin{"Operator", "10.0.0.7", "curl/8",
+                                            "sess-1",   "human",    ""};
     const auto attempt = [&](const FileSearchJobRunner::JobSpec& shape, std::vector<std::string> ids,
                              bool confirm) {
         const auto made = runner.create(shape, std::move(ids), confirm, "alice", {}, origin);
@@ -2765,6 +2772,24 @@ TEST_CASE("FileSearchJobRunner create writes its requested row before the job, a
     REQUIRE(fx.audit_log.rows.size() == 1); // the one row that was tried
     CHECK(fx.store->list_active().value().size() == 1); // only the first job
     CHECK(fx.sent.empty());
+}
+
+TEST_CASE("FileSearchJobRunner create rows carry the selector that named the devices",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    FileSearchJobRunner::Origin origin;
+    origin.target_selector = "scope=group:g1 arm=group";
+
+    REQUIRE(runner.create(spec(), agents(3), false, "alice", {}, origin).has_value());
+    CHECK(fx.audit_log.rows.back().result == "requested");
+    CHECK(fx.audit_log.rows.back().detail ==
+          "targets=3 confirmed=false kinds=files root=/srv pattern=*.log scope=group:g1 arm=group");
+    CHECK_FALSE(runner.create(spec(), {}, false, "alice", {}, origin).has_value());
+    CHECK(fx.audit_log.rows.back().result == "denied");
+    CHECK(fx.audit_log.rows.back().detail == "reason=empty_targets targets=0 confirmed=false "
+                                             "kinds=files root=/srv pattern=*.log "
+                                             "scope=group:g1 arm=group");
 }
 
 TEST_CASE("FileSearchJobRunner create writes a failure row when the store fails after the requested row",

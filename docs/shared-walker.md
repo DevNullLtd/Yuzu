@@ -144,8 +144,9 @@ restated here because they are defaults pending load testing.
 
 ## 7. Searching many devices
 
-A job runs one `search` on each of a named list of devices, in slices, as the account that created it, and
-goes on across scheduler turns until every device has settled or the job's window ends it. The server keeps
+A job runs one `search` on each of its devices, in slices, as the account that created it, and goes on
+across scheduler turns until every device has settled or the job's window ends it. Its devices are named by
+ids, by a scope, by a group or as all devices, and are fixed when the job is created. The server keeps
 each device's position, restarts a device's search once if the device refuses its position, and records each
 device's outcome.
 
@@ -164,16 +165,12 @@ device's outcome.
   `Response:Read`, over the devices that grant covers, and a page read is audited.
 - **Reading the verdict.** Job status `complete` means every device settled, not that every device
   answered. Read each device's `state` and `coverage` before treating a complete job as a full answer.
-- **A device ending `capped`.** The job keeps a small, fixed page of matches per device. A device whose
-  matches do not fit ends `capped` and its search is not continued; `row_capped` says so on the page.
+- **A device ending `capped`.** The job keeps a small, fixed page of matches per device. A device that
+  filled its page is searched to the end and marked `row_capped`; when its search finishes it reads `capped`.
 
 Every field, reason token, limit and audit row is in the REST reference under
 [File Search Jobs](user-manual/rest-api.md#file-search-jobs), and each MCP tool's gates are in
 [mcp.md](user-manual/mcp.md).
-
-**Proposed (ADR-3013 D10, not built):** a job's target set may come from a scope, a group or all
-devices. A device's search continues past the retained page and the answer reports coverage and the
-completeness of the retained matches as two separate facts.
 
 ## 8. From YAML
 
@@ -307,7 +304,6 @@ The same facts as the ADR's Migration debt table, read by decision.
 | D5 The walk protects the device | Load checks run in `files` `search`, `search_dir` and `find_by_hash` and in `certificates` `walk`; `certificates` `scan` takes one load reading before its first stage; `components` reads the load before each slice and paces on the shared governor. `files` `search` (with `search_dir`, `find_by_hash` and `package_files`), `certificates` `walk` and `components` each keep a per-device slot of their own. | One bound on walk slices at once on a device, shared across plugins. |
 | D8 The walk lists; reading is separate | The header read of `files` `search` and the digest read of `find_by_hash` re-open each candidate by its path from the root, one open per directory level. | A held-directory model where the walk can offer one, under ADR-3008 and ADR-3010 in their own change. |
 | D9 One vocabulary | `files` `search`, `search_dir` and `find_by_hash` compare names by the per-OS rule and state it in the `search` row. The other actions compare in their own way. | Every consumer reports the same kinds of fact in the same way. |
-| D10 A walk across the estate | A job over an explicit list of devices; a device ends `capped` at the retained bound. | A target set from a scope, a group or all devices; the search continues past the retained page. |
 | D11 Every surface reaches the same walk | REST, MCP and the YAML definition start and read the search. No console page starts or reads an estate job. A workflow step carries no parameters and is recorded from the dispatch acknowledgment, not from the devices' answers. | The console reaches the job. A step carries parameters and reads the typed outcome. |
 | D13 Consumers move wholesale | `files` `search`, `search_dir` and `find_by_hash` are wholly on the framework; `certificates` partly; `components` is on it. | Every plugin that walks does so on the framework alone, under the names `files`, `components` and `certificates`. |
 

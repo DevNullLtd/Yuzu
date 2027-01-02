@@ -28,6 +28,10 @@ Required statements (each is one requirement id below):
     the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
     shared with the administrator check, answered through the shared creator-admin helper;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
+  * the file search job routes' three selector reads are bound (the visibility answer and the
+    resolve each taken from one gathering with its failed-read report, the fleet-admin grant), a
+    grant read that could not be made answers unknown, and only the scope ladder's typed permanent
+    reasons set `abort_permanent`;
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
   * the dashboard results fragment's audit sink (set_persist_audit_fn) is wired before its
@@ -204,6 +208,37 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"(?P<k>mcp_server_->set_file_search_job_deps\(\{\.ports=file_search_job_ports,)",
      "the MCP file search job tools must be wired with the ports the routes use (their results tool "
      "asks the server's fleet read gate)"),
+    # The three selector reads of a `scope` / `scope_expression` file search job, and the fail-closed
+    # answers under them. Not Forensics wiring: this gate holds the route's server.cpp rows.
+    ("file-search-selector-unfiltered",
+     r"file_search_job_ports\.caller_unfiltered=\[this\]\(const auth::Session&sess\)->std::optional<bool>\{"
+     r"bool unreadable=false;const auto visible=yuzu::server::authz::gather_exec_visible\("
+     r"sess,exec_visible_sources\(\),&unreadable\);"
+     r"(?P<k>if\(unreadable\)return std::nullopt;)"
+     r"return!visible\.has_value\(\);\};",
+     "the visibility answer and its failed-read report must come from one gathering: a failed read "
+     "narrows the set to deny-all, which is not an answer"),
+    ("file-search-selector-fleet-admin",
+     r"(?P<k>file_search_job_ports\.fleet_admin=\[this\]\(const auth::Session&sess\)\{"
+     r"return fleet_admin_grant\(sess\);\};)",
+     "the all-devices rule must ask the fleet-admin grant, which can answer `unknown`"),
+    ("file-search-selector-resolve",
+     r"(?P<k>file_search_job_ports\.resolve=\[this\]\(const auth::Session&sess,const yuzu::server::"
+     r"software_sync::Selector&sel\)\{return software_sync_resolve\(sess,sel,\"file-search-scope-\",true\);\};)",
+     "a selector is resolved by the confined sync resolver, under the session asking, and refused "
+     "when the session's visibility cannot be read"),
+    ("file-search-selector-resolve-report",
+     r"bool unreadable=false;const auto visible=yuzu::server::authz::gather_exec_visible\("
+     r"sess,exec_visible_sources\(\),&unreadable\);(?P<k>auto resolved=software_sync::resolve_targets\("
+     r"sel,visible,ex,refuse_unreadable_visibility&&unreadable\);)",
+     "the resolver must get the failed-read report of the very gathering it intersects with"),
+    ("fleet-admin-unread-answer",
+     r"(?P<k>if\(!admin&&unreadable\)return std::nullopt;)",
+     "a grant read the answer needed and could not make is unknown, never `not an administrator`"),
+    ("scope-abort-permanent",
+     r"(?P<k>out\.abort_permanent=ladder\.abort_reason==yuzu::server::ScopeAbortReason::OwnerCheckFailed\|\|"
+     r"ladder\.abort_reason==yuzu::server::ScopeAbortReason::ResultSetUnusablePermanent;)",
+     "only the ladder's two typed permanent reasons refuse a result set as unusable"),
     ("workflow-set",
      r"(?P<k>wf_deps\.forensics_plugins=" + _FP + r";).*?workflow_routes_->register_routes\(",
      "the workflow routes (executions drawer, bundle paths) must receive the plugin set"),
@@ -337,6 +372,8 @@ COUNTED: list[tuple[str, str, int, str]] = [
      "the web thread starts at exactly one site (ORDER_ANCHORS measures against it)"),
     ("file-search-job-ports", r"(?P<k>file_search_job_routes::make_ports\()", 1,
      "the file search job ports are bound once and shared by the routes and the MCP tools"),
+    ("fleet-admin-unreadable-reads", r"(?P<k>unreadable=!granted\.has_value\(\);)", 2,
+     "both grant reads of fleet_admin_grant (engine and RBAC) must record that they could not read"),
 ]
 
 # COUNTED rows whose count is EXACT, not a minimum: a second occurrence of one of these anchors

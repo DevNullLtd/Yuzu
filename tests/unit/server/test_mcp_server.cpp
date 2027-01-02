@@ -76894,6 +76894,17 @@ struct FileSearchJobFakes {
                 return std::unexpected(yuzu::server::SubmitError{.kind = *mint_failure});
             return std::string("A1B2C3D4E5F6G7H8");
         };
+        // Bound as the server binds them; these cases name devices by id, so none is called.
+        d.ports.caller_unfiltered = [](const yuzu::server::auth::Session&) {
+            return std::optional<bool>{true};
+        };
+        d.ports.fleet_admin = [](const yuzu::server::auth::Session&) {
+            return std::optional<bool>{true};
+        };
+        d.ports.resolve = [](const yuzu::server::auth::Session&,
+                             const yuzu::server::software_sync::Selector&) {
+            return yuzu::server::software_sync::Resolved{};
+        };
         d.ports.view = [this](const std::string& id, const std::string&)
             -> std::expected<Store::JobView, std::string> {
             calls.push_back("view");
@@ -77382,6 +77393,13 @@ TEST_CASE("MCP file search job: the create schema's bounds equal the constants t
     CHECK(props.at("pattern").at("maxLength").get<std::size_t>() == fsj_rules::kMaxPatternBytes);
     CHECK(props.at("approval_id").at("maxLength").get<std::size_t>() ==
           fsj_rules::kMaxApprovalIdBytes);
+    namespace sync = yuzu::server::software_sync;
+    CHECK(props.at("scope").at("maxLength").get<std::size_t>() == sync::kMaxIdLen);
+    CHECK(props.at("scope_expression").at("maxLength").get<std::size_t>() ==
+          sync::kMaxExpressionLen);
+    // Exactly one of agent_ids, scope and scope_expression is the handler's rule, so none of the
+    // three is required on its own.
+    CHECK(schema.at("required") == nlohmann::json::array({"root", "pattern"}));
 }
 
 TEST_CASE("MCP file search job: a service-scoped token is refused on all four tools",

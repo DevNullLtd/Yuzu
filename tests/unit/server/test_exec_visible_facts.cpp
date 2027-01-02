@@ -328,6 +328,63 @@ TEST_CASE("exec visible facts: sessions that are not service-scoped follow their
     }
 }
 
+TEST_CASE("exec visible facts: the gathering reports a failed read of its own, apart from a "
+          "caller that sees nothing",
+          "[pg][authz][exec_visible]") {
+    Rig r;
+    const auto s = session("operator");
+    bool failed = false;
+    const auto gather = [&](const auth::Session& who) {
+        return authz::gather_exec_visible(who, r.sources(), &failed);
+    };
+
+    SECTION("answered reads are not reported, a definite none included") {
+        failed = true;
+        require_confined(gather(s), {});
+        CHECK_FALSE(failed);
+        r.group_grant(r.gP, "operator");
+        require_confined(gather(s), {"agent-p", "agent-other"});
+        CHECK_FALSE(failed);
+        r.grant("operator");
+        CHECK_FALSE(gather(s).has_value());
+        CHECK_FALSE(failed);
+    }
+    SECTION("a fleet-wide grant that cannot be read: nothing, reported") {
+        r.grant("operator");
+        r.sql("ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone");
+        require_confined(gather(s), {});
+        CHECK(failed);
+    }
+    SECTION("group grants that cannot be read: nothing, reported") {
+        r.group_grant(r.gP, "operator");
+        r.sql("ALTER TABLE management_group_store.management_group_roles "
+              "RENAME TO management_group_roles_gone");
+        require_confined(gather(s), {});
+        CHECK(failed);
+    }
+    SECTION("RBAC off decides without the grant reads: not reported") {
+        r.rbac.set_rbac_enabled(false);
+        r.sql("ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone");
+        CHECK_FALSE(gather(s).has_value());
+        CHECK_FALSE(failed);
+    }
+    SECTION("a service-scoped token: an unreadable tag store is reported") {
+        r.account("operator");
+        r.grant("operator");
+        require_confined(gather(token("operator")), {"agent-p", "agent-s"});
+        CHECK_FALSE(failed);
+        r.sql("ALTER TABLE tag_store.tags RENAME TO tags_gone");
+        require_confined(gather(token("operator")), {});
+        CHECK(failed);
+    }
+    SECTION("no RBAC store: nothing, reported") {
+        auto src = r.sources();
+        src.rbac = nullptr;
+        require_confined(authz::gather_exec_visible(s, src, &failed), {});
+        CHECK(failed);
+    }
+}
+
 TEST_CASE("exec visible facts: an engine principal reaches only what RBAC grants it",
           "[pg][authz][service_scope][minter][exec_visible]") {
     Rig r;

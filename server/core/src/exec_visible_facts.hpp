@@ -44,8 +44,14 @@ struct ExecVisibleSources {
 /// A failed read narrows to none, never to unfiltered. A service-scoped session's facts are its
 /// service's tagged agents plus, for the account that minted the token, whether it is active and
 /// the same RBAC facts an operator's session gives: the composer bounds the token by both.
+///
+/// `read_failed`, when given, says whether this answer rests on a read that failed: the reads of
+/// THIS call, judged by `decide_exec_visible_reads_available`. The set is the same with or without
+/// it. A caller that must not take a failed read for "sees no device" asks for it with the set it
+/// uses, instead of probing first and gathering again.
 [[nodiscard]] VisibleSet gather_exec_visible(const auth::Session& sess,
-                                             const ExecVisibleSources& src);
+                                             const ExecVisibleSources& src,
+                                             bool* read_failed = nullptr);
 
 /// WP06 F4: whether the reads `gather_exec_visible` depends on for `sess` can be answered now.
 /// `gather_exec_visible` narrows a failed read to "nothing visible" (fail closed); a caller that

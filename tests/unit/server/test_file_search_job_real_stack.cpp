@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -173,6 +174,13 @@ public:
     std::int64_t epoch{0};
     /// What the creator may see at dispatch: an unfiltered set, or a restricted one.
     authz::VisibleSet visible{std::nullopt};
+    // ---- what a selector is resolved with ----
+    /// False: the caller's visibility cannot be read.
+    bool visibility_readable{true};
+    /// The global ManagementGroup:Write answer for the caller.
+    bool fleet_admin{true};
+    /// Management groups and their members; an id absent from it is a group with no members.
+    std::map<std::string, std::vector<std::string>> groups;
     /// The runner's audit sink answers this, and keeps every row it was given.
     bool audit_ok{true};
     std::vector<AuditEvent> audit_rows;
@@ -699,9 +707,51 @@ using yuzu::server::test::TestRouteSink;
 
 constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 
-/// The three routes registered on a TestRouteSink over `make_ports(runner, jobs, approvals)`: the
-/// ONE production binding. The principal the routes see is `session`, which a case may change (an
-/// engine session, another user).
+/// `make_ports(runner, jobs, approvals)` plus the three selector ports, here over this stack's
+/// registry, groups and visible set. A copy of the server's binding: no test runs the server's own,
+/// which tests/test_forensics_tier_wiring_lexical.py holds in place.
+routes::Ports ports_for(Stack& fx, FileSearchJobRunner& runner) {
+    namespace software_sync = yuzu::server::software_sync;
+    routes::Ports ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+    ports.caller_unfiltered = [&fx](const yuzu::server::auth::Session&) -> std::optional<bool> {
+        if (!fx.visibility_readable)
+            return std::nullopt;
+        return !fx.visible.has_value();
+    };
+    ports.fleet_admin = [&fx](const yuzu::server::auth::Session&) {
+        return std::optional<bool>{fx.fleet_admin};
+    };
+    ports.resolve = [&fx](const yuzu::server::auth::Session& session,
+                          const software_sync::Selector& selector) {
+        software_sync::Expansion ex;
+        ex.all_ids = [&fx] { return fx.registry.all_ids(); };
+        ex.group_members =
+            [&fx](const std::string& id) -> std::optional<std::vector<std::string>> {
+            const auto group = fx.groups.find(id);
+            return group == fx.groups.end() ? std::vector<std::string>{} : group->second;
+        };
+        // The dispatch's own scope ladder over this registry.
+        ex.scope_matches = [&fx, &session](const std::string& expression) {
+            auto ladder = yuzu::server::resolve_scope_targets(
+                expression, session.username, nullptr,
+                [&](const yuzu::scope::Expression& parsed) {
+                    return fx.registry.evaluate_scope(parsed, nullptr, nullptr, nullptr,
+                                                      session.username);
+                },
+                {});
+            software_sync::ScopeExpansion out;
+            out.parse_error = std::move(ladder.parse_error);
+            out.matched = std::move(ladder.matched);
+            return out;
+        };
+        return software_sync::resolve_targets(selector, fx.visible, ex, !fx.visibility_readable);
+    };
+    return ports;
+}
+
+/// The three routes registered on a TestRouteSink over `ports_for`: the production binding of the
+/// job ports. The principal the routes see is `session`, which a case may change (an engine
+/// session, another user).
 struct Api {
     Stack& fx;
     yuzu::server::auth::Session session;
@@ -751,7 +801,7 @@ struct Api {
             return {.admitted = true, .scope = read_scope, .session = session};
         };
         deps.metrics = &fx.metrics;
-        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        deps.ports = ports_for(fx, runner);
         routes::register_file_search_job_routes(sink, std::move(deps));
     }
 
@@ -934,7 +984,9 @@ TEST_CASE("approval_always: an administrator is asked for an approval and the ap
     const routes::CreateAudit audit = [](std::string_view, const std::string&) { return true; };
     yuzu::server::file_search_job_api::CreateRequest request{.spec = spec(), .agent_ids = kOneAgent};
     const auto run = [&](routes::ApprovalRule rule) {
-        return routes::start(ports, &fx.metrics, rule, request, "alice", {}, audit);
+        yuzu::server::auth::Session alice;
+        alice.username = "alice";
+        return routes::start(ports, &fx.metrics, rule, request, alice, {}, audit);
     };
 
     const auto asked = run(routes::ApprovalRule::approval_always);
@@ -1377,7 +1429,7 @@ TEST_CASE("results route 4: two pages of a real job hold every stored row once, 
 
 namespace {
 
-/// The production MCP handler over the SAME `make_ports` binding the routes get.
+/// The production MCP handler over the SAME ports the routes get.
 struct Mcp {
     Stack& fx;
     yuzu::server::auth::Session session;
@@ -1395,7 +1447,7 @@ struct Mcp {
         session.auth_source = "api_token";
         session.mcp_tier = tier;
         yuzu::server::mcp::file_search_job_tools::Deps deps;
-        deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
+        deps.ports = ports_for(fx, runner);
         deps.audit_as_session = [](const httplib::Request&, const yuzu::server::auth::Session&,
                                    const std::string&, const std::string&, const std::string&,
                                    const std::string&, const std::string&,
@@ -1667,4 +1719,327 @@ TEST_CASE("MCP results: no answer is larger than the documented maximum and the 
         REQUIRE(sizes.size() > 1);
         CHECK(sizes.front() > fsj::kMcpResultsPageBytes); // the bound is not vacuous
     }
+}
+
+// ── a scope job under an approval: the approval covers the set it was asked for ─────────────────
+
+namespace {
+
+void add_agent(Stack& fx, const std::string& id) {
+    apb::AgentInfo info;
+    info.set_agent_id(id);
+    info.set_hostname(id + ".local");
+    (void)fx.registry.register_agent(info);
+}
+
+json all_devices_body(const std::string& approval_id = {}, const std::string& root = "/srv") {
+    json body{{"root", root}, {"pattern", "*.log"}, {"kinds", "files"}, {"scope", "__all__"}};
+    if (!approval_id.empty())
+        body["approval_id"] = approval_id;
+    return body;
+}
+
+/// Approves the ticket a `pending_approval` answer named.
+std::string approve_pending(Stack& fx, const json& data) {
+    REQUIRE(data.at("status") == "pending_approval");
+    const std::string id = data.at("approval_id");
+    REQUIRE(fx.approvals->approve(id, "second-reviewer", "").has_value());
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("scope job: an approval starts the job for the set it was asked for, and a repeat joins it "
+          "only while the set is unchanged",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+
+    const std::string ticket =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+    const auto started = api.create(all_devices_body(ticket));
+    REQUIRE(started->status == 202);
+    CHECK(data_of(*started).at("status") == "started");
+    const std::string job = data_of(*started).at("job_id");
+    CHECK(fx.job(job).total == 2);
+    CHECK(fx.job(job).approval_id == ticket);
+
+    const auto repeat = api.create(all_devices_body(ticket));
+    CHECK(data_of(*repeat).at("status") == "joined");
+    CHECK(data_of(*repeat).at("job_id") == job);
+
+    // A device connects, so the same request names another set, which this approval does not cover.
+    add_agent(fx, "agent-3");
+    const auto changed = api.create(all_devices_body(ticket));
+    CHECK(changed->status == 403);
+    CHECK(reason_of(*changed) == "approval_refused");
+    CHECK(active_jobs(fx) == 1);
+    CHECK(fx.job(job).total == 2); // the stored set is never resolved again
+}
+
+TEST_CASE("scope job: a set that changed between the request and its approval's use is refused",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+    const std::string ticket =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+
+    std::function<void()> undo;
+    SECTION("a device added") {
+        add_agent(fx, "agent-3");
+        undo = [&fx] { fx.registry.remove_agent("agent-3"); };
+    }
+    SECTION("a device removed") {
+        fx.registry.remove_agent("agent-2");
+        undo = [&fx] { add_agent(fx, "agent-2"); };
+    }
+    const auto refused = api.create(all_devices_body(ticket));
+    CHECK(refused->status == 403);
+    CHECK(reason_of(*refused) == "approval_refused");
+    CHECK(active_jobs(fx) == 0);
+    CHECK(approval_row(*fx.approvals, ticket).consumed_at == 0);
+
+    // With the set it was asked for, the approval still works.
+    undo();
+    CHECK(data_of(*api.create(all_devices_body(ticket))).at("status") == "started");
+}
+
+TEST_CASE("scope job: an approval asked for on one surface is spent on the other",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    add_agent(fx, "agent-2");
+    Api api(fx, runner);
+
+    Mcp spender(fx, runner, "operator");
+    const std::string from_rest =
+        approve_pending(fx, data_of(*api.create(all_devices_body())));
+    const json spent = spender.ok("create_file_search_job", all_devices_body(from_rest));
+    CHECK(spent.at("status") == "started");
+    CHECK(fx.job(spent.at("job_id")).total == 2);
+
+    Mcp asker(fx, runner, "supervised");
+    const std::string from_mcp =
+        approve_pending(fx, asker.ok("create_file_search_job", all_devices_body({}, "/etc")));
+    const auto started = api.create(all_devices_body(from_mcp, "/etc"));
+    REQUIRE(started->status == 202);
+    CHECK(data_of(*started).at("status") == "started");
+}
+
+// ── a selector through the real resolver: who may name what, and what an empty set answers ──────
+
+TEST_CASE("scope job: all devices is a fleet administrator's, confirmed above 100, and holds the "
+          "devices connected then",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    for (int i = 0; i < 100; ++i)
+        add_agent(fx, "fleet-" + std::to_string(i));
+
+    SECTION("101 devices need confirm, and the job holds every one") {
+        const auto unconfirmed = api.create(all_devices_body());
+        CHECK(unconfirmed->status == 400);
+        CHECK(reason_of(*unconfirmed) == "confirmation_required");
+        CHECK(active_jobs(fx) == 0);
+
+        auto body = all_devices_body();
+        body["confirm"] = true;
+        const auto started = api.create(body);
+        REQUIRE(started->status == 202);
+        const std::string job = data_of(*started).at("job_id");
+        CHECK(fx.job(job).total == 101);
+        // A device that connects later is not in the job, and a tick sends it nothing.
+        add_agent(fx, "late");
+        runner.tick();
+        CHECK(fx.job(job).total == 101);
+        const auto devices = fx.jobs->list_devices(job, "", 1000);
+        REQUIRE(devices.has_value());
+        CHECK(devices->size() == 101);
+        const auto queued = fx.sent();
+        CHECK_FALSE(queued.empty());
+        for (const auto& command : queued)
+            CHECK(command.agent_id != "late");
+    }
+    SECTION("without the global grant it is refused, confirmed or not") {
+        fx.fleet_admin = false;
+        auto body = all_devices_body();
+        body["confirm"] = true;
+        const auto refused = api.create(body);
+        CHECK(refused->status == 403);
+        CHECK(reason_of(*refused) == "fleet_wide_required");
+        CHECK(active_jobs(fx) == 0);
+        CHECK(api.route_audit ==
+              std::vector<std::pair<std::string, std::string>>{{"file_search_job.create", "denied"}});
+    }
+}
+
+TEST_CASE("scope job: an unknown group, an empty group and a group the caller cannot see answer "
+          "alike",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    add_agent(fx, "agent-2");
+    fx.visible = std::unordered_set<std::string>{"agent-2"};
+    fx.fleet_admin = false;
+    fx.groups["empty"] = {};
+    fx.groups["hidden"] = {"agent-1"};
+    fx.groups["mine"] = {"agent-1", "agent-2"};
+
+    const auto body_for_scope = [](const std::string& scope) {
+        return json{{"root", "/srv"}, {"pattern", "*.log"}, {"scope", scope}};
+    };
+    std::vector<json> answers;
+    // `ports_for` answers an unknown group and an empty one by one path; only the hidden group
+    // takes another.
+    for (const char* group : {"group:unknown", "group:empty", "group:hidden"}) {
+        const auto res = api.create(body_for_scope(group));
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "empty_targets");
+        answers.push_back(without_correlation_id(*res));
+    }
+    CHECK(answers[1] == answers[0]);
+    CHECK(answers[2] == answers[0]);
+    CHECK(active_jobs(fx) == 0);
+
+    // A group the caller partly sees holds only what the caller sees.
+    const auto started = api.create(body_for_scope("group:mine"));
+    REQUIRE(started->status == 202);
+    CHECK(fx.job(data_of(*started).at("job_id")).total == 1);
+}
+
+TEST_CASE("scope job: an expression is evaluated over the registry, and one that does not parse or "
+          "cannot be confined is refused",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    add_agent(fx, "agent-2");
+    const auto body_for_expression = [](const std::string& expression) {
+        return json{{"root", "/srv"}, {"pattern", "*.log"}, {"scope_expression", expression}};
+    };
+
+    const auto started = api.create(body_for_expression(R"(hostname == "agent-2.local")"));
+    REQUIRE(started->status == 202);
+    CHECK(fx.job(data_of(*started).at("job_id")).total == 1);
+
+    const auto bad = api.create(body_for_expression("hostname =="));
+    CHECK(bad->status == 400);
+    CHECK(reason_of(*bad) == "invalid_scope");
+
+    fx.visibility_readable = false;
+    const auto unreadable = api.create(body_for_expression(R"(hostname == "agent-2.local")"));
+    CHECK(unreadable->status == 503);
+    CHECK(reason_of(*unreadable) == "unavailable");
+    CHECK(active_jobs(fx) == 1); // only the first
+}
+
+// ── a device with more matches than the page holds, and an answer cut before its trailer ───────
+
+namespace {
+
+/// Distinct match rows [from, to), each ending in a newline.
+std::string match_lines(int from, int to) {
+    std::string out;
+    for (int i = from; i < to; ++i)
+        out += "match|/srv/f" + std::to_string(i) + ".log|file|-|1|2|user\n";
+    return out;
+}
+
+/// A complete answer that holds `rows` and says there is more to search from `cursor`.
+std::string more_answer(const std::string& rows, const std::string& cursor) {
+    return rows + "cursor|" + cursor +
+           "\ncoverage|complete|slices=1\nsearch|ok|none|-|seq=1|q=00000000|links_skipped=0";
+}
+
+/// The same answer with its last row, the trailer, lost.
+std::string cut_answer(const std::string& rows, const std::string& cursor) {
+    return rows + "cursor|" + cursor + "\ncoverage|complete|slices=1";
+}
+
+/// The one device of one job, turn by turn.
+struct Slices {
+    Stack& fx;
+    FileSearchJobRunner& runner;
+    std::string command_id; ///< of the slice in flight
+    std::string cursor;     ///< what that slice was sent
+
+    /// One scheduler turn; false when it sent nothing.
+    bool turn() {
+        fx.now += 1000;
+        runner.tick();
+        const auto queued = fx.sent();
+        if (queued.empty())
+            return false;
+        REQUIRE(queued.size() == 1);
+        command_id = queued.front().cmd.command_id();
+        const auto& parameters = queued.front().cmd.parameters();
+        cursor = parameters.contains("cursor") ? parameters.at("cursor") : std::string();
+        return true;
+    }
+    /// The device answers the slice in flight; then one turn.
+    bool answer(const std::string& output) {
+        fx.ingest(command_id, output);
+        return turn();
+    }
+};
+
+} // namespace
+
+TEST_CASE("cut answer: a device that holds rows and a cursor keeps them, takes nothing from the cut "
+          "answer, and ends unknown",
+          "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    Api api(fx, runner);
+    const auto made = runner.create(spec(), {kAgent}, false, "alice");
+    REQUIRE(made.has_value());
+    Slices slices{fx, runner, {}, {}};
+    REQUIRE(slices.turn());
+
+    // The device's page: some rows, or more than it holds.
+    int held = 0;
+    bool capped = false;
+    SECTION("with room left in its page") {
+        REQUIRE(slices.answer(more_answer(match_lines(0, 5), "c1")));
+        held = 5;
+    }
+    SECTION("with rows already dropped from a full page") {
+        REQUIRE(slices.answer(more_answer(match_lines(0, 51), "c1")));
+        held = FileSearchJobStore::kMaxMatchRows;
+        capped = true;
+    }
+    CHECK(slices.cursor == "c1");
+
+    for (int attempt = 1; attempt < fsj::kMaxDeviceStalls; ++attempt) {
+        INFO("cut answer " << attempt);
+        REQUIRE(slices.answer(cut_answer(match_lines(100, 104), "c2")));
+        CHECK(slices.cursor == "c1"); // asked again from the stored position
+        const auto device = fx.device(*made);
+        CHECK(device.state == "in_flight");
+        CHECK(device.stalls == attempt);
+        CHECK(device.matches == held);
+        CHECK(device.row_capped == capped);
+        CHECK(fx.job(*made).status != "complete");
+    }
+    CHECK_FALSE(slices.answer(cut_answer(match_lines(100, 104), "c2")));
+
+    const auto device = fx.device(*made);
+    CHECK(device.state == "unknown");
+    CHECK(device.reason == fsj::kReasonNoSearchRow);
+    CHECK(device.matches == held);
+    CHECK(device.row_capped == capped);
+    const auto page = data_of(*api.results(*made));
+    const auto& entry = page.at("devices").at(0);
+    CHECK(entry.at("state") == "unknown");
+    REQUIRE(entry.at("rows").size() == static_cast<std::size_t>(held));
+    CHECK(entry.at("rows").dump().find("f100.log") == std::string::npos);
 }

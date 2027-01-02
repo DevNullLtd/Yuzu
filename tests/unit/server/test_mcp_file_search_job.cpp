@@ -33,6 +33,7 @@ namespace ie = yuzu::server::instruction_execute;
 namespace mcp = yuzu::server::mcp;
 namespace oa = yuzu::test::openapi;
 namespace routes = yuzu::server::file_search_job_routes;
+namespace software_sync = yuzu::server::software_sync;
 namespace tools = yuzu::server::mcp::file_search_job_tools;
 using nlohmann::json;
 using yuzu::server::AuditEvent;
@@ -77,6 +78,12 @@ struct Rig {
     std::optional<auth::Session> second; ///< the second resolution; unset = the same session
     bool resolves = true;                ///< false: the second resolution answers nothing
     bool perm_admits = true;
+    std::optional<bool> unfiltered_answer{true};
+    std::optional<bool> fleet_admin_answer{true};
+    software_sync::Resolved resolved_answer{.status = software_sync::Resolved::Status::Ok,
+                                            .caller_unfiltered = true,
+                                            .ids = {"b2", "a1"}};
+    std::vector<software_sync::Selector> selectors; ///< what `resolve` was asked
     int gate_asks = 0;       ///< how many times the Response:Read gate was asked
     bool read_admits = true; ///< its answer
     std::vector<Row> rows;
@@ -164,6 +171,19 @@ struct Rig {
         d.ports.mint = [this](const std::string&, const std::string&) {
             calls.push_back("mint");
             return mint_answer;
+        };
+        d.ports.caller_unfiltered = [this](const auth::Session&) {
+            calls.push_back("caller_unfiltered");
+            return unfiltered_answer;
+        };
+        d.ports.fleet_admin = [this](const auth::Session&) {
+            calls.push_back("fleet_admin");
+            return fleet_admin_answer;
+        };
+        d.ports.resolve = [this](const auth::Session&, const software_sync::Selector& selector) {
+            calls.push_back("resolve");
+            selectors.push_back(selector);
+            return resolved_answer;
         };
         d.ports.view = [this](const std::string&, const std::string& actor) {
             calls.push_back("view");
@@ -368,6 +388,55 @@ TEST_CASE("mcp file search job: at supervised tier a create takes the job's own 
     }
 }
 
+TEST_CASE("mcp file search job: a selector is resolved first, then takes the id sequence",
+          "[mcp][file_search_job]") {
+    Rig rig;
+    const json args{{"root", "/srv"}, {"pattern", "*.log"}, {"scope", "__all__"}};
+    SECTION("at operator tier create gets the resolved ids and the selector") {
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK(out->data == json{{"status", "started"}, {"job_id", "job-1"}});
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "resolve", "create"});
+        CHECK(rig.creates.at(0).ids == Calls{"b2", "a1"});
+        CHECK(rig.creates.at(0).origin.target_selector == "scope=__all__ arm=broadcast");
+    }
+    SECTION("at supervised tier the approval is minted for the resolved ids") {
+        rig.session = session_of("alice", "supervised");
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK(out->data == json{{"status", "pending_approval"}, {"approval_id", kTicket}});
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "resolve", "precheck",
+                                 "pending_count_for", "mint"});
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[0].detail == "step=approval_mint targets=2 scope=__all__ arm=broadcast");
+        CHECK(rig.rows[1].detail.ends_with(" targets=2 scope=__all__ arm=broadcast"));
+    }
+    SECTION("a refusal of the selector is permission denied and one row naming it") {
+        rig.fleet_admin_answer = false;
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->ok);
+        CHECK(out->code == mcp::kPermissionDenied);
+        CHECK(out->reason == "fleet_wide_required");
+        CHECK(out->retry_after_ms == -1);
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "caller_unfiltered"});
+        REQUIRE(rig.rows.size() == 1);
+        CHECK(rig.rows[0].result == "denied");
+        CHECK(rig.rows[0].detail == "reason=fleet_wide_required scope=__all__ arm=broadcast");
+    }
+    SECTION("none, or two, of the three ways of naming devices calls no port") {
+        auto both = args;
+        both["agent_ids"] = json::array({"a1"});
+        for (const json& bad : {both, json{{"root", "/srv"}, {"pattern", "*.log"}}}) {
+            const auto out = rig.run(&tools::create, bad);
+            REQUIRE(out.has_value());
+            CHECK(out->code == mcp::kInvalidParams);
+            CHECK(out->message == "supply exactly one of agent_ids, scope or scope_expression");
+        }
+        CHECK(rig.calls.empty());
+    }
+}
+
 TEST_CASE("mcp file search job: a precheck refusal mints nothing at either tier",
           "[mcp][file_search_job]") {
     for (const char* tier : {"operator", "supervised"}) {
@@ -473,6 +542,10 @@ TEST_CASE("mcp file search job: an unwired dependency is an internal error with 
         {"second", [](tools::Deps&, tools::Caller& c) { c.resolve_again = nullptr; }}};
     const std::vector<std::vector<std::pair<std::string, Break>>> ports{
         {{"precheck", [](tools::Deps& d, tools::Caller&) { d.ports.precheck = nullptr; }},
+         {"caller_unfiltered",
+          [](tools::Deps& d, tools::Caller&) { d.ports.caller_unfiltered = nullptr; }},
+         {"fleet_admin", [](tools::Deps& d, tools::Caller&) { d.ports.fleet_admin = nullptr; }},
+         {"resolve", [](tools::Deps& d, tools::Caller&) { d.ports.resolve = nullptr; }},
          {"create", [](tools::Deps& d, tools::Caller&) { d.ports.create = nullptr; }},
          {"find_started", [](tools::Deps& d, tools::Caller&) { d.ports.find_started = nullptr; }},
          {"spend", [](tools::Deps& d, tools::Caller&) { d.ports.spend = nullptr; }},
@@ -588,8 +661,10 @@ TEST_CASE("mcp file search job: arguments are checked strictly and a refusal cal
     };
     CHECK(refused(&tools::create, with(create_args(), "confirm", "true")) ==
           "confirm must be a JSON boolean");
+    CHECK(refused(&tools::create, with(create_args(), "group", "g1")) ==
+          "unknown request field group");
     CHECK(refused(&tools::create, with(create_args(), "scope", "__all__")) ==
-          "unknown request field scope");
+          "supply exactly one of agent_ids, scope or scope_expression");
     refused(&tools::create,
             with(create_args(), "agent_ids", std::vector<std::string>(api::kMaxJobTargets + 1, "a")));
     refused(&tools::create, with(create_args(), "root", std::string("/srv/\xff")));

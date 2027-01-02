@@ -37,9 +37,35 @@ std::optional<bool> minter_active_fact(const ExecVisibleSources& src, const std:
     return std::nullopt;
 }
 
+/// `decide_exec_visible_reads_available` over what the reads of one gathering answered.
+/// `global_grant` is nullopt when that read failed or there is no store to ask.
+bool reads_answered(const ExecVisibleFacts& facts, bool store_open,
+                    const std::optional<bool>& global_grant) {
+    ExecVisibleReads r;
+    r.enforcement_in_effect = !facts.legacy_open;
+    r.store_open = store_open;
+    r.engine = facts.principal_is_engine;
+    r.elevated = facts.elevated;
+    r.global_grant = [&] {
+        return global_grant;
+    };
+    r.scoped_read_ok = [&] {
+        return facts.scoped_visible.has_value();
+    };
+    r.service_scoped = facts.service_scoped;
+    r.tag_read_ok = [&] {
+        return facts.service_tagged.has_value();
+    };
+    r.minter_active = [&] {
+        return facts.minter_active;
+    };
+    return decide_exec_visible_reads_available(r);
+}
+
 } // namespace
 
-VisibleSet gather_exec_visible(const auth::Session& sess, const ExecVisibleSources& src) {
+VisibleSet gather_exec_visible(const auth::Session& sess, const ExecVisibleSources& src,
+                               bool* read_failed) {
     ExecVisibleFacts facts;
     facts.service_scoped = !sess.token_scope_service.empty();
     if (facts.service_scoped) {
@@ -92,14 +118,22 @@ VisibleSet gather_exec_visible(const auth::Session& sess, const ExecVisibleSourc
     facts.legacy_open = !rbac_enforcement_in_effect(src.rbac);
     facts.elevated = auth::is_elevated(sess);
     facts.principal_is_engine = sess.is_engine();
-    facts.global_grant =
-        src.rbac && src.rbac->check_permission(sess.username, "Execution", "Execute");
+    // The checked read: the plain one is its `value_or(false)`, and the report below must know
+    // that it failed.
+    std::optional<bool> global;
+    if (src.rbac) {
+        if (auto g = src.rbac->check_permission_checked(sess.username, "Execution", "Execute"))
+            global = *g;
+    }
+    facts.global_grant = global.value_or(false);
     if (src.rbac) {
         if (auto v = src.rbac->visible_agents_for_permission(sess.username, "Execution", "Execute",
                                                              src.mgmt))
             facts.scoped_visible = std::unordered_set<std::string>(v->begin(), v->end());
         // else: store error -> scoped_visible stays nullopt -> fail closed.
     }
+    if (read_failed)
+        *read_failed = !reads_answered(facts, src.rbac && src.rbac->is_open(), global);
     return compose_exec_visible(facts);
 }
 

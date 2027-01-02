@@ -69,6 +69,9 @@ class FileSearchJobStore {
 public:
     /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
     static constexpr int kMaxMatchRows = 50;
+    /// Device rows `create_job` writes per statement. A job may name more than this; the
+    /// statements share its one transaction.
+    static constexpr std::size_t kDeviceInsertChunk = 10'000;
     /// Active jobs `list_active` returns in one page.
     static constexpr int kActivePageRows = 200;
     /// Retention: a settled device row, with its match rows, is deleted this long after it
@@ -364,9 +367,10 @@ public:
 
     /// One slice's answer, in ONE transaction, only while the device is
     /// `in_flight` on `expected_execution_id`; the device is stamped `now_ms`. Stores, in answer
-    /// order, each row not already held (whole-text comparison) up to `kMaxMatchRows`. The device
-    /// becomes `capped` when a new row did not fit, or the store is full and
-    /// `next_state` is `pending`; otherwise `next_state`. A row holding a NUL byte or longer than
+    /// order, each row not already held (whole-text comparison) up to `kMaxMatchRows`. A new row
+    /// that did not fit sets `row_capped`, which is never cleared. The device becomes `capped` when
+    /// `next_state` is `done` and `row_capped` is set; every other `next_state` is written as it is,
+    /// so a full device with a cursor is still searched. A row holding a NUL byte or longer than
     /// `kMaxMatchRowBytes` makes the whole call refuse: not applied, not a degrade, nothing
     /// truncated.
     [[nodiscard]] RecordResult record_answer(const std::string& job_id, const std::string& agent_id,

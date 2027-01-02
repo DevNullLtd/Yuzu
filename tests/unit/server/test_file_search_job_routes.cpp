@@ -40,11 +40,13 @@ namespace model_detail = yuzu::server::model_detail;
 namespace fsj = yuzu::server::file_search_job;
 namespace ie = yuzu::server::instruction_execute;
 namespace auth = yuzu::server::auth;
+namespace software_sync = yuzu::server::software_sync;
 using yuzu::server::Approval;
 using yuzu::server::AuditEvent;
 using yuzu::server::ConsumeError;
 using yuzu::server::ConsumeFailure;
 using yuzu::server::ConsumePrecondition;
+using yuzu::server::DispatchArm;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
 using yuzu::server::ResultsRequest;
@@ -112,7 +114,7 @@ TEST_CASE("file search job routes: a body that is not an object with the three r
     CHECK(refusal_of(json("text")) == "request body must be a JSON object");
     CHECK(refusal_of(json(nullptr)) == "request body must be a JSON object");
 
-    for (const char* missing : {"root", "pattern", "agent_ids"}) {
+    for (const char* missing : {"root", "pattern", "agent_ids"}) { // agent_ids: the one target key
         auto body = valid_body();
         body.erase(missing);
         INFO(missing);
@@ -129,15 +131,65 @@ TEST_CASE("file search job routes: a body that is not an object with the three r
     CHECK(refusal_of(wrong) == "kinds must be a string");
     wrong = valid_body();
     wrong["agent_ids"] = "a1";
-    CHECK(refusal_of(wrong) == "agent_ids is required and must be an array of strings");
+    CHECK(refusal_of(wrong) == "agent_ids must be an array of strings");
     wrong = valid_body();
     wrong["agent_ids"] = json::array({"a1", 2});
     CHECK(refusal_of(wrong) == "agent_ids must contain only strings");
 }
 
+TEST_CASE("file search job routes: a body names its targets exactly one way",
+          "[file_search_job][routes]") {
+    const auto with = [](const json& targets) {
+        json body{{"root", "/srv"}, {"pattern", "*.log"}};
+        body.update(targets);
+        return body;
+    };
+    struct Row {
+        json targets;
+        DispatchArm arm;
+        std::string expr;
+    };
+    const std::vector<Row> rows{
+        {{{"scope", "__all__"}}, DispatchArm::Broadcast, "__all__"},
+        {{{"scope", "group:g1"}}, DispatchArm::Group, "group:g1"},
+        {{{"scope", "a1"}}, DispatchArm::Ids, "a1"},
+        {{{"scope_expression", R"(ostype == "linux")"}}, DispatchArm::Scope,
+         R"(ostype == "linux")"},
+    };
+    for (const auto& r : rows) {
+        INFO(r.targets.dump());
+        const auto parsed = api::parse_create_request(with(r.targets));
+        REQUIRE(parsed.has_value());
+        REQUIRE(parsed->selector.has_value());
+        CHECK(parsed->selector->arm == r.arm);
+        CHECK(parsed->selector->expr == r.expr);
+        CHECK(parsed->agent_ids.empty());
+    }
+    const auto ids = api::parse_create_request(valid_body());
+    REQUIRE(ids.has_value());
+    CHECK_FALSE(ids->selector.has_value());
+
+    // None, or two, is refused before any field is read as a target.
+    for (const json& targets : {json::object(), json{{"scope", "a1"}, {"agent_ids", json::array()}},
+                                json{{"scope", "a1"}, {"scope_expression", "x"}},
+                                json{{"agent_ids", json::array()}, {"scope_expression", "x"}}}) {
+        INFO(targets.dump());
+        CHECK(refusal_of(with(targets)) ==
+              "supply exactly one of agent_ids, scope or scope_expression");
+    }
+    // A selector is held to the Software page's rules, with its messages.
+    for (const json& targets : {json{{"scope", ""}}, json{{"scope", "group:"}}, json{{"scope", 5}},
+                                json{{"scope_expression", std::string(1025, 'a')}}}) {
+        INFO(targets.dump().substr(0, 80));
+        const auto whole = software_sync::parse_selector(targets);
+        REQUIRE_FALSE(whole.has_value());
+        CHECK(refusal_of(with(targets)) == whole.error());
+    }
+}
+
 TEST_CASE("file search job routes: an unknown key is refused by name and no other value is echoed",
           "[file_search_job][routes]") {
-    for (const char* key : {"scope", "group", "scope_expression", "kind"}) {
+    for (const char* key : {"group", "agents", "kind"}) {
         auto body = valid_body();
         body[key] = "x";
         INFO(key);
@@ -279,6 +331,10 @@ TEST_CASE("file search job routes: each refusal token has its status, retry hint
         {"invalid_kinds", 400, false, false, ""},
         {"invalid_targets", 400, false, false, ""},
         {"empty_targets", 400, false, false, ""},
+        // a scope / scope_expression request
+        {"invalid_scope", 400, false, false, ""},
+        {"result_set_unusable", 400, false, false, ""},
+        {"fleet_wide_required", 403, false, false, ""},
         {"confirmation_required", 400, false, false, ""},
         {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
         {"creator_not_administrator", 403, false, false, ""},
@@ -440,6 +496,12 @@ struct Rig {
     std::expected<void, ConsumeError> spend_answer{};
     std::expected<int, StoreReadError> pending_answer{0};
     std::expected<std::string, SubmitError> mint_answer{std::string("A1B2C3D4E5F6G7H8")};
+    std::optional<bool> unfiltered_answer{true};
+    std::optional<std::optional<bool>> unfiltered_again; ///< from the second ask on; unset = the same
+    std::optional<bool> fleet_admin_answer{true};
+    software_sync::Resolved resolved_answer{.status = software_sync::Resolved::Status::Ok,
+                                            .caller_unfiltered = true,
+                                            .ids = {"b2", "a1"}};
     std::expected<FileSearchJobRunner::CancelResult, std::string> cancel_answer{
         FileSearchJobRunner::CancelResult{"cancelled", "cancelled", true}};
     std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
@@ -462,6 +524,7 @@ struct Rig {
     std::vector<std::pair<std::string, std::string>> spends; ///< approval id, consumed_by
     ConsumePrecondition precondition;
     std::vector<std::pair<std::string, std::string>> mints; ///< submitted_by, subject
+    std::vector<software_sync::Selector> selectors;         ///< what `resolve` was asked
     std::vector<std::string> cancels;
     std::vector<std::string> views;
     struct ResultsCall {
@@ -600,6 +663,20 @@ struct Rig {
             mints.emplace_back(submitted_by, subject);
             return mint_answer;
         };
+        p.caller_unfiltered = [this](const auth::Session&) {
+            const bool again = std::ranges::count(calls, "caller_unfiltered") > 0;
+            calls.push_back("caller_unfiltered");
+            return again && unfiltered_again ? *unfiltered_again : unfiltered_answer;
+        };
+        p.fleet_admin = [this](const auth::Session&) {
+            calls.push_back("fleet_admin");
+            return fleet_admin_answer;
+        };
+        p.resolve = [this](const auth::Session&, const software_sync::Selector& selector) {
+            calls.push_back("resolve");
+            selectors.push_back(selector);
+            return resolved_answer;
+        };
         return p;
     }
 
@@ -705,7 +782,8 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         CHECK(rig.calls.empty());
     }
     // Each port the create sequence uses is needed by it, one by one.
-    for (const char* missing : {"precheck", "create", "find_started", "spend", "pending_count_for", "mint"}) {
+    for (const char* missing : {"precheck", "create", "find_started", "spend", "pending_count_for", "mint",
+                                "caller_unfiltered", "fleet_admin", "resolve"}) {
         Rig rig;
         auto deps = rig.deps();
         if (std::string_view(missing) == "precheck") deps.ports.precheck = nullptr;
@@ -714,6 +792,9 @@ TEST_CASE("file search job routes: a route with an unwired dependency or port an
         if (std::string_view(missing) == "spend") deps.ports.spend = nullptr;
         if (std::string_view(missing) == "pending_count_for") deps.ports.pending_count_for = nullptr;
         if (std::string_view(missing) == "mint") deps.ports.mint = nullptr;
+        if (std::string_view(missing) == "caller_unfiltered") deps.ports.caller_unfiltered = nullptr;
+        if (std::string_view(missing) == "fleet_admin") deps.ports.fleet_admin = nullptr;
+        if (std::string_view(missing) == "resolve") deps.ports.resolve = nullptr;
         TestRouteSink sink;
         routes::register_file_search_job_routes(sink, deps);
         INFO(missing);
@@ -1001,7 +1082,7 @@ TEST_CASE("file search job routes: under approval_always a request with no id mi
         return true;
     };
     const auto run = [&](routes::ApprovalRule rule) {
-        return routes::start(rig.ports(), &rig.metrics, rule, *request, "alice", {}, audit);
+        return routes::start(rig.ports(), &rig.metrics, rule, *request, rig.session, {}, audit);
     };
     using Calls = std::vector<std::string>;
 
@@ -1729,4 +1810,301 @@ TEST_CASE("file search job routes: a second account refused inside the results r
     CHECK(rig.audit.front().action == "file_search_job.results");
     CHECK(rig.audit.front().result == "denied");
     CHECK(rig.audit.front().detail == "reason=principal_changed now=mallory");
+}
+
+// ── a scope / scope_expression request ──────────────────────────────────────
+
+namespace {
+
+json selector_body(const char* key = "scope", const char* value = "__all__") {
+    return json{{"root", "/srv"}, {"pattern", "*.log"}, {key, value}};
+}
+
+} // namespace
+
+TEST_CASE("file search job routes: a selector is resolved first, and the resolved ids are what the "
+          "job, the approval and the rows count",
+          "[file_search_job][routes]") {
+    using Calls = std::vector<std::string>;
+    const auto after_resolve = [](std::initializer_list<const char*> rest) {
+        Calls calls{"caller_unfiltered", "fleet_admin", "resolve"};
+        calls.insert(calls.end(), rest.begin(), rest.end());
+        return calls;
+    };
+
+    SECTION("an administrator: create gets the resolved ids") {
+        Rig rig;
+        CHECK(rig.post(selector_body())->status == 202);
+        CHECK(rig.calls == after_resolve({"create"}));
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().ids == std::vector<std::string>{"b2", "a1"});
+        CHECK(rig.creates.front().creator == "alice");
+        REQUIRE(rig.selectors.size() == 1);
+        CHECK(rig.selectors.front().arm == DispatchArm::Broadcast);
+        CHECK(rig.selectors.front().expr == "__all__");
+    }
+    SECTION("the approval request: judged and minted for the resolved ids") {
+        Rig rig;
+        rig.create_answer = std::unexpected(std::string("creator_not_administrator"));
+        CHECK(rig.post(selector_body())->status == 202);
+        CHECK(rig.calls == after_resolve({"create", "precheck", "pending_count_for", "mint"}));
+        REQUIRE(rig.audit.size() == 2);
+        CHECK(rig.audit[0].detail == "step=approval_mint targets=2 scope=__all__ arm=broadcast");
+        CHECK(rig.audit[1].detail == "approval=A1B2C3D4 targets=2 scope=__all__ arm=broadcast");
+    }
+    SECTION("the spend resolves again before it reads or spends anything") {
+        Rig rig;
+        auto body = selector_body();
+        body["approval_id"] = "ticket-1";
+        CHECK(rig.post(body)->status == 202);
+        CHECK(rig.calls == after_resolve({"precheck", "find_started", "spend", "create"}));
+    }
+    SECTION("an empty set goes on to the job's own judgment") {
+        Rig rig;
+        rig.resolved_answer.ids.clear();
+        rig.create_answer = std::unexpected(std::string("empty_targets"));
+        const auto res = rig.post(selector_body("scope", "group:none"));
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "empty_targets");
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().ids.empty());
+    }
+    SECTION("explicit ids ask none of the three") {
+        Rig rig;
+        CHECK(rig.post(create_body())->status == 202);
+        CHECK(rig.calls == Calls{"create"});
+    }
+}
+
+TEST_CASE("file search job routes: a selector that cannot be answered, or may not be used, reaches "
+          "neither the job nor the approval",
+          "[file_search_job][routes]") {
+    struct Case {
+        const char* name;
+        json body;
+        std::function<void(Rig&)> arrange;
+        int status;
+        const char* reason;
+        bool resolves; ///< `resolve` was asked
+        const char* named; ///< how the denied row names the selector; unused for a fault
+    };
+    using Status = software_sync::Resolved::Status;
+    const auto group = selector_body("scope", "group:g1");
+    const auto all = selector_body();
+    const auto expr = selector_body("scope_expression", "ostype ==");
+    const auto result_set = selector_body("scope_expression", "from_result_set:rs_1");
+    const std::vector<Case> cases{
+        {"visibility unknown", group, [](Rig& r) { r.unfiltered_answer.reset(); }, 503,
+         "unavailable", false, ""},
+        {"fleet grant unknown", all, [](Rig& r) { r.fleet_admin_answer.reset(); }, 503,
+         "unavailable", false, ""},
+        {"all devices by a filtered caller who holds the grant", all,
+         [](Rig& r) { r.unfiltered_answer = false; }, 403, "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
+        {"all devices without the grant", all, [](Rig& r) { r.fleet_admin_answer = false; }, 403,
+         "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
+        {"all devices spelled as an expression", selector_body("scope_expression", "__all__"),
+         [](Rig& r) { r.fleet_admin_answer = false; }, 403, "fleet_wide_required", false, "scope=__all__ arm=broadcast"},
+        {"an expression that does not parse", expr,
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 400, "invalid_scope", true, "scope=ostype___ arm=scope"},
+        {"a group is never an invalid expression", group,
+         [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 503, "unavailable", true, ""},
+        {"an aborted read", group, [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503,
+         "unavailable", true, ""},
+        {"an expression whose evaluation may succeed later", result_set,
+         [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503, "unavailable", true, ""},
+        {"a result set that cannot be used", result_set,
+         [](Rig& r) {
+             r.resolved_answer.status = Status::Aborted;
+             r.resolved_answer.abort_permanent = true;
+         },
+         400, "result_set_unusable", true, "scope=from_result_set:rs_1 arm=scope"},
+        {"a list that may be missing devices", all,
+         [](Rig& r) { r.resolved_answer.partial_list = true; }, 503, "unavailable", true, ""},
+        {"the resolver saw other visibility", group,
+         [](Rig& r) { r.resolved_answer.caller_unfiltered = false; }, 503, "unavailable", true, ""}};
+    for (const auto& c : cases) {
+        for (const char* approval : {"", "ticket-1"}) {
+            INFO(c.name << " approval=" << approval);
+            Rig rig;
+            c.arrange(rig);
+            auto body = c.body;
+            if (*approval != '\0')
+                body["approval_id"] = approval;
+            const auto res = rig.post(body);
+            CHECK(res->status == c.status);
+            CHECK(reason_of(*res) == c.reason);
+            CHECK(body_of(*res).at("error").value("permission", std::string()).empty());
+            CHECK(rig.selectors.size() == (c.resolves ? 1u : 0u));
+            // Nothing past the resolution; a refusal of all devices asks the visibility twice.
+            const bool twice = std::string_view(c.reason) == "fleet_wide_required";
+            CHECK(rig.calls.size() == (c.resolves || twice ? 3u : 2u));
+            CHECK(has_header(*res, "Retry-After") == (c.status == 503));
+            // A refusal of the caller's own is one row naming the selector; a fault is none.
+            if (c.status == 503) {
+                CHECK(rig.audit.empty());
+            } else {
+                REQUIRE(rig.audit.size() == 1);
+                CHECK(rig.audit.front().result == "denied");
+                CHECK(rig.audit.front().detail ==
+                      std::string("reason=") + c.reason + " " + c.named);
+            }
+        }
+    }
+    // A filtered caller may name a group: the resolver confines it.
+    Rig rig;
+    rig.unfiltered_answer = false;
+    rig.fleet_admin_answer = false;
+    rig.resolved_answer.caller_unfiltered = false;
+    CHECK(rig.post(group)->status == 202);
+    REQUIRE(rig.selectors.size() == 1);
+    CHECK(rig.selectors.front().arm == DispatchArm::Group);
+}
+
+TEST_CASE("file search job routes: every create row of a selector request names the selector, "
+          "bounded and neutralised",
+          "[file_search_job][routes]") {
+    SECTION("the job's own rows get it through the origin") {
+        Rig rig;
+        CHECK(rig.post(selector_body("scope", "group:g1"))->status == 202);
+        REQUIRE(rig.creates.size() == 1);
+        CHECK(rig.creates.front().origin.target_selector == "scope=group:g1 arm=group");
+        CHECK(rig.post(create_body())->status == 202);
+        CHECK(rig.creates.back().origin.target_selector.empty());
+    }
+    SECTION("an expression longer than a row keeps is cut") {
+        Rig rig;
+        rig.resolved_answer.status = software_sync::Resolved::Status::InvalidScope;
+        const std::string expr(1000, '=');
+        CHECK(rig.post(selector_body("scope_expression", expr.c_str()))->status == 400);
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().detail ==
+              "reason=invalid_scope scope=" + std::string(128, '_') + "... arm=scope");
+    }
+    SECTION("the approval rows name it: the request, its outcome, a refused mint and the spend") {
+        const auto rows_of = [](Rig& rig, const char* approval) {
+            auto body = selector_body();
+            if (*approval != '\0')
+                body["approval_id"] = approval;
+            const auto request = api::parse_create_request(body);
+            REQUIRE(request.has_value());
+            std::vector<std::string> rows;
+            const routes::CreateAudit audit = [&](std::string_view, const std::string& detail) {
+                rows.push_back(detail);
+                return true;
+            };
+            (void)routes::start(rig.ports(), &rig.metrics, routes::ApprovalRule::approval_always,
+                                *request, rig.session, {}, audit);
+            return rows;
+        };
+        const std::string tail = " scope=__all__ arm=broadcast";
+        Rig minted;
+        CHECK(rows_of(minted, "") ==
+              std::vector<std::string>{"step=approval_mint targets=2" + tail,
+                                       "approval=A1B2C3D4 targets=2" + tail});
+        Rig capped;
+        capped.pending_answer = ie::kSubmitterPendingCap;
+        CHECK(rows_of(capped, "") ==
+              std::vector<std::string>{std::string("reason=") + ie::kReasonApprovalCapReached + tail});
+        Rig spent;
+        CHECK(rows_of(spent, "ticket-1") ==
+              std::vector<std::string>{"step=approval_spend approval=ticket-1" + tail});
+    }
+    SECTION("a refusal before an approval is asked for names it too") {
+        Rig rig;
+        rig.precheck_answer = std::unexpected(std::string("confirmation_required"));
+        const auto request = api::parse_create_request(selector_body());
+        REQUIRE(request.has_value());
+        std::vector<std::string> rows;
+        const routes::CreateAudit audit = [&](std::string_view, const std::string& detail) {
+            rows.push_back(detail);
+            return true;
+        };
+        CHECK(routes::start(rig.ports(), &rig.metrics, routes::ApprovalRule::approval_always,
+                            *request, rig.session, {}, audit)
+                  .token == "confirmation_required");
+        CHECK(rows == std::vector<std::string>{
+                          "reason=confirmation_required targets=2 scope=__all__ arm=broadcast"});
+    }
+}
+
+TEST_CASE("file search job routes: a create row that does not persist is counted",
+          "[file_search_job][routes]") {
+    const auto lost = [](Rig& rig) {
+        return rig.metrics.counter("yuzu_file_search_job_audit_failed_total").value();
+    };
+    SECTION("a denied row: the refusal is the same") {
+        Rig rig;
+        rig.audit_ok = false;
+        rig.fleet_admin_answer = false;
+        const auto res = rig.post(selector_body());
+        CHECK(res->status == 403);
+        CHECK(reason_of(*res) == "fleet_wide_required");
+        CHECK(lost(rig) == 1.0);
+    }
+    SECTION("an attempted row: nothing is spent") {
+        Rig rig;
+        rig.audit_ok = false;
+        auto body = create_body();
+        body["approval_id"] = "ticket-1";
+        CHECK(reason_of(*rig.post(body)) == "audit_unavailable");
+        CHECK(rig.spends.empty());
+        CHECK(lost(rig) == 1.0);
+    }
+    SECTION("a row that persists counts nothing") {
+        Rig rig;
+        rig.fleet_admin_answer = false;
+        CHECK(rig.post(selector_body())->status == 403);
+        CHECK(lost(rig) == 0.0);
+    }
+}
+
+TEST_CASE("file search job routes: a refusal of all devices and an empty set are believed only "
+          "while the caller's visibility answers the same",
+          "[file_search_job][routes]") {
+    const std::optional<bool> unread;
+    SECTION("all devices") {
+        for (const auto& again : {std::optional<bool>{true}, unread}) {
+            Rig rig;
+            rig.unfiltered_answer = false;
+            rig.unfiltered_again = again;
+            const auto res = rig.post(selector_body());
+            CHECK(res->status == 503);
+            CHECK(reason_of(*res) == "unavailable");
+            CHECK(rig.selectors.empty());
+            CHECK(rig.audit.empty());
+        }
+    }
+    SECTION("an empty set") {
+        for (const auto& again : {std::optional<bool>{false}, unread}) {
+            Rig rig;
+            rig.resolved_answer.ids.clear();
+            rig.unfiltered_again = again;
+            const auto res = rig.post(selector_body("scope", "group:g1"));
+            CHECK(res->status == 503);
+            CHECK(reason_of(*res) == "unavailable");
+            CHECK(rig.creates.empty());
+            CHECK(rig.audit.empty());
+        }
+    }
+}
+
+TEST_CASE("file search job routes: a visibility read that fails inside the resolution is "
+          "unavailable for a confined caller and never an empty set",
+          "[file_search_job][routes]") {
+    // The caller's visibility answers `confined` both times it is asked; the read the resolver
+    // intersects with failed. The resolver's own answer to that goes to the route.
+    Rig rig;
+    rig.unfiltered_answer = false;
+    rig.fleet_admin_answer = false;
+    software_sync::Expansion ex;
+    ex.group_members = [](const std::string&) {
+        return std::optional<std::vector<std::string>>{{"a1"}};
+    };
+    rig.resolved_answer = software_sync::resolve_targets({DispatchArm::Group, "group:g1"},
+                                                         authz::deny_all(), ex, true);
+    const auto res = rig.post(selector_body("scope", "group:g1"));
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "unavailable");
+    CHECK(rig.calls == std::vector<std::string>{"caller_unfiltered", "fleet_admin", "resolve"});
+    CHECK(rig.audit.empty()); // no denied row: the fault is the server's
 }

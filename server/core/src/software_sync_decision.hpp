@@ -98,60 +98,17 @@ struct Selector {
     return true;
 }
 
-/// Parse a request body into the selector it names, or the caller-facing 400 message. `source`
-/// is optional: `installed_software` (the default), or `protection` for one agent id with no
-/// `last_synced_before` (the freshness read is the installed-software one); anything else is
-/// refused.
+/// The `scope` / `scope_expression` half of a request body, shared by this request and the
+/// file search job's create body.
 ///
 /// `scope` is `__all__`, `group:<id>` or an agent id; `scope_expression` is a scope DSL
 /// expression. They are ALTERNATIVES (supplying both is refused, mirroring
 /// `check_targeting_shape`: the executed set must be the requested set, never a
 /// precedence outcome), and naming neither is refused rather than read as "everyone".
-/// A present-but-non-string field is a 400, never a throw out of the JSON library.
-///
-/// `confirm` is a JSON boolean (anything else is a 400, never coerced: `"true"` and `1` do not
-/// confirm) and `last_synced_before` a non-negative integer of epoch seconds (a float, a string,
-/// a negative number or a value past int64 is a 400). Neither selects anything; whether `confirm`
-/// is needed is `confirmation_required`'s rule, applied by the Runner.
-[[nodiscard]] inline std::expected<Selector, std::string> parse_request(const nlohmann::json& body) {
-    if (!body.is_object())
-        return std::unexpected("body must be a JSON object");
-
-    std::string source{kSource};
-    if (const auto it = body.find("source"); it != body.end()) {
-        if (!it->is_string())
-            return std::unexpected("source must be a string");
-        const auto& named = it->get_ref<const std::string&>();
-        if (named != kSource && named != kProtectionSource)
-            return std::unexpected("source must be installed_software or protection");
-        source = named;
-    }
-
-    bool confirm = false;
-    if (const auto it = body.find("confirm"); it != body.end()) {
-        if (!it->is_boolean())
-            return std::unexpected("confirm must be a JSON boolean");
-        confirm = it->get<bool>();
-    }
-    std::optional<std::int64_t> synced_before;
-    if (const auto it = body.find("last_synced_before"); it != body.end()) {
-        constexpr const char* kBadBefore =
-            "last_synced_before must be a non-negative integer (epoch seconds)";
-        if (!it->is_number_integer())
-            return std::unexpected(kBadBefore);
-        if (it->is_number_unsigned()) {
-            const auto v = it->get<std::uint64_t>();
-            if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-                return std::unexpected(kBadBefore);
-            synced_before = static_cast<std::int64_t>(v);
-        } else {
-            const auto v = it->get<std::int64_t>();
-            if (v < 0)
-                return std::unexpected(kBadBefore);
-            synced_before = v;
-        }
-    }
-
+/// A present-but-non-string field is a 400, never a throw out of the JSON library. `body` is a
+/// JSON object; `confirm`, `source` and `last_synced_before` are the caller's to read.
+[[nodiscard]] inline std::expected<Selector, std::string>
+parse_selector(const nlohmann::json& body) {
     const auto field = [&](const char* key) -> std::expected<std::optional<std::string>, std::string> {
         const auto it = body.find(key);
         if (it == body.end())
@@ -197,6 +154,61 @@ struct Selector {
     // empty id.
     if (sel.arm == DispatchArm::Group && sel.expr.size() == kGroupScopePrefix.size())
         return std::unexpected("group scope needs an id: group:<id>");
+    return sel;
+}
+
+/// Parse a request body into the selector it names, or the caller-facing 400 message. `source`
+/// is optional: `installed_software` (the default), or `protection` for one agent id with no
+/// `last_synced_before` (the freshness read is the installed-software one); anything else is
+/// refused. The `scope` / `scope_expression` rules are `parse_selector`'s.
+///
+/// `confirm` is a JSON boolean (anything else is a 400, never coerced: `"true"` and `1` do not
+/// confirm) and `last_synced_before` a non-negative integer of epoch seconds (a float, a string,
+/// a negative number or a value past int64 is a 400). Neither selects anything; whether `confirm`
+/// is needed is `confirmation_required`'s rule, applied by the Runner.
+[[nodiscard]] inline std::expected<Selector, std::string> parse_request(const nlohmann::json& body) {
+    if (!body.is_object())
+        return std::unexpected("body must be a JSON object");
+
+    std::string source{kSource};
+    if (const auto it = body.find("source"); it != body.end()) {
+        if (!it->is_string())
+            return std::unexpected("source must be a string");
+        const auto& named = it->get_ref<const std::string&>();
+        if (named != kSource && named != kProtectionSource)
+            return std::unexpected("source must be installed_software or protection");
+        source = named;
+    }
+
+    bool confirm = false;
+    if (const auto it = body.find("confirm"); it != body.end()) {
+        if (!it->is_boolean())
+            return std::unexpected("confirm must be a JSON boolean");
+        confirm = it->get<bool>();
+    }
+    std::optional<std::int64_t> synced_before;
+    if (const auto it = body.find("last_synced_before"); it != body.end()) {
+        constexpr const char* kBadBefore =
+            "last_synced_before must be a non-negative integer (epoch seconds)";
+        if (!it->is_number_integer())
+            return std::unexpected(kBadBefore);
+        if (it->is_number_unsigned()) {
+            const auto v = it->get<std::uint64_t>();
+            if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return std::unexpected(kBadBefore);
+            synced_before = static_cast<std::int64_t>(v);
+        } else {
+            const auto v = it->get<std::int64_t>();
+            if (v < 0)
+                return std::unexpected(kBadBefore);
+            synced_before = v;
+        }
+    }
+
+    auto parsed = parse_selector(body);
+    if (!parsed)
+        return parsed;
+    Selector& sel = *parsed;
     if (source == kProtectionSource) {
         if (sel.arm != DispatchArm::Ids)
             return std::unexpected("source protection needs one agent id as scope");
@@ -206,7 +218,7 @@ struct Selector {
     sel.source = std::move(source);
     sel.confirm = confirm;
     sel.last_synced_before = synced_before;
-    return sel;
+    return parsed;
 }
 
 /// Bounded rendering of caller text for an audit row. `log_token` neutralises control bytes,
@@ -358,6 +370,7 @@ struct Resolved {
     bool caller_unfiltered{false};
     std::vector<std::string> ids;
     bool partial_list{false}; ///< a fleet list read that may be missing devices (#2673)
+    bool abort_permanent{false}; ///< `ScopeExpansion::abort_permanent`
 };
 
 struct DispatchResult {
@@ -372,6 +385,9 @@ struct ScopeExpansion {
     std::optional<std::vector<std::string>> matched;
     std::optional<std::string> parse_error;
     std::string abort_detail;
+    /// The abort is one no retry changes: a referenced result set is absent, not the caller's,
+    /// failed or incomplete.
+    bool abort_permanent{false};
 };
 
 /// The store reads `resolve_targets` needs, injected so the confinement rules around them are
@@ -390,11 +406,17 @@ struct Expansion {
 /// dropped here and never reported. Anything the expansion could not answer (an unwired or
 /// degraded store, an aborted scope, no target at all) is `Aborted`, never an empty `Ok`;
 /// an invalid expression is `InvalidScope`. `caller_unfiltered` is set from `visible` on every
-/// path so the route can apply the fleet-wide rule.
+/// path so the route can apply the fleet-wide rule. `visibility_unreadable` says `visible` rests
+/// on a read that failed: that is `Aborted` before anything is expanded, never an empty `Ok`.
 [[nodiscard]] inline Resolved resolve_targets(const Selector& sel, const authz::VisibleSet& visible,
-                                              const Expansion& ex) {
+                                              const Expansion& ex,
+                                              bool visibility_unreadable = false) {
     Resolved out; // status defaults to Aborted: each early return below refuses to guess
     out.caller_unfiltered = !visible.has_value();
+    if (visibility_unreadable) {
+        out.detail = "visibility_unreadable";
+        return out;
+    }
     std::vector<std::string> ids;
     switch (sel.arm) {
     case DispatchArm::Ids:
@@ -446,6 +468,7 @@ struct Expansion {
         }
         if (!r.matched) {
             out.detail = r.abort_detail.empty() ? std::string("unknown") : std::move(r.abort_detail);
+            out.abort_permanent = r.abort_permanent;
             return out;
         }
         ids = std::move(*r.matched);

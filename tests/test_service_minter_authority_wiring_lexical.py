@@ -442,7 +442,7 @@ class Gate:
 
     def gathering(self) -> None:
         hdr = ("VisibleSet gather_exec_visible(const auth::Session& sess, "
-               "const ExecVisibleSources& src)")
+               "const ExecVisibleSources& src, bool* read_failed)")
         b = self.body("d2-gather-body", FACTS, hdr)
         lit = self.body("d2-gather-body", FACTS, hdr, strings=True)
         if b is not None and lit is not None:
@@ -457,7 +457,7 @@ class Gate:
             # String-kept text on both sides: the permission pair is the pin.
             for rid, snippet in (
                     ("d2-gather-global-pair",
-                     'src.rbac->check_permission(sess.username, "Execution", "Execute");'),
+                     'src.rbac->check_permission_checked(sess.username, "Execution", "Execute"))'),
                     ("d2-gather-scoped-pair",
                      'src.rbac->visible_agents_for_permission(sess.username, "Execution", '
                      '"Execute",')):

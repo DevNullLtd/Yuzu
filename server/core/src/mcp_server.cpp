@@ -6516,21 +6516,35 @@ static const ToolDef kTools[] = {
     // field for field: the call sequences are mcp_file_search_job.cpp over the SAME ports the
     // routes use. Appended at the VERY END of kTools[] per the standing governance note above.
     {"create_file_search_job",
-     "Start a fleet file search job: one name search, run in slices on each device you name, as "
-     "you. Targets are explicit device ids in agent_ids (at most 10000), each used as given: there "
-     "is no group, scope or all-devices form, and which devices are sent to is decided at "
-     "dispatch. More than 100 distinct devices need confirm=true. Needs Execution:Execute and "
-     "FileRetrieval:Read. Answers status started (with job_id), "
+     "Start a fleet file search job: one name search, run in slices on each device it names, as "
+     "you. Supply exactly one of agent_ids (explicit device ids, at most 10000, each used as "
+     "given), scope (__all__, group:<id> or one device id) or scope_expression (a scope DSL "
+     "expression). A scope or scope_expression is resolved once, by this call, to devices you may "
+     "see, and the job keeps that set. __all__ and scope_expression match the devices connected "
+     "then, so offline devices are left out; group:<id> holds every member, so a group is the "
+     "stable target for a request that needs approval. Naming all devices needs an unfiltered "
+     "Execution:Execute grant AND the global ManagementGroup:Write grant (reason "
+     "fleet_wide_required); with RBAC enforcement off that grant is the administrator role, and an "
+     "operator-tier token is refused all devices whatever its creator holds. A selector that names "
+     "no device you may see answers empty_targets, an expression that does not parse "
+     "invalid_scope, and one naming a result set that cannot be used result_set_unusable. Which "
+     "devices are sent to is still decided at dispatch. More than 100 distinct devices need "
+     "confirm=true. Needs "
+     "Execution:Execute and FileRetrieval:Read. Answers status started (with job_id), "
      "joined (this approval_id already made that job) or pending_approval (with approval_id). "
      "pending_approval is a success: a different person must approve it, then call again with the "
      "same arguments plus approval_id. Until it is approved that call answers reason "
      "approval_refused, which also covers an expired, spent or mismatched approval: repeat the "
      "same call later, and do not drop approval_id, because a call without it is not idempotent "
-     "and creates another job or asks for another approval. At the supervised tier an "
+     "and creates another job or asks for another approval. An approval covers the device set it "
+     "was asked for: while a scope names another set the call answers approval_refused, and "
+     "calling without approval_id asks for a new one. After a call that may have been accepted "
+     "the job may already exist, so first read its job_id (that call's answer, or the "
+     "file_search_job.create audit row). At the supervised tier an "
      "administrator is asked for an approval too; otherwise an administrator's job starts at once. "
      "Read it with get_file_search_job and get_file_search_job_results. Mirrors POST "
      "/api/v1/file-search/jobs. Audited as file_search_job.create.",
-     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device, or * for every local volume of each device (at most 64 per device); plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern","agent_ids"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"root":{"type":"string","minLength":1,"maxLength":4096,"description":"The directory the search starts in on each device, or * for every local volume of each device (at most 64 per device); plain text with no control character"},"pattern":{"type":"string","minLength":1,"maxLength":128,"description":"The name pattern; plain text with no control character"},"kinds":{"type":"string","enum":["files","directories","both"],"description":"What to match; files when omitted"},"agent_ids":{"type":"array","maxItems":10000,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The device ids to search, used as given (alternative to scope and scope_expression)"},"scope":{"type":"string","minLength":1,"maxLength":256,"description":"__all__, group:<id>, or one device id (alternative to agent_ids and scope_expression)"},"scope_expression":{"type":"string","minLength":1,"maxLength":1024,"description":"A scope DSL expression (alternative to agent_ids and scope)"},"confirm":{"type":"boolean","description":"Must be true for more than 100 distinct devices"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"The approval_id an earlier call of this account was answered with; spent by this call"}},"required":["root","pattern"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"status":{"type":"string","enum":["started","joined","pending_approval"]},"job_id":{"type":"string"},"approval_id":{"type":"string"},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call failed to persist"}},"required":["status"]})j"},
     {"get_file_search_job",
      "Read a file search job's state and device counts; it returns no match row. You read your own "

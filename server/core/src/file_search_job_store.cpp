@@ -359,16 +359,24 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
             approval_used = true;
             return false;
         }
-        pg::PgResult r2 =
-            pg::exec_params(conn,
-                            "INSERT INTO file_search_job_store.job_device "
-                            "(job_id, agent_id, canary, updated_at_ms) "
-                            "SELECT $1, t.a, t.a = ANY($3::text[]), $4::bigint "
-                            "FROM unnest($2::text[]) AS t(a) RETURNING agent_id",
-                            std::vector<std::string>{job.job_id, pg::to_text_array(ids),
-                                                     pg::to_text_array(canaries),
-                                                     std::to_string(job.created_at_ms)});
-        return changed(Dir::write, "create_job", r2);
+        const std::string canary_array = pg::to_text_array(canaries);
+        for (std::size_t at = 0; at < ids.size(); at += kDeviceInsertChunk) {
+            const auto first = ids.begin() + static_cast<std::ptrdiff_t>(at);
+            const auto last =
+                first + static_cast<std::ptrdiff_t>(std::min(kDeviceInsertChunk, ids.size() - at));
+            const std::vector<std::string_view> chunk(first, last);
+            pg::PgResult r2 = pg::exec_params(
+                conn,
+                "INSERT INTO file_search_job_store.job_device "
+                "(job_id, agent_id, canary, updated_at_ms) "
+                "SELECT $1, t.a, t.a = ANY($3::text[]), $4::bigint "
+                "FROM unnest($2::text[]) AS t(a) RETURNING agent_id",
+                std::vector<std::string>{job.job_id, pg::to_text_array(chunk), canary_array,
+                                         std::to_string(job.created_at_ms)});
+            if (!changed(Dir::write, "create_job", r2))
+                return false;
+        }
+        return true;
     });
     if (approval_used)
         return CreateJobResult::approval_used;
@@ -896,20 +904,23 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             return false;
         const int stored = to_int(PQgetvalue(r2.get(), 0, 0));
         const int dropped = to_int(PQgetvalue(r2.get(), 0, 1));
-        // (3) The cap is decided from what the store holds, never from the answer's size.
-        const bool capped = dropped > 0 || (stored >= kMaxMatchRows && next == "pending");
-        const std::string state = capped ? std::string("capped") : next;
+        // (3) The cap is decided from what the store holds, never from the answer's size. A dropped
+        // row sets `row_capped` for good and stops nothing: the device becomes `capped` only when
+        // its search is finished. The right-hand sides read the row as it was before this UPDATE.
         pg::PgResult r3 = pg::exec_params(
             conn,
             "UPDATE file_search_job_store.job_device "
-            "SET state = $4, row_capped = $5::boolean, matches = $6::int "
+            "SET row_capped = row_capped OR $5::boolean, "
+            "    state = CASE WHEN $4 = 'done' AND (row_capped OR $5::boolean) "
+            "                 THEN 'capped' ELSE $4 END, "
+            "    matches = $6::int "
             "WHERE job_id = $1 AND agent_id = $2 AND execution_id = $3 AND state = 'in_flight' "
-            "RETURNING agent_id",
-            std::vector<std::string>{job_id, agent_id, expected_execution_id, state,
-                                     capped ? "true" : "false", std::to_string(stored)});
+            "RETURNING state",
+            std::vector<std::string>{job_id, agent_id, expected_execution_id, next,
+                                     dropped > 0 ? "true" : "false", std::to_string(stored)});
         if (!changed(Dir::write, "record_answer", r3))
             return false;
-        out = RecordResult{true, state, stored, dropped};
+        out = RecordResult{true, PQgetvalue(r3.get(), 0, 0), stored, dropped};
         return true;
     });
     if (committed)
