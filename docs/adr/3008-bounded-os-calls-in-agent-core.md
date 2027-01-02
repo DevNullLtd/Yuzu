@@ -190,7 +190,7 @@ call together.
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
-  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
+  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp`, `connection_evidence.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
@@ -361,6 +361,17 @@ The measured times are stand-in measurements (containers in a Docker VM on a loc
 The measured worst healthy time that sets each constant is reported in the pull request that adds the function, as D6 requires; each constant is to be at least four times it.
 
 `read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
+
+`yuzu::connections::collect` (`agents/core/include/yuzu/agent/connection_evidence.hpp`, `kConnectionDeadline`
+30000 ms, slot `slot` in `connection_evidence.cpp`) is the socket collection of the `processes` plugin's
+`connections` action on every OS. One deadline covers the TCP event window the caller asked for (at most
+5000 ms, a fixed wait and not a slow call), the socket walk and the image paths and hashes. The worker owns
+every descriptor, mapping, trace session and nstat client; the caller gets copied rows. Measured on
+2027-01-02 on one Rocky Linux 9 virtual machine (16 CPUs, kernel 5.14, a debug build, the packaged unit's
+three capabilities, no PID named), for the whole plugin action: 24 calls took at most 0.32 s with no window
+and 0.35 s beyond a 1000 ms window. The hashes have their own limit of 1500 ms when no PID is named. macOS
+and Windows were not timed. The limit is more than four times the worst
+measured time, with a full 5000 ms window included. A request that names a PID was not timed.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.

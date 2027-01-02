@@ -259,8 +259,10 @@ SocketOwners build_inode_to_pid_map(bool attribution, uint32_t filter, bool& inc
     SocketOwners map;
 
     const std::unique_ptr<DIR, int (*)(DIR*)> proc_dir{opendir("/proc"), &closedir};
-    if (!proc_dir)
+    if (!proc_dir) {
+        incomplete = true;
         return map;
+    }
 
     struct dirent* proc_entry = nullptr;
     while ((proc_entry = readdir(proc_dir.get())) != nullptr) {
@@ -273,8 +275,12 @@ SocketOwners build_inode_to_pid_map(bool attribution, uint32_t filter, bool& inc
 
         std::string fd_path = std::format("/proc/{}/fd", pid);
         const std::unique_ptr<DIR, int (*)(DIR*)> fd_dir{opendir(fd_path.c_str()), &closedir};
-        if (!fd_dir)
+        if (!fd_dir) {
+            // Hidden from this account, or already gone. Anything else, such as no free
+            // descriptor, would silently drop the process's sockets.
+            incomplete |= errno != EACCES && errno != EPERM && errno != ENOENT && errno != ESRCH;
             continue;
+        }
 
         char link_buf[128];
         struct dirent* fd_entry = nullptr;
@@ -315,9 +321,13 @@ void parse_proc_net_file(const char* path, std::string_view proto,
                          const SocketOwners& inode_map,
                          std::vector<NetConnection>& out, bool is_tcp, bool is_ipv6, SocketView view,
                          uint32_t filter, bool& incomplete) {
+    errno = 0;
     std::ifstream f(path);
-    if (!f)
+    if (!f) {
+        // A host without IPv6 has no IPv6 tables. Any other table it cannot open is missing data.
+        incomplete |= !is_ipv6 || errno != ENOENT;
         return;
+    }
 
     std::string line;
     std::getline(f, line); // skip header
@@ -378,6 +388,7 @@ void parse_proc_net_file(const char* path, std::string_view proto,
         }
         out.push_back(std::move(nc));
     }
+    incomplete |= f.bad();
 }
 
 } // namespace
@@ -608,7 +619,9 @@ void netqual_nstat_register_client(NstatClient* client) {
 std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
                                                  [[maybe_unused]] bool* incomplete) {
     std::vector<NetConnection> result;
-    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view == SocketView::echo, view == SocketView::attribution ? 4096 : 0, filter)) {
+    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view == SocketView::echo,
+                                              view == SocketView::attribution ? 4096 : 0, filter,
+                                              incomplete)) {
         NetConnection nc;
         nc.proto = std::move(s.proto);
         nc.local_addr = std::move(s.local_addr);
@@ -681,11 +694,12 @@ std::string format_win_addr6(const void* addr) {
     return buf;
 }
 
-void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
+// Each is false when its table could not be read whole.
+bool collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
     if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-        return;
+        return false;
 
     std::vector<BYTE> buf(size);
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -695,11 +709,11 @@ void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
             if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-                return;
+                return false;
             buf.resize(size);
             continue;
         }
-        return;
+        return false;
     }
 
     auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
@@ -716,16 +730,17 @@ void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (filter && nc.pid != filter)
             continue;
         if (view == SocketView::attribution && out.size() >= 4096)
-            return;
+            return false;
         out.push_back(std::move(nc));
     }
+    return true;
 }
 
-void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
+bool collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
     if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-        return;
+        return false;
 
     std::vector<BYTE> buf(size);
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -735,11 +750,11 @@ void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
             if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-                return;
+                return false;
             buf.resize(size);
             continue;
         }
-        return;
+        return false;
     }
 
     auto* table = reinterpret_cast<MIB_TCP6TABLE_OWNER_PID*>(buf.data());
@@ -756,16 +771,17 @@ void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (filter && nc.pid != filter)
             continue;
         if (view == SocketView::attribution && out.size() >= 4096)
-            return;
+            return false;
         out.push_back(std::move(nc));
     }
+    return true;
 }
 
-void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
+bool collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
     if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-        return;
+        return false;
 
     std::vector<BYTE> buf(size);
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -775,11 +791,11 @@ void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
             if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-                return;
+                return false;
             buf.resize(size);
             continue;
         }
-        return;
+        return false;
     }
 
     auto* table = reinterpret_cast<MIB_UDPTABLE_OWNER_PID*>(buf.data());
@@ -795,16 +811,17 @@ void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (filter && nc.pid != filter)
             continue;
         if (view == SocketView::attribution && out.size() >= 4096)
-            return;
+            return false;
         out.push_back(std::move(nc));
     }
+    return true;
 }
 
-void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
+bool collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
     if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-        return;
+        return false;
 
     std::vector<BYTE> buf(size);
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -814,11 +831,11 @@ void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
             if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
-                return;
+                return false;
             buf.resize(size);
             continue;
         }
-        return;
+        return false;
     }
 
     auto* table = reinterpret_cast<MIB_UDP6TABLE_OWNER_PID*>(buf.data());
@@ -834,9 +851,10 @@ void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (filter && nc.pid != filter)
             continue;
         if (view == SocketView::attribution && out.size() >= 4096)
-            return;
+            return false;
         out.push_back(std::move(nc));
     }
+    return true;
 }
 
 // ── netqual: per-connection quality via TCP ESTATS (ADR-3017) ────────────────
@@ -1069,10 +1087,12 @@ bool nq_fetch_tcp_table(ULONG family, std::vector<BYTE>& buf) {
 std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
                                                  [[maybe_unused]] bool* incomplete) {
     std::vector<NetConnection> result;
-    collect_tcp4(result, view, filter);
-    collect_tcp6(result, view, filter);
-    collect_udp4(result, view, filter);
-    collect_udp6(result, view, filter);
+    bool whole = collect_tcp4(result, view, filter);
+    whole &= collect_tcp6(result, view, filter);
+    whole &= collect_udp4(result, view, filter);
+    whole &= collect_udp6(result, view, filter);
+    if (incomplete)
+        *incomplete = !whole;
 
     if (view == SocketView::echo)
         resolve_hostnames(result);

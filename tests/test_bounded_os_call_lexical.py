@@ -155,7 +155,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       read_package_changes_bounded take no std::function and no default argument (ADR-3008 D5), and the files exist,
       so the exports cannot be moved out from under the gate; each .cpp cuts a longer caller deadline to its constant;
   (aa) over agent-core's own path_stat_read.hpp and path_stat_read.cpp (not plugins): the production signature of
-      read_path_stat takes no std::function and no default argument (ADR-3008 D5), and both files exist.
+      read_path_stat takes no std::function and no default argument (ADR-3008 D5), and both files exist;
+  (bb) the same over connection_evidence.hpp and connection_evidence.cpp for connections::collect.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -424,12 +425,16 @@ UPDATE_HISTORY_SIGNATURE = re.compile(r"\bread_update_history\s*\([^)]*(std::fun
 PACKAGE_CHANGES_UNIT = ("include/yuzu/agent/pkgdb_changes_read.hpp", "src/pkgdb_changes_read.cpp")
 # The production export of each cuts a longer caller deadline to its constant (ADR-3008 D6 table).
 DEADLINE_CLAMPS = {"src/win_update_history.cpp": "(std::min)(deadline, kUpdateHistoryDeadline)",
-                   "src/pkgdb_changes_read.cpp": "(std::min)(deadline, kPackageChangesDeadline)"}
+                   "src/pkgdb_changes_read.cpp": "(std::min)(deadline, kPackageChangesDeadline)",
+                   "src/connection_evidence.cpp": "std::min(budget, kConnectionDeadline)"}
 PACKAGE_CHANGES_SIGNATURE = re.compile(r"\bread_package_changes_bounded\s*\([^)]*(std::function|=)")
 # (aa): agent-core's bounded stat of one path, relative to agents/core. read_path_stat_for_test is the seam: the
 # pattern ends the name at the open parenthesis, so it matches the production function only.
 PATH_STAT_UNIT = ("include/yuzu/agent/path_stat_read.hpp", "src/path_stat_read.cpp")
 PATH_STAT_SIGNATURE = re.compile(r"\bread_path_stat\s*\([^)]*(std::function|=)")
+# (bb): the socket collection of processes.connections, relative to agents/core.
+CONNECTIONS_UNIT = ("include/yuzu/agent/connection_evidence.hpp", "src/connection_evidence.cpp")
+CONNECTIONS_SIGNATURE = re.compile(r"\bcollect\s*\([^)]*(std::function|=)")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
@@ -677,7 +682,7 @@ def core_sources():
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
                         *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
-                        *PATH_STAT_UNIT, *WALK_TAG_FILES)}
+                        *PATH_STAT_UNIT, *CONNECTIONS_UNIT, *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -821,7 +826,7 @@ def core_problems(core_srcs):
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
                                        *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
                                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
-                                       *PATH_STAT_UNIT))
+                                       *PATH_STAT_UNIT, *CONNECTIONS_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -901,6 +906,10 @@ def core_problems(core_srcs):
         if rel in PATH_STAT_UNIT:
             for m in PATH_STAT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_path_stat takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in CONNECTIONS_UNIT:
+            for m in CONNECTIONS_SIGNATURE.finditer(code):
+                found.append(f"{rel}: collect takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in DEADLINE_CLAMPS and DEADLINE_CLAMPS[rel] not in code:
             found.append(f"{rel}: a caller deadline is not cut to the constant: the call lacks "
@@ -1477,6 +1486,8 @@ class BoundedOsCall(unittest.TestCase):
              "const std::function<int()>& r, int n = 1);"),
             (PATH_STAT_UNIT, "read_path_stat",
              "YUZU_EXPORT PathStat read_path_stat_for_test(int d, const std::function<int()>& r, int n = 1);"),
+            (CONNECTIONS_UNIT, "collect",
+             "YUZU_EXPORT Capture collect_for_test(int d, const std::function<int()>& r, int n = 1);"),
         ):
             header, source = unit
             for rel, line, needle in (

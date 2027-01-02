@@ -321,10 +321,10 @@ List and query running processes. Demonstrates multi-row results and aggregation
 | `list_hashed` | `crossplatform.process.list_hashed` | Running processes with the SHA-256 and path of each process's executable image; optional `pid`, `name`, `path` and `sha256` filters |
 | `list_tree` | `crossplatform.process.list_tree` | The same with each process's parent pid, for rebuilding the process tree; optional `pid`, `name`, `path` and `sha256` filters |
 | `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
-| `connections` | `crossplatform.process.connections` | With `Infrastructure:Read`, request a socket snapshot for an optional `pid`. Set `window_ms` to 1–5000 for TCP events first (default 0). Coverage is always partial. Blank hashes mean missing evidence. |
+| `connections` | `crossplatform.process.connections` | With `Execution:Execute` and `Infrastructure:Read`, request a socket snapshot for an optional `pid`. Set `window_ms` to 1–5000 for TCP events first (default 0), for example `{"pid": 1936, "window_ms": 3000}`. Without a `pid` it covers every account's processes. Coverage is always partial and blank hashes mean missing evidence. A match on an address also finds failed attempts, so check `event` and `state` (see `agents/plugins/processes/README.md`). |
 | `open_files` | `crossplatform.process.open_files` | The descriptors of one process, or of every process, with their kind, path, socket endpoints and, for a file, its SHA-256, then a summary row that says whether the answer is whole; optional `pid`, `path`, `sha256` and `kind` filters. Name a `pid`, a `path` or a `kind` for a host-wide lookup: a call over every open file of a busy host is usually partial |
 
-`list`, `list_hashed`, `list_tree`, `query`, `detail` and `open_files` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
+`list`, `list_hashed`, `list_tree`, `query`, `detail`, `connections` and `open_files` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 

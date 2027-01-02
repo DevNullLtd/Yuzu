@@ -38,7 +38,17 @@ struct Observation {
     std::uint32_t pid{};
     std::int64_t observed_ms{};
     bool shared{}; // more than one process holds this socket
+    std::string process_name{}; // the program the trace saw this PID start, when it saw one
 };
+// The collector's limits (ADR-0083). A trace runs only for a positive window.
+inline constexpr std::chrono::milliseconds kMaxWindow{5000};
+inline constexpr bool window_allowed(std::chrono::milliseconds window,
+                                     std::chrono::milliseconds budget) {
+    return window.count() >= 0 && window <= kMaxWindow && budget > window;
+}
+inline constexpr bool window_traces(std::chrono::milliseconds window) {
+    return window.count() > 0;
+}
 // Bytes in the protocol field of sock:inet_sock_set_state for a uname release.
 // Linux 5.6 widened it from __u8 to __u16 (EL8's 4.18 has one byte, EL9's 5.14
 // has two). Returns 0 when the release does not start with major.minor.
@@ -80,12 +90,17 @@ inline void mark_peer_matches(std::vector<Observation>& rows) {
     }
 }
 inline constexpr std::size_t kMaxRows = 4096;
+inline constexpr std::size_t kMaxEventRows = kMaxRows * 3 / 4;
 struct Image {
     std::string path, hash;
 };
 struct Capture {
     agent::BoundedStatus status{agent::BoundedStatus::Rejected};
     std::map<std::uint32_t, Image> images;
+    // Processes that started another program while the answer was collected, with its name when the
+    // trace gave one. The start token does not change then, so it cannot show that the program
+    // that made the connection is the program listed at the end.
+    std::map<std::uint32_t, std::string> execed;
     std::uint32_t filter{};
     std::vector<Observation> rows;
     std::string coverage{"snapshot"};
@@ -94,7 +109,7 @@ struct Capture {
         if (filter && row.source != "netlink" && row.pid != filter)
             return;
         // Reserve space for live evidence even during a burst of closes.
-        const auto limit = row.source == "snapshot" ? kMaxRows : kMaxRows * 3 / 4;
+        const auto limit = row.source == "snapshot" ? kMaxRows : kMaxEventRows;
         if (rows.size() >= limit) {
             truncated = true;
             return;
@@ -107,6 +122,8 @@ struct Capture {
     }
 };
 inline constexpr std::chrono::milliseconds kConnectionDeadline{30000};
+// `listed` holds the PIDs of the caller's first process listing. Only those processes get an image,
+// and only when they run the same program before and after the window.
 YUZU_EXPORT Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
-                            std::chrono::milliseconds budget);
+                            std::vector<std::uint32_t> listed, std::chrono::milliseconds budget);
 } // namespace yuzu::connections

@@ -7,7 +7,8 @@ deciders: >-
   engineering colleagues under the dev-branch protection rule.
 effective: >-
   Binding on merge for `read_open_descriptors`, for `hash_open_descriptor` and for any code that lists
-  what a process has open or hashes a file behind one of its descriptors, on any OS.
+  what a process has open or hashes a file behind one of its descriptors, on any OS. Narrowed by the
+  scope note of 2027-01-02 in D3 (#11169).
 scope: >-
   agent-core: what one listing of a process's open descriptors reports, the one identity check that
   decides whether its rows are returned, what the snapshot does not prove, the outcomes and caps,
@@ -143,6 +144,15 @@ planted link cannot redirect a read.
 | W10: the process exits or changes before the closing sample | `changed_during_read`, no rows |
 | W11: a handle opens after the handle snapshot | not listed |
 | W12: the pid is not in the process snapshot | `exited` |
+
+**Scope note (2027-01-02, #11169).** This narrows the `effective` text. D3 continues to bind any code that
+lists descriptors or hashes a file behind one. It does not bind code whose subject is a socket or a
+connection, such as `processes.connections`. That code may return a row whose process was not confirmed, if
+a declared field says so. The row may carry the reported PID and the traced name, but no path, hash, owner
+or start token. For `processes.connections`, confirmed means the same PID, start stamp and name in both
+listings and no program change seen; a process that has exited but is not yet reaped can still be confirmed.
+`netstat.attribution` predates this note and is not decided here. Like the rest of this ADR, the note is
+ratified by PR approval.
 
 ### D4. What the snapshot does not prove
 

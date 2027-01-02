@@ -966,7 +966,16 @@ metadata:
   description: >
     Returns local TCP and UDP sockets, the observed PID and verified process
     details when available. An optional TCP event window precedes the snapshot.
-    All observations are partial. Empty results carry a short coverage record. A close or attempt alone cannot prove establishment.
+    Without a pid it covers every account's processes, so the rows are personal data.
+    Events differ by OS: Linux reports outgoing attempts that began in the window
+    (attempt, then established, or close when it failed) and destroy rows without a
+    PID; Windows reports connect, accept and close; macOS reports observed
+    (including connections already open) and close (a connection closed or an attempt
+    failed). All observations are partial. When nothing was
+    observed the answer is the one row coverage|partial|<tokens>. If its last field starts with
+    call_in_progress, deadline_exceeded or abandoned_call_pending, nothing was read,
+    although the command succeeds. An empty answer never shows that there was no
+    connection. Do not use it on a device that several tenants share.
   tags: [processes, network, security]
 
 spec:
@@ -983,7 +992,9 @@ spec:
         type: int64
         displayName: Process ID
         description: >
-          Limit output to this PID. Omit it to cover every process.
+          Limit output to this PID. Omit it to cover every process. A busy host can
+          fill the event rows before the window ends, so name a PID to watch one
+          process for the whole window.
         validation:
           minimum: 1
           maximum: 2147483647
@@ -1004,12 +1015,13 @@ spec:
         type: string
         discriminator: true
         values: [observed, attempt, established, connect, accept, close, destroy]
-        description: "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy."
+        description: "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy. On Linux, close means that the attempt failed. On macOS, close means that a connection closed or an attempt failed. An attempt alone, or a macOS close alone, does not show a connection."
         example: "observed"
         platforms: [windows, linux, darwin]
       - name: source
         type: string
         description: "Observation source. Values: snapshot, perf, perf+netlink (unique tuple overlap), netlink, etw or nstat."
+        values: [snapshot, perf, perf+netlink, netlink, etw, nstat]
         example: "snapshot"
         platforms: [windows, linux, darwin]
       - name: observed_ms
@@ -1020,11 +1032,12 @@ spec:
       - name: proto
         type: string
         description: "Protocol and family. Values: tcp, tcp6, udp or udp6."
+        values: [tcp, tcp6, udp, udp6]
         example: "tcp"
         platforms: [windows, linux, darwin]
       - name: local_addr
         type: string
-        description: "Local IP address."
+        description: "Local IP address. An IPv6 socket that carries IPv4 traffic shows it as ::ffff:192.0.2.7 with proto tcp6 or udp6."
         example: "127.0.0.1"
         platforms: [windows, linux, darwin]
       - name: local_port
@@ -1034,7 +1047,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: remote_addr
         type: string
-        description: "Peer address when available."
+        description: "Peer address when available. An IPv6 socket that carries IPv4 traffic shows it as ::ffff:192.0.2.7 with proto tcp6 or udp6, so match both spellings of an IPv4 address."
         example: "127.0.0.1"
         platforms: [windows, linux, darwin]
       - name: remote_port
@@ -1044,7 +1057,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: state
         type: string
-        description: "TCP state when reported, otherwise empty."
+        description: "TCP state when reported, otherwise empty. SYN_SENT is an attempt, not a connection, also on an observed or snapshot row. On macOS a row from nstat keeps the state first seen."
         example: "ESTABLISHED"
         platforms: [windows, linux, darwin]
       - name: pid
@@ -1054,7 +1067,8 @@ spec:
         platforms: [windows, linux, darwin]
       - name: identity
         type: string
-        description: "Process identity across the collection interval. Values: stable, unverified, changed or unknown."
+        description: "Whether the same program held this PID before and after collection. Values: stable (the same process, and no change of program was seen), changed (another program started, the name changed, or the PID was reused), unverified (missing from a listing, usually short-lived) or unknown (no PID). Path, hash and owner are filled in only for stable."
+        values: [stable, unverified, changed, unknown]
         example: "stable"
         platforms: [windows, linux, darwin]
       - name: start_token
@@ -1064,7 +1078,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: process_name
         type: string
-        description: "Verified process name, otherwise empty."
+        description: "Process name when identity is stable. Otherwise the name from the Linux trace when it gave one, else empty."
         example: "python"
         platforms: [windows, linux, darwin]
       - name: ppid
@@ -1084,12 +1098,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: sha256
         type: string
-        description: "SHA-256 of the on-disk image, empty when unavailable."
+        description: "SHA-256 of the program file, empty when unavailable. It identifies a file, not the code that made the connection: a user can load other code into their own process, and on macOS and Windows a program can also make another file's hash appear here. Do not use it alone to trust a connection."
         example: "a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4"
         platforms: [windows, linux, darwin]
       - name: coverage
         type: string
-        description: "Capture method and limitations. All observations have partial coverage. +incomplete means records were lost or a limit was reached. +shared_socket means several Linux processes hold the socket."
+        description: "Capture method and limitations. All observations have partial coverage. +incomplete means records were lost, a source that started could not be read fully or a limit was reached. A source that did not start has its own _unavailable token instead. +pid_not_found means the requested PID was in neither process listing. +shared_socket means several Linux processes hold the socket."
         example: "snapshot+partial"
         platforms: [windows, linux, darwin]
 

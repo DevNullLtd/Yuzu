@@ -15,6 +15,8 @@
  *   "open_files"  — One row per open descriptor of a process (or of every process) with its kind,
  *                   path and, for a file, its SHA-256, then one summary row. Filters: pid, path,
  *                   sha256, kind.
+ *   "connections" — One row per TCP or UDP socket with its process, path and SHA-256, after an
+ *                   optional TCP event window. Parameters: pid, window_ms.
  *
  * Output is pipe-delimited via write_output():
  *   proc|pid|name                  (list / query)
@@ -22,6 +24,8 @@
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
  *   process|... and summary|...    (detail; the columns are kDetailColumns)
  *   descriptor|... and summary|... (open_files; the columns are kOpenFilesColumns)
+ *   <event>|<source>|...           (connections; the row is connection_row), or the one row
+ *   coverage|partial|<tokens>      when nothing was observed
  *   error|not_listed|<cause>       (list / list_hashed / list_tree / query, when the OS gave no
  *                                   listing: <cause> is os_error_<code> or empty; the command fails)
  */
@@ -626,7 +630,11 @@ int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
         ctx.write_output("error|insufficient_time");
         return 1;
     }
-    auto capture = connections::collect(milliseconds(window), pid, remaining() - milliseconds(500));
+    std::vector<std::uint32_t> listed;
+    for (const auto& process : before.list.rows)
+        listed.push_back(process.pid);
+    auto capture = connections::collect(milliseconds(window), pid, std::move(listed),
+                                        remaining() - milliseconds(500));
     if (capture.status != agent::BoundedStatus::Completed) {
         const auto cause = std::string(agent::bounded_cause(capture.status));
         ctx.write_output("coverage|partial|" + cause);
@@ -643,29 +651,15 @@ int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
         before.list.truncated || after.list.truncated || before.list.cut_time_budget ||
         after.list.cut_time_budget)
         capture.coverage += "+incomplete";
-    const auto text = [](const auto& f) {
-        return f ? std::to_string(*f) : std::string{};
-    };
+    if (pid && before.list.listed && after.list.listed && before.list.rows.empty() &&
+        after.list.rows.empty())
+        capture.coverage += "+pid_not_found";
     std::size_t count = 0;
     for (const auto& row : capture.rows) {
         if (pid && row.pid != pid)
             continue;
         ++count;
-        const auto* first = connections::find_process(before.list, row.pid);
-        const auto* final_process = connections::find_process(after.list, row.pid);
-        processes::ConnectionIdentity who;
-        if (connections::same_instance(first, final_process)) {
-            who.verdict = "stable";
-            who.start_token = text(final_process->start_token);
-            who.name = final_process->name;
-            who.parent = text(final_process->ppid);
-            who.owner = final_process->owner_sid.value_or(text(final_process->effective_uid));
-            if (auto it = capture.images.find(row.pid); it != capture.images.end()) {
-                who.path = it->second.path;
-                who.sha256 = it->second.hash;
-            }
-        } else if (row.pid)
-            who.verdict = first && final_process ? "changed" : "unverified";
+        const auto who = processes::identify(row, before.list, after.list, capture);
         ctx.write_output(processes::connection_row(row, who, capture.coverage));
     }
     if (!count)
@@ -842,7 +836,14 @@ public:
         if (action == "connections") {
             try {
                 return do_connections(ctx, params);
-            } catch (...) {
+            } catch (...) { // no exception crosses the plugin ABI
+                try {
+                    ctx.write_output("error|internal_error");
+                    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,
+                                          YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                          "processes:connections:internal_error");
+                } catch (...) {
+                }
                 return 1;
             }
         }

@@ -242,7 +242,8 @@ struct MapDriveHistory {
 // Echo keeps its existing DNS and deduplication semantics. For attribution,
 // skip DNS and retain each macOS holder. A Linux socket held by several processes
 // is marked shared: its PID is the filter's when that process holds it, else 0.
-// `incomplete` is set when a Linux limit cut the walk.
+// `incomplete` is set when a limit cut the walk or a table could not be read. It does not cover
+// sockets this account may not see.
 enum class SocketView { echo, attribution };
 std::vector<NetConnection> enumerate_connections(SocketView view = SocketView::echo, uint32_t filter = 0,
                                                  bool* incomplete = nullptr);

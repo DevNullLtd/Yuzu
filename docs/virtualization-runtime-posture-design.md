@@ -424,7 +424,7 @@ body, with no probe committed:
    trickling `/version` the client's total timeout ends the one request and no further request is sent, so
    `deadline_exhausted` alone is not the expected token); the elapsed time is recorded.
 5. `connect(2)` to a default runtime socket as an account holding what the packaged unit holds
-   (`CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, with the system call block) fails with `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
+   (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE` and `CAP_PERFMON`, with the system call block) fails with `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
    claim in section 1 is an expectation from `unix(7)`.
 6. `connect(2)` through `/proc/self/fd/<N>` of an `O_PATH` descriptor on a unix socket succeeds (section
    4). If it does not, the fallback and its residual are recorded here and in section 4.

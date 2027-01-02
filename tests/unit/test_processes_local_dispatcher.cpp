@@ -481,6 +481,105 @@ TEST_CASE("processes plugin: detail refuses a filter it does not take before it 
     CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|min_age"});
 }
 
+TEST_CASE("processes plugin: connections refuses a pid or window out of range before it reads anything",
+          "[processes][connections]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const std::pair<Params, std::string> cases[] = {
+        {{{"pid", "0"}}, "error|filter_invalid|pid"},
+        {{{"pid", "2147483648"}}, "error|filter_invalid|pid"},
+        {{{"window_ms", "5001"}}, "error|filter_invalid|window_ms"},
+        {{{"window_ms", "-1"}}, "error|filter_invalid|window_ms"},
+        {{{"window_ms", "10x"}}, "error|filter_invalid|window_ms"},
+    };
+    for (const auto& [params, row] : cases) {
+        const auto result = run(*plugin, "connections", params);
+        INFO(row);
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) == std::vector<std::string>{row});
+    }
+}
+
+TEST_CASE("processes plugin: connections names a pid that no process has",
+          "[processes][connections]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "connections", {{"pid", "2147483647"}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].starts_with("coverage|partial|"));
+    CHECK(rows[0].find("+pid_not_found") != std::string::npos);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+}
+
+// A short window runs the event source of this OS: ETW, nstat or netlink and perf.
+TEST_CASE("processes plugin: connections on this process reports its rows as partial",
+          "[processes][connections]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+#if !defined(_WIN32)
+    yuzu::agent::ScopedFd listener{::socket(AF_INET, SOCK_STREAM, 0)};
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), length) == 0);
+    REQUIRE(::listen(listener.get(), 1) == 0);
+    REQUIRE(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0);
+    bool listed = false;
+#endif
+    const auto result = run(*plugin, "connections", {{"pid", own_pid()}, {"window_ms", "200"}});
+    INFO(result.captured);
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(result.result_provenance.starts_with("processes:connections:"));
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    for (const auto& row : rows) {
+        if (row.starts_with("coverage|"))
+            continue;
+        const auto fields = fields_of(row);
+        REQUIRE(fields.size() == 18);
+        CHECK(fields[9] == own_pid());
+        CHECK(fields[17].find("+partial") != std::string::npos);
+#if !defined(_WIN32)
+        if (fields[0] != "observed" || fields[5] != std::to_string(ntohs(address.sin_port)))
+            continue;
+        listed = true;
+        CHECK(fields[10] == "stable");
+        CHECK_FALSE(fields[11].empty());
+        CHECK_FALSE(fields[15].empty());
+        if (fields[17].find("+hash_budget") == std::string::npos)
+            CHECK(fields[16].size() == 64);
+        if (!fields[16].empty()) { // the digest is the file's, computed here on its own
+            std::ifstream file(fields[15], std::ios::binary);
+            REQUIRE(file);
+            yuzu::shared::Sha256 hash;
+            std::vector<char> chunk(1 << 20);
+            while (file.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) ||
+                   file.gcount() > 0)
+                hash.update(chunk.data(), static_cast<std::size_t>(file.gcount()));
+            CHECK(fields[16] == hash.hex_digest());
+        }
+#endif
+    }
+#if !defined(_WIN32)
+    CHECK(listed);
+#endif
+}
+
 TEST_CASE("processes plugin: open_files on this process ends in one summary that agrees with its status",
           "[processes]") {
     auto plugin = load_plugin();

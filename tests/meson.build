@@ -255,6 +255,13 @@ echo_argv_fixture = executable(
   install: false,
 )
 
+# A process that replaces its own program (test_connection_evidence.cpp).
+program_swap_fixture = executable(
+  'program_swap_fixture',
+  files('fixtures/program_swap_fixture.cpp'),
+  install: false,
+)
+
 # ── Agent unit tests ──────────────────────────────────────────────────────────
 #
 # Proto-dep choice is platform-conditional (#572 + Windows MSVC follow-up):
@@ -1194,6 +1201,7 @@ agent_test_exe = executable(
                 device_identity_plugin_lib,
                 disk_space_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real disk_space plugin by path
                 echo_argv_fixture,
+                program_swap_fixture,
                 event_logs_plugin_lib,
                 filesystem_posture_plugin_lib,
                 hardware_plugin_lib,

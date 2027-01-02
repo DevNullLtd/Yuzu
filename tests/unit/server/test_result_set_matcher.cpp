@@ -1751,4 +1751,12 @@ TEST_CASE("matcher: processes.connections binds evidence after a trailing backsl
     CHECK(hashed_matches(kConnectionsSchema, "sha256", "abc", row));
     CHECK_FALSE(hashed_matches(kConnectionsSchema, "sha256", "other", row));
     CHECK_FALSE(hashed_matches(kConnectionsSchema, "event", "coverage", "coverage|partial|busy"));
+    // The README tells readers to check `event`: an attempt that failed still matches its address.
+    const std::string attempt = "attempt|perf|123|tcp|127.0.0.1|0|192.0.2.7|443|SYN_SENT|23|"
+                                "unverified||worker|||||netlink+perf_all_cpus+partial";
+    CHECK(hashed_matches(kConnectionsSchema, "remote_addr", "192.0.2.7", attempt));
+    CHECK(hashed_matches(kConnectionsSchema, "event", "attempt", attempt));
+    CHECK_FALSE(hashed_matches(kConnectionsSchema, "event", "established", attempt));
+    // The record of an empty answer matches no column, so it never reads as an observation.
+    CHECK_FALSE(hashed_matches(kConnectionsSchema, "pid", "23", "coverage|partial|snapshot+partial"));
 }

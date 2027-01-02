@@ -1618,15 +1618,17 @@ the `Forensics` securable and the approval gate control who can use it.
 
 ## ⚠️ Breaking: the packaged Linux agent can monitor every process with perf (#11169)
 
-**What changed.** The `.deb` and `.rpm` agent's systemd unit grants `CAP_PERFMON` in addition to `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`. It is on by default. The `processes.connections` Instruction uses it to report TCP attempts, establishments and closes, for one process or for all of them.
+**What changed.** The `.deb` and `.rpm` agent's systemd unit grants `CAP_PERFMON` in addition to `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`. It is on by default. The `processes.connections` Instruction uses it to report TCP attempts, establishments and failed attempts, for one process or for all of them.
 
-**What it allows.** The grant belongs to the whole agent process, so every plugin has it all the time, whether or not anyone collects connections. Code in the agent can open system-wide kernel events and can sample the registers and part of the stack of any account's processes, which can hold credentials. The capability bypasses `kernel.perf_event_paranoid`, so a host that sets that value to restrict perf does not restrict the agent. The system call block does not cover `perf_event_open`. [ADR-0083](../adr/0083-cap-perfmon-on-the-packaged-linux-agent.md) records the risk and its acceptance.
+**What it allows.** The grant belongs to the whole agent process, so every plugin has it all the time, whether or not anyone collects connections. Code in the agent can open system-wide kernel events and can sample the registers and part of the stack of any account's processes, which can hold credentials. On a mainline kernel the capability bypasses `kernel.perf_event_paranoid`, so a host that sets that value to restrict perf does not restrict the agent. Debian and Ubuntu also ask for `CAP_SYS_ADMIN` at their default level, which the unit does not grant, so expect `perf_unavailable` there (not measured). The trace was measured on Rocky Linux 9 only, and was not tested on RHEL 8 (kernel 4.18). The system call block does not cover `perf_event_open`. [ADR-0083](../adr/0083-cap-perfmon-on-the-packaged-linux-agent.md) records the risk and its acceptance.
 
-**What the shipped collector does.** Only for a request with a positive `window_ms`, it traces TCP state changes on every CPU for up to five seconds. With a `pid` it drops other processes' records inside the agent. Without one it reports the connections of every process on the host, including those in containers. It reads no registers, stack or packet data.
+**What the shipped collector does.** Only for a request with a positive `window_ms`, it traces TCP state changes on every CPU for up to five seconds. With a `pid` it drops other processes' records inside the agent. Without one it reports the outgoing attempts of every process on the host, including those in containers. It reads no registers, stack or packet data.
 
-**Shared hosts.** The trace is not limited to one container, network namespace or tenant. Do not grant this capability to an agent that shares a kernel with another tenant: use opt-out 1 there. [ADR-0083](../adr/0083-cap-perfmon-on-the-packaged-linux-agent.md) lists what has to change first.
+**Who can see the result.** This applies to Linux, Windows and macOS. Anyone with fleet-wide `Execution:Execute` and `Infrastructure:Read` can run `processes.connections` and see which program of every account connected to which address, without an approval. The answer is stored for the response retention time (90 days by default), and anyone with `Response:Read` can read the stored rows, including people who cannot run the action. While RBAC is off (the default), only administrators can run it, but every signed-in user can read the stored rows. The rows hold remote addresses, ports, the account's ID and the program's path, which can contain a home directory name. Treat them as personal data.
 
-**What to do.** Decide whether you accept the grant. To remove it, use opt-out 5 (this capability only) or opt-out 1 (this one and `CAP_SYS_PTRACE`) in [the next section](#breaking-the-packaged-linux-agent-reads-other-accounts-processes-and-what-it-starts-cannot-use-ptrace-process_vm_writev-or-pidfd_getfd-8072). Dropping `CAP_SYS_PTRACE` alone does not stop memory sampling. The verify command there shows the mask. Unreadable tracefs files, host policy or a local system call allow list can also prevent collection: coverage then says `perf_unavailable`, and the socket snapshot is still returned.
+**Shared hosts.** The action is for a device whose workloads all belong to one tenant. A tenant here is an organization, or a part of one, whose people must not see another's network activity. Nothing in the action separates tenants, on any OS. On Linux the trace is also not limited to one container or network namespace. On a device that several tenants share, turn the action off with the kill switch below and, on Linux, also use opt-out 1, because the capability belongs to the whole agent and not to this action. [ADR-0083](../adr/0083-cap-perfmon-on-the-packaged-linux-agent.md) lists what has to change first.
+
+**What to do.** Decide whether you accept the grant and who may see the rows. To turn off the action alone, on any OS, set the plugin-config kill switch for `processes.connections`: `PUT /api/v1/plugin-config/processes/kill-switch?action=connections` with the body `{"enabled": false}`. That leaves the Linux capability in place. To remove the capability, use opt-out 5 (this capability only) or opt-out 1 (this one and `CAP_SYS_PTRACE`) in [the next section](#breaking-the-packaged-linux-agent-reads-other-accounts-processes-and-what-it-starts-cannot-use-ptrace-process_vm_writev-or-pidfd_getfd-8072). Dropping `CAP_SYS_PTRACE` alone does not stop memory sampling. The verify command there shows the mask. Unreadable tracefs files, host policy or a local system call allow list can also prevent collection: coverage then says `perf_unavailable`, the agent log names the step that failed, and the socket snapshot is still returned. If you already have a drop-in that changes the capability lists, read "Opt out" there before you install this build.
 
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
@@ -1647,7 +1649,7 @@ the `Forensics` securable and the approval gate control who can use it.
 
 **Cost to scripts.** Nothing the agent starts can lift the block. Scripts and helpers run by the agent cannot use `strace`, `gdb` or any `ptrace`-based tool, cannot write another process's memory with `process_vm_writev`, and cannot take a copy of another process's descriptor with `pidfd_getfd` (sandbox and container supervisors use it). `pidfd_open` is not blocked. To lift the block, use opt-out 2.
 
-**Upgrade and rollback.** The change takes effect when the agent restarts. The `.rpm` restarts the agent on upgrade; after a `.deb` upgrade run `systemctl restart yuzu-agent` (or reboot). Do not run an agent binary under this unit that does not clear its capability sets at start (any build older than the `CAP_DAC_READ_SEARCH` grant): its children would inherit all three.
+**When it takes effect.** When the agent restarts. Installing the `.rpm` over a running agent restarts it; after installing the `.deb` run `systemctl restart yuzu-agent` (or reboot). Put an opt-out drop-in in place before you install, so that the agent never runs with the full grant. The unit is for the agent binary in the same package, which clears its capability sets at start.
 
 **Verify.**
 
@@ -1675,7 +1677,11 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
 
 **Opt out.** Create a drop-in under `/etc/systemd/system/yuzu-agent.service.d/`, then `systemctl daemon-reload && systemctl restart yuzu-agent`. The choices are independent unless noted.
 
-Options 1 and 5 each write a full capability list, so use only one of them. To keep only root-only file reads, use option 1. A drop-in that sets its own list replaces the list in the unit: the agent holds what the drop-in names and nothing else.
+Options 1 and 5 each write a full capability list, so use only one of them. To keep only root-only file reads, use option 1. Each list starts with an empty assignment, and that line matters. systemd adds a drop-in's list to the unit's list unless an empty assignment comes first. With it, the agent holds what the drop-in names and nothing else, and a capability added to the unit later stays off until you name it.
+
+Check any capability drop-in you already have. One that only removes a name, such as `AmbientCapabilities=~CAP_SYS_PTRACE` and `CapabilityBoundingSet=~CAP_SYS_PTRACE`, leaves `CAP_PERFMON` granted, which alone can sample another account's registers and stack. Replace it with option 1.
+
+After a restart, `CapEff` and `CapBnd` in the verify command read `0000000000000004` with option 1 and `0000000000080004` with option 5. With options 3 and 4 `CapEff` reads `0000000000000000`; the bounding set is unchanged, so `CapBnd` still reads `0000004000080004`.
 
 1. *Drop `CAP_SYS_PTRACE` and `CAP_PERFMON`.* The agent keeps reading root-only files; the block stays. Both go together because `CAP_PERFMON` alone can still sample another account's registers and stack.
 
@@ -1710,7 +1716,7 @@ Options 1 and 5 each write a full capability list, so use only one of them. To k
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
 
-5. *Drop `CAP_PERFMON` only.* File and process access and the system call block stay. `processes.connections` then reports no attempts or establishments on Linux.
+5. *Drop `CAP_PERFMON` only.* File and process access and the system call block stay. `processes.connections` then reports no attempts or establishments on Linux, unless `kernel.perf_event_paranoid` is `-1`, which lets any process trace.
 
    ```ini
    [Service]

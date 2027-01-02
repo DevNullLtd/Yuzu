@@ -106,6 +106,8 @@ Run each component under its own system user:
 - `yuzu-agent` — agent process
 - `yuzu-gw` — gateway process
 
+On Linux the packaged agent unit grants three capabilities: `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE` and `CAP_PERFMON`. Together they let every plugin read any file and any process's memory, and trace every process on the kernel. Decide whether you accept each one before you deploy; [the upgrade guide](upgrading.md#breaking-the-packaged-linux-agent-can-monitor-every-process-with-perf-11169) has the risk, the opt-out drop-ins and the command that checks the result. Opt out on a host that shares its kernel with another tenant.
+
 ### Firewall snapshot broker (Linux packages)
 
 The packaged agent unit keeps `NoNewPrivileges=true` and has no `CAP_NET_ADMIN` in its bounding
