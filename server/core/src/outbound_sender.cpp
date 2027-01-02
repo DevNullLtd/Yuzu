@@ -1110,9 +1110,10 @@ private:
                 return refuse(SendRefusal::InternalError);
             check_ref = DefinitionRef{rec_.pack, read->id};
             definition = read;
-        } else if (definition->matches.has_value()) {
-            // A check request is sent only as the check of its mutation, never as a request of its
-            // own, so a queued one is refused here.
+        } else if (definition->matches.has_value() || is_job_poll(*definition)) {
+            // A check request is sent only as the check of its mutation, and a job poll is never
+            // sent (the server does not poll), so a queued one of either is refused here, before
+            // any credential is opened.
             return refuse(SendRefusal::DefinitionNotAllowed);
         }
         definition_ = definition;
@@ -1792,11 +1793,13 @@ MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
         set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,
             reason::kDeliveredReferenceUnknown);
         return out;
+    case ContractOutcome::JobStarted: // the server does not poll: a started job is an unclear send
     case ContractOutcome::Ambiguous:
     case ContractOutcome::kCount:
         break;
     }
-    // Ambiguous, and any value outside the enum: an operator decides, nothing is repeated.
+    // Ambiguous, a started job, and any value outside the enum: an operator decides, nothing is
+    // repeated.
     set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);
     return out;
 }
@@ -1867,6 +1870,7 @@ MappedResult map_probe_result(const ProbeResultInput& in, const JitterFn& jitter
         out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);
         return out;
     }
+    case ContractOutcome::JobStarted: // a check is a read, which starts no job: it decided nothing
     default:
         break;
     }

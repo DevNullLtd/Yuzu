@@ -49,7 +49,7 @@
 #include "event_emit.hpp"             // EmitEventFn
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

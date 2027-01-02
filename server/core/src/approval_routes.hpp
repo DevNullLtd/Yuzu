@@ -149,7 +149,7 @@
 #include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
 #include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

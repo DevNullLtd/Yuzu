@@ -1,0 +1,131 @@
+Paired log SHA-256
+ca347e2fe8d3a430f980f85f6ac0b2a57ff0050385141eb1a36b2e45932665ad  result.log
+ch3-orig-base [4096, 0, 0, 0]
+guarded-orig-base [4096, 0, 0, 0]
+ch3-C-stale [4096, 0, 0, 0]
+guarded-C-stale [4096, 0, 0, 0]
+ch3-C-repaired [4096, 0, 0, 0]
+guarded-C-repaired [4096, 0, 0, 0]
+ch3-da-stale [3996, 73, 0, 27]
+guarded-da-stale [3996, 73, 27, 0]
+ch3-da-repaired [4096, 0, 0, 0]
+guarded-da-repaired [4096, 0, 0, 0]
+PASS: paired omissions and aborted IDs agree, n = 27
+control rows=51457
+control invalid IDs=0
+=== ch3-orig-base ===
+18.4|en_US.utf8|2.34|2.34|t|t
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== guarded-orig-base ===
+18.4|en_US.utf8|2.34|2.34|t|t
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== ch3-C-stale ===
+18.4|en_US.utf8|2.34|2.34|f|t
+result_set_members_pkey|XX002 item order invariant violated for index "result_set_members_pkey"
+inventory=RESULT_SET_ORDERING_UNAVAILABLE
+contains false_negative=1755 errors=0 first=node-a-0000
+pages limit=1000 rows=1642 distinct=1642 exact=0 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== guarded-C-stale ===
+18.4|en_US.utf8|2.34|2.34|f|t
+result_set_members_pkey|XX002 item order invariant violated for index "result_set_members_pkey"
+inventory=RESULT_SET_ORDERING_UNAVAILABLE
+contains false_negative=1755 errors=0 first=node-a-0000
+pages limit=1000 rows=1642 distinct=1642 exact=0 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== ch3-C-repaired ===
+18.4|en_US.utf8|2.34|2.34|f|t
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== guarded-C-repaired ===
+18.4|en_US.utf8|2.34|2.34|f|t
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== ch3-da-stale ===
+18.4|en_US.utf8|2.34|2.34|f|f
+result_set_members_pkey|XX002 item order invariant violated for index "result_set_members_pkey"
+inventory=RESULT_SET_ORDERING_UNAVAILABLE
+contains false_negative=1278 errors=0 first=node-a-0000
+pages limit=1000 rows=1000 distinct=1000 exact=0 stop=end
+hex_groups exact=3996 rejected=73 count_guard_both_aborted=0 mismatched_success=27
+witness owned=0 scope=0 NOT=2306
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== guarded-da-stale ===
+18.4|en_US.utf8|2.34|2.34|f|f
+result_set_members_pkey|XX002 item order invariant violated for index "result_set_members_pkey"
+inventory=RESULT_SET_ORDERING_UNAVAILABLE
+contains false_negative=1278 errors=0 first=node-a-0000
+pages limit=1000 rows=1000 distinct=1000 exact=0 stop=end
+hex_groups exact=3996 rejected=73 count_guard_both_aborted=27 mismatched_success=0
+witness owned=RESULT_SET_DB_ERROR scope=abort NOT=abort
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== ch3-da-repaired ===
+18.4|en_US.utf8|2.34|2.34|f|f
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+=== guarded-da-repaired ===
+18.4|en_US.utf8|2.34|2.34|f|f
+result_set_members_pkey|ok
+inventory=exact
+contains false_negative=0 errors=0 first=
+pages limit=1000 rows=2304 distinct=2304 exact=1 stop=end
+hex_groups exact=4096 rejected=0 count_guard_both_aborted=0 mismatched_success=0
+witness owned=12 scope=12 NOT=2294
+create_exact=1 fill_exact=1 replay_old=RESULT_SET_NOT_FOUND replay_fresh=RESULT_SET_NOT_FOUND old_unchanged=1
+trial-paired/ch3-da-stale.plans
+Nested Loop Left Join (actual rows=1.00 loops=1)
+  Join Filter: (r.owner_principal = 'bulk'::text)
+  Buffers: shared hit=3 read=3
+  ->  Index Scan using result_sets_pkey on result_sets r (actual rows=1.00 loops=1)
+        Index Cond: (id = 'rs_018c11111112ad123456789abcd'::text)
+        Index Searches: 1
+        Buffers: shared hit=1 read=2
+  ->  Index Only Scan using result_set_members_pkey on result_set_members m (actual rows=0.00 loops=1)
+        Index Cond: (result_set_id = 'rs_018c11111112ad123456789abcd'::text)
+        Heap Fetches: 0
+        Index Searches: 1
+        Buffers: shared hit=2 read=1
+trial-paired/ch3-da-repaired.plans
+Nested Loop Left Join (actual rows=12.00 loops=1)
+  Join Filter: (r.owner_principal = 'bulk'::text)
+  Buffers: shared hit=3 read=4
+  ->  Index Scan using result_sets_pkey on result_sets r (actual rows=1.00 loops=1)
+        Index Cond: (id = 'rs_018c11111112ad123456789abcd'::text)
+        Index Searches: 1
+        Buffers: shared hit=3
+  ->  Index Only Scan using result_set_members_pkey on result_set_members m (actual rows=12.00 loops=1)
+        Index Cond: (result_set_id = 'rs_018c11111112ad123456789abcd'::text)
+        Heap Fetches: 0
+        Index Searches: 1
+        Buffers: shared read=4

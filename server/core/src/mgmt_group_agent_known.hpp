@@ -36,7 +36,7 @@
 /// suffix is always appended after it. The `attempted` row keeps the bare raw id, and a failure
 /// row's detail is a fixed token, a space and the raw id (`mgmt_group_failure_detail`).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auth_db.hpp>
 
 #include <expected>

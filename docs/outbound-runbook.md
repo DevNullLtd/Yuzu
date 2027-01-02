@@ -50,7 +50,7 @@ read the earlier attempts first.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a client key or certificate that cannot be used: see [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused), a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a client key or certificate that cannot be used: see [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused), a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A request whose server log line reads `reason destination_resolver_busy`, or `destination refused`, needs the fix in [A destination is refused](#a-destination-is-refused) or [This server's own addresses cannot be read](#this-servers-own-addresses-cannot-be-read). The reason `destination_resolver_busy` is also logged when the resolver pool was full; only the interface cause is accompanied by the warning that the network interfaces could not be read. A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor, or the vendor answered and the pack's conditions could not be read from the answer or call it unclear | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
@@ -148,7 +148,8 @@ unclear after that point (a timeout or a reset after bytes were written, a serve
 treats as ambiguous, a worker that threw, or a claim that expired after the intent), the request
 waits here. So does one whose answer arrived, a 2xx included, when the pack's conditions could not be
 read from it or a rule of the pack calls it unclear, for example because only part of the work was
-done; the request does not show that this is why. In every case the request cannot be repeated safely
+done, and so does one whose answer says the vendor started a job (the server does not poll); the
+request does not show that this is why. In every case the request cannot be repeated safely
 and cannot be called failed. It waits for you.
 
 A request of a class C pack does not wait for you at once: it waits for the sender's own check first
@@ -191,14 +192,19 @@ Do not guess. Look at the vendor first.
    resolve (the MCP get shows it too).
 2. Look in the vendor for the record the request would have created. Use the vendor's own search,
    with whatever identifies the request in its content. A reference Yuzu held, if any, is in
-   `external_ref`; it is untrusted vendor text.
+   `external_ref`; it is untrusted vendor text. When the definition has a `job` block in its pack (see
+   [Requests waiting for an operator](#requests-waiting-for-an-operator)), the
+   vendor may hold a started job and Yuzu stores no reference to it: look at the job's state at the vendor
+   (running, done, done in part, failed) before you decide. The server does not poll and does not follow a
+   link the vendor returned.
 3. Decide:
 
 | What you found | Action | Result |
 |---|---|---|
-| The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
-| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
-| No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
+| The record exists (for a job: the vendor's job has ended and succeeded) | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
+| The record exists, but only part of the work was done (for a job: it ended with part of the work done) | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
+| The vendor's job is running | Wait and look again. `delivered` at this point would record work that is not done, and `send_again` would start a second job | the request stays in `needs_resolution` |
+| No record, and you are sure the request never took effect (for a job: the vendor has no job, or you have seen that the vendor's job failed and changed nothing) | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
 
@@ -249,7 +255,7 @@ What the check decides, as the reason `outcome_reason` shows:
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
 | `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` and `replay` are refused (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
-| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, or an audit row still owed kept it from being claimed until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
+| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, or an audit row still owed kept it from being claimed, or its destination was refused or this server's own addresses could not be read, until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
 | `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
 
@@ -674,7 +680,7 @@ request is put off by at least 15 minutes and the request stays `delivered`.
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect; or the token host was refused as a destination (see [a destination is refused](#a-destination-is-refused)) | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
 | `token_refused` | the token endpoint answered `401`, `403` or another `4xx` (except `408`, `425` and `429`) to the client, and the answer was complete | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
@@ -1071,6 +1077,100 @@ the intermediates in the chain. When the date passes, the holds start and `YuzuO
 disk and backup controls you apply to the CA folder. Yuzu supports no hardware key or vault, never sends a key
 over the API, and does not encrypt the file.
 
+## A destination is refused
+
+Every call to a connection's destination (a send, a token request, the test of a staged credential, the
+check of a class C request and the duplicate look of a delivered one) judges every address the host name resolves to. A destination that is not a
+public address, or that is one of this server's own addresses, is refused. Nothing is sent, so there is no
+duplicate risk. What each call shows:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and
+  ends `expired` at its own expiry (24 hours by default) if the cause stays. There is nothing to `resolve`.
+- A token request, when the token host is refused: the token call counts as `unavailable` in
+  `yuzu_server_outbound_token_fetches_total`, and the request waits with the hold `token_unavailable` (see
+  [the token endpoint section](#the-token-endpoint-refuses-or-is-down)). There is nothing to `resolve`.
+- A credential test, when the token host is refused: the result is `unavailable`. It is not tried again:
+  repeat the test once the cause is fixed.
+- A check of a class C request: the check uses the same transport, so it is not sent. It is tried again
+  until its deadline (the pack's settle delay plus one hour after the unclear send). If the cause stays
+  until then, the check ends and the request waits for an operator: see
+  [a request waits for its check](#a-request-waits-for-its-check). This is the one case here where a
+  request waits for you.
+- The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
+  is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
+
+The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
+nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
+
+| Class in the log | What it means |
+|---|---|
+| `own-address` | the host is, or resolves to, a public address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one. An address of this server that is not public is logged as its own class, for example `private` |
+| `cloud-metadata` | the host is, or resolves to, a cloud metadata address other than `169.254.169.254`, which is logged as `link-local` in all its forms |
+| `loopback`, `private`, `carrier-grade-nat`, `unique-local`, `link-local`, `non-global`, `unspecified`, `multicast`, `reserved` | the host is, or resolves to, an address that is not public |
+
+What to do:
+
+1. Resolve the name from the server host, with the resolver the server uses, and compare the answer with the class in the log. A vendor name that resolves to this server or to a proxy on it is refused as `own-address` when that address is public, and as the class of the address when it is not: the vendor name must resolve to the vendor's public address from the server. A name that answers an internal address for the server only (split-horizon DNS, a hosts file entry) is refused as the class of that address.
+2. Fix the name resolution, or replace the connection with the host the vendor publishes. A replace that changes the host or the token host needs the credential again.
+3. Nothing needs resetting: the next send judges the addresses again.
+
+There is no switch and no way to approve a private network or a proxy. A vendor that can be reached only through
+a private address or a proxy cannot be used.
+
+## This server's own addresses cannot be read
+
+Every call to a connection's destination first checks that the destination is not this server itself. The
+server's own addresses are every unicast address of every local network interface, which it reads for each
+call, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host is
+a numeric address that is not the all-zero address. No name is looked up: a listen name adds nothing. The
+server reads them once for each call, after the destination has passed its class checks. If the interfaces
+cannot be read, or the read gives no address, it sends nothing. The cause is always the interface read.
+
+What you see:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`. The server log has one warning for
+  each host in five minutes: "this server's network interfaces could not be read", and the line for the
+  send reads `outcome not_sent reason destination_resolver_busy`. The vendor was not contacted, so there is no
+  duplicate risk and nothing to resolve. The next try waits the usual backoff, which can reach 15 minutes,
+  so a send can start up to 15 minutes after the cause is fixed. The request ends `expired` at its own
+  expiry (24 hours by default) if the cause stays.
+- A token request: the request waits as for `token_unavailable` (see above), and the token call counts as
+  `unavailable` in `yuzu_server_outbound_token_fetches_total`.
+- A credential test: the result is `unavailable`. It is not tried again: repeat the test.
+- A write of a connection (create, or a replace that changes the host or the token host): `503` with `reason`
+  `own_addresses_unavailable` and the text "this server's own addresses could not be determined", with
+  `retry_after_ms` 5000. The write stores nothing and writes one `failure` audit row, and the log has one
+  warning for the connection in five minutes, that this server's network interfaces could not be read. Repeat the call.
+- A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
+  its deadline (the pack's settle delay plus one hour after the unclear send) with `probe_timed_out`, and the
+  request then waits for an operator: see [a request waits for its check](#a-request-waits-for-its-check).
+- The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
+  is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
+- The circuit breaker does not count any of these, so it does not open for this cause.
+- CRL source registration uses the same reader and answers a retryable `503` (see the [server
+  administration manual](user-manual/server-admin.md#registering-a-crl-source)).
+
+No shipped alert names this cause. The signs are the log warning above, requests in `retry_wait` whose
+attempts grow while the vendor is up, and, for CRL source registration, the counter
+`yuzu_server_revocation_source_degrade_total{reason="own_addresses_unavailable"}`.
+
+What to do:
+
+1. Find the cause on the server host. A restricted container or sandbox that does not let the process list
+   its network interfaces is the usual one, as is a host whose interfaces hold no address.
+2. Fix it. Nothing needs resetting. The next call reads the addresses again.
+
+Limits. The check knows every unicast address of every local network interface and each numeric listen
+address. An address the kernel accepts only through a local route is known only if it is a numeric listen
+address. A listen name whose address is on no interface is not known; give the numeric address instead. The
+check does not know a translated public address, a load balancer in front of the server, the container host,
+another Yuzu server in a highly available deployment, the database or the gateway. A NAT64 prefix that was not
+declared with `--oidc-nat64-prefix` is not recognised either.
+
 ## A vendor secret is to be changed
 
 Change a connection's secret with a staged credential, not a replace. When the vendor accepts both secrets,
@@ -1107,7 +1207,7 @@ What to expect and what to do when it goes wrong:
 | The secret leaked | the old secret is still valid at the vendor until you revoke it | in this order: stage the new one, compare the value you sent with the new one in the vendor's console or your vault, promote, then revoke the old one at the vendor straight away. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
 | A test answers `result` `ok` | the token endpoint issued a token the sender would accept for this client id and secret | `ok` covers the sign-in only. It does not show that the resource API accepts the token, that the client has the permissions or sees the records, or that the connection's other settings let a send go out: promote, then watch the first sends. The vendor keeps the test token valid until it expires |
 | A test answers `refused` (`status_class` `4xx`) | the token endpoint refused this client id and secret, or the vendor's policy refuses the client | check the client id, the secret, the client authentication style (`basic` or `form`), the scope and the extra fields on the connection and at the vendor, then stage again. A vendor can refuse a new secret until it has spread it: wait and test again before you stage another. A wrong secret is a failed login at the vendor: repeated tests can trip a lockout that also hits live sends, so the limits (one per connection per 60 seconds) stand. Do not promote it |
-| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
+| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, this server's own addresses could not be read, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
 | A test answers `invalid_response` | the endpoint answered with a status the other results do not cover (a redirect, which is never followed, or a `2xx` other than `200`), or with a `200` whose body is not a token the sender accepts. A vendor that answers `200` with an error body for a refused secret reads this way too | check that the token host, port and path name the token endpoint, and the client id, the secret and the client authentication style |
 | `429 test_too_soon` or `503 test_busy` on a test | this connection was tested in the last 60 seconds or is being tested; or two tests are running in the server | wait for the time in `Retry-After`: the time left of the minute once the earlier call has started, and 10 seconds before that or for `test_busy`. A restart clears the limits |
 | `503 test_failed` on a test | an unexpected error ended the test. Nothing stored changed | wait 60 seconds (`Retry-After: 60`), because the call may have been made and the minute may be used, then test again. The server log has one warning line for it with the connection id and no error text, and the audit log has a `failure` row with `reason=test_failed` |
@@ -1247,15 +1347,28 @@ when it began.
 `YuzuOutboundNeedsResolution`, `YuzuOutboundNeedsResolutionBacklog` and
 `YuzuOutboundNeedsResolutionOverdue`.
 
-- **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
-  ambiguous send waits for you. A class C request waits for the sender's check first and counts here
+- **Meaning.** An ambiguous send waits for you. That is the designed behaviour for a pack of class A or
+  class D (the one pack shipped, ServiceNow, is class D), and for a definition with a `job`. A class C
+  request waits for the sender's check first and counts here
   only once its check has ended (see [Why a request waits in
-  needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
+  needs_resolution](#why-a-request-waits-in-needs_resolution)). A request whose answer says the vendor
+  started a job waits here too, whether or not the job has finished, because the server does not poll. So
+  these alerts can fire for a healthy job. To see whether a request may be one, look at its definition: the
+  single get of the request shows its `pack`, `pack_version` and `definition_id` (the list leaves out the version), and in
+  that version of the pack the definition has a `job` block. Read the text with
+  `GET /api/v1/outbound/packs/{id}/content`, where the id is that of the entry in `GET /api/v1/outbound/packs`
+  with the same `name` and `version`. Both need `OutboundPack:Read`, which only an `Administrator` holds unless it
+  is granted, so ask one if you do not have it. The file under `content/packs/` in the source of your release also
+  shows it, if its `version` is the same. Do not read another version: it may have a `job` where this one has none,
+  or none where this one has one. If the list does not have that version, use the
+  source file of that version. While `YuzuOutboundStoredPackMismatch` fires, compare the stored text with the source
+  file of the same version, and if either has the `job`, treat the request as a possible started job. Such a request is a started job or a
+  send that failed unclearly; the request does not show which, so look at the vendor. The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
   answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan
   for](outbound-pack-format.md#conditions-when)). The overdue alert says the oldest has waited over 4 hours: a possible
-  duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
+  duplicate or lost action is ageing, or a job has run that long, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
   Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
   submitter's requests, and the panel also needs `OutboundConnection:Read`. The gauges

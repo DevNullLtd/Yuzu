@@ -53,10 +53,10 @@ const std::vector<KindEntry>& kind_table() {
         process_tree.mcp_max_rows = 2000;
         add("process_tree", std::move(process_tree));
         // services/list: the wire row differs per OS, so the columns come from `os_shapes` and a
-        // render needs the device OS (resolve_kind_for_os); it never guesses. The agent writes the
-        // free-text cells RAW (agents/plugins/services/src/services_plugin.cpp: the Windows display
-        // name and the Linux description can hold a pipe), so `escaped_rows` stays false and each
-        // shape carries an absorb rule that keeps the cells after the free text in their columns:
+        // render needs the device OS (resolve_kind_for_os); it never guesses. The agent does not
+        // escape free-text cells (agents/plugins/services/src/services_parsers.hpp: the Linux
+        // description can hold a pipe), so `escaped_rows` stays false and each shape carries an
+        // absorb rule that keeps the cells after the free text in their columns:
         //   windows `svc|name|display|status|startup`  display_name absorbs, status and startup anchored
         //   linux   `svc|name|status|description`      description (last) absorbs
         //   darwin  `svc|label|pid|last_exit_status|startup`  label absorbs (it carries no pipe, so

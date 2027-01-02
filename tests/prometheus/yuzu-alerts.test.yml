@@ -12967,6 +12967,28 @@ tests:
         eval_time: 30m
         exp_samples: []
 
+  - interval: 1m
+    name: result set parent ordering - repeated refusals across replicas warn and recovery clears
+    input_series:
+      - series: 'yuzu_server_result_set_ordering_refused_total{job="yuzu",instance="s1"}'
+        values: "0x15 2x30"
+      - series: 'yuzu_server_result_set_ordering_refused_total{job="yuzu",instance="s2"}'
+        values: "0x17 2x28"
+      - series: 'yuzu_server_result_set_ordering_refused_total{job="quiet",instance="s3"}'
+        values: "0x17 1x28"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuResultSetOrderingRefused"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuResultSetOrderingRefused"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuResultSetOrderingRefused",alertstate="firing",job="yuzu",severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuResultSetOrderingRefused"}'
+        eval_time: 40m
+        exp_samples: []
+
   # CASE -- the one-minute recheck clears a fixed database: the gauge goes 1 -> 0 while the server keeps
   # running, the alert fires after the hold and is gone once the gauge reads 0. Red if the rule
   # latched (e.g. read a max_over_time) so a fix needed a restart.

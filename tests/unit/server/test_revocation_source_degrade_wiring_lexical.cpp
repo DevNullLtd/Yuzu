@@ -14,8 +14,8 @@
  *   2. server.cpp's `note_degrade` increments that counter with a `reason` label taken from the
  *      reason it is handed, and the counter's name is written exactly three times (describe,
  *      pre-seed, increment);
- *   3. the service spells the reason `"dns_busy"` exactly twice: the URL-host lookup refusal and
- *      the listen-host lookup refusal.
+ *   3. the service spells the reason `"dns_busy"` exactly once, for the URL-host lookup refusal,
+ *      and counts an unreadable own-address set as `own_addresses_unavailable` at one site.
  * It matches with whitespace removed, so a reformat does not turn it red; a rename or a
  * restructuring does, and the fix is to update the needles here. Limits: it cannot tell that the
  * branch is reachable.
@@ -69,14 +69,15 @@ TEST_CASE("CRL source degrade wiring (LEXICAL check, not behaviour): note_degrad
     CHECK(count_occurrences(flat, "\"yuzu_server_revocation_source_degrade_total\"") == 3);
 }
 
-TEST_CASE("CRL source degrade wiring (LEXICAL check, not behaviour): the service spells dns_busy for "
-          "both lookup refusals",
-          "[revocation_source_degrade][wiring][lexical]") {
+TEST_CASE(
+    "CRL source degrade wiring (LEXICAL check, not behaviour): the service spells dns_busy for "
+    "the URL host lookup refusal only",
+    "[revocation_source_degrade][wiring][lexical]") {
     const std::string flat = squeeze(comment_free_source("revocation_source_service.cpp"));
 
-    // The URL-host lookup (host_classes) and the listen-host lookup (load_own).
-    CHECK(count_occurrences(flat, "\"dns_busy\"") == 2);
+    // The URL-host lookup (host_classes) is the one place a lookup refusal is counted dns_busy.
+    // The own-address read is a local interface read: it has no resolver and no busy outcome.
+    CHECK(count_occurrences(flat, "\"dns_busy\"") == 1);
     CHECK(count_occurrences(flat, "r.status==EgressEnv::ResolveStatus::kBusy?\"dns_busy\"") == 1);
-    CHECK(count_occurrences(flat, "addrs.error()==EgressEnv::OwnAddressesError::kBusy?\"dns_busy\":"
-                                  "\"own_addresses_unavailable\"") == 1);
+    CHECK(count_occurrences(flat, "ctx.degrade(\"own_addresses_unavailable\")") == 1);
 }

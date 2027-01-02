@@ -13,6 +13,7 @@
 ///       window=<start_min>-<end_min>     or    window=none
 ///       tz=<IANA name or empty>
 ///       plugin.<name>=0|1                one line per collector, ascending name order
+///       watch.service=<name>             zero to 16 lines, ascending, each name once
 ///
 /// This header is the whole decision: parse_settings_command() refuses anything that is not that
 /// shape (a self-consistent hash over an incomplete document is never applied),
@@ -28,6 +29,8 @@
 #include "sync_canonical.hpp"
 #include "sync_now_decision.hpp"
 #include "sync_window.hpp"
+
+#include <protection_row_schema.hpp> // protection_service_name_ok, kProtectionMaxWatchedServices
 
 #include <array>
 #include <cstddef>
@@ -79,6 +82,7 @@ struct AgentCollectionSettings {
     std::optional<SyncWindow> window; ///< minutes after local midnight; nullopt = `window=none`
     std::string timezone;             ///< stored and reported; the window runs in machine-local time
     std::map<std::string, bool> plugins; ///< includes names this agent does not know
+    std::vector<std::string> watched_services; ///< ascending, each name once; empty = none
 };
 
 namespace settings_detail {
@@ -232,8 +236,10 @@ parse_settings_command(const Params& params) {
     out.timezone = std::string{*tz_text};
 
     // Lines 5..: plugin.<name>=0|1 in strictly ascending name order, each name once.
+    constexpr std::string_view kWatchPrefix = "watch.service=";
     std::string previous;
-    for (std::size_t i = 4; i < lines.size(); ++i) {
+    std::size_t i = 4;
+    for (; i < lines.size() && !lines[i].starts_with(kWatchPrefix); ++i) {
         const std::string_view line = lines[i];
         constexpr std::string_view kPrefix = "plugin.";
         const auto eq = line.find('=');
@@ -257,6 +263,21 @@ parse_settings_command(const Params& params) {
     for (const auto required : kSettingsCollectors) {
         if (!out.plugins.contains(std::string{required}))
             return unexpected("document is missing the plugin." + std::string{required} + " line");
+    }
+    // Then nothing but watch.service=<name> lines, in strictly ascending name order.
+    for (; i < lines.size(); ++i) {
+        const std::string at = "line " + std::to_string(i + 1);
+        if (!lines[i].starts_with(kWatchPrefix))
+            return unexpected(at + " is not a watch.service=<name> line: '" + d::quote(lines[i]) +
+                              "'");
+        const std::string_view name = lines[i].substr(kWatchPrefix.size());
+        if (!yuzu::shared::protection_service_name_ok(name))
+            return unexpected(at + " has an invalid service name: '" + d::quote(name) + "'");
+        if (!out.watched_services.empty() && name <= out.watched_services.back())
+            return unexpected(at + " repeats a watched service or is out of order");
+        if (out.watched_services.size() >= yuzu::shared::kProtectionMaxWatchedServices)
+            return unexpected("more than 16 watch.service lines");
+        out.watched_services.emplace_back(name);
     }
 
     if (sha256_hex(std::string{doc}) != version)

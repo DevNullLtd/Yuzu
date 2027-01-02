@@ -18,7 +18,7 @@
 /// `PolicyStore`/`PolicyEvaluator` access BY DESIGN, exactly as it did
 /// inside `ComplianceRoutes` before this split — only the file moved.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "http_route_sink.hpp"
 #include "instruction_authority.hpp"

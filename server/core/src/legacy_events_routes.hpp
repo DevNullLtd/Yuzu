@@ -65,7 +65,7 @@
 #include "authz_gates.hpp"
 #include "stream_attach.hpp" // authz::FleetReadGate - FleetReadFn (WP06 F11)
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

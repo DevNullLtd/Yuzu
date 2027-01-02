@@ -211,7 +211,7 @@ evaluate_same_site_write(std::string_view method, std::string_view auth_source,
 }
 
 /// Test-pinned mirror of web_utils.hpp's literal source list, with no production caller: the
-/// sources `browser_write_is_cross_site` exempts and the cookie sources it gates (auth.hpp
+/// sources `browser_write_is_cross_site` exempts and the cookie sources it gates (auth_types.hpp
 /// enumerates the six `auth_source` values). Pinned by the truth table: if a seventh value
 /// is added, these lists and that test must be revisited deliberately. An unlisted value is
 /// gated (fail closed).

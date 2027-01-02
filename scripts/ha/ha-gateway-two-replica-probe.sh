@@ -28,7 +28,7 @@
 #   ha-gateway-two-replica-probe.sh chaos ch3 [--trials N=5] [--inside N=3] [--bursts N=3] [--burst-size K=6]
 #                                    [--wait SECS=45] [--gap SECS=70]   (#9696; needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh chaos cooldown [--trials N=16] [--wait SECS=45] [--gaps "5 20 35 50"]
-#   ha-gateway-two-replica-probe.sh chaos degraded-read [--windows N=6] [--window SECS=40] [--gap SECS=70]
+#   ha-gateway-two-replica-probe.sh chaos degraded-read [--windows N=6] [--window SECS=40] [--gap SECS=70, at least 65]
 #   ha-gateway-two-replica-probe.sh chaos back-to-back [--gaps "20 45 75"] [--rounds N=3]   (#9696; each needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh scale N | status | holders | restore | down
 #
@@ -991,6 +991,11 @@ chaos_poll_trigger() { # chaos_poll_trigger GATEWAY BEFORE SECS : 0 as soon as t
 # What these are and are not (docs/ha-spikes/ws9696-chaos-remaining.md): the only trace of the original scenario numbers is the #9214
 # ledger row chaos-1-scenarios-not-run, which is not enough to recover them; the faults below are named here by FAULT, not by an invented CH number. All counts are OBSERVATIONS: a command fails only
 # when the harness is invalid. A fault is injected in this disposable rig only; none of it is a deployment event.
+gw_other_all() { # the other two full-walk triggers (notify_loss, manual) summed over the gateways; "unreadable" if any read fails
+    local g t v s=0
+    for g in "${GATEWAYS[@]}"; do for t in notify_loss manual; do v="$(gw_trigger "$g" "$t")"; [ "$v" != unreadable ] || { echo unreadable; return 0; }; s=$((s + v)); done; done
+    echo "$s"
+}
 chaos_server_faults_undo() { # flush the OUTPUT rules chaos_server_fault added; a marker file survives a killed run
     local f="${STATE:-}/chaos-server-fault-active" c rc=0
     [ -n "${STATE:-}" ] && [ -f "$f" ] || return 0
@@ -1015,7 +1020,11 @@ chaos_server_fault() { # chaos_server_fault on|off : REJECT (tcp-reset) the serv
 }
 chaos_all_labels() { # chaos_all_labels OUTFILE : every gateway's full /metrics, one file per gateway; non-zero if any is unreadable
     local g rc=0
-    for g in "${GATEWAYS[@]}"; do gw_scrape "$g" "$1.$g" || { fail "cannot read $g's metrics"; rc=1; }; done
+    for g in "${GATEWAYS[@]}"; do
+        gw_scrape "$g" "$1.$g" || { fail "cannot read $g's metrics"; rc=1; continue; }
+        [ "$(prom_value "$1.$g" yuzu_gw_registration_replay_triggered_total 'trigger="server_lost_state"')" != absent ] \
+            || { fail "$g's metrics have no server_lost_state series"; rc=1; }
+    done
     return $rc
 }
 chaos_trig_sum() { # chaos_trig_sum PREFIX LABEL : sum over the gateways' scrapes of replay_triggered{trigger=LABEL} ("" -> every label)
@@ -1059,6 +1068,8 @@ chaos_begin() { # chaos_begin NAME [meta...] : the checks and the output directo
     CH_G1="${GATEWAYS[0]}"; CH_IP="$(gw_ip "$CH_G1")"; [ -n "$CH_IP" ] || die "chaos $name: cannot read $CH_G1's address"
     [ "$(chaos_rows_on "$CH_IP")" -ge 3 ] || die "chaos $name: $CH_G1 holds fewer than 3 agents"
     CH_OUT="$STATE/chaos-$name-$(date +%H%M%S)"; mkdir -p "$CH_OUT"
+    CH_SLS_BASE=""; CH_SLS_SEEN=0   # whole-run server_lost_state accounting, set by a scenario (see chaos_end)
+    CH_OTHER_BASE="$(gw_other_all)"
     echo "interrupted or unfinished: no summary was written" > "$CH_OUT/INVALID"
     echo "scenario=$name $* agents=$CH_TOTAL tag=$SPIKE_TAG head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) script_sha=$(git -C "$REPO_ROOT" hash-object "${BASH_SOURCE[0]}" 2>/dev/null | cut -c1-12) dirty_paths=$(git -C "$REPO_ROOT" status --porcelain -- scripts/ha deploy/docker gateway 2>/dev/null | wc -l) image_ids=$(for i in server gateway agent; do docker image inspect --format '{{.Id}}' "yuzu-spike-$i:$SPIKE_TAG" 2>/dev/null | cut -c1-19; done | tr '\n' ',')" > "$CH_OUT/meta.txt"
 }
@@ -1076,6 +1087,21 @@ chaos_end() { # chaos_end GATEWAYS_BEFORE : the closing probe, the summary and t
     python3 -I "$CLIENT" recovered --run "$CH_OUT/final" >/dev/null 2>&1 \
         && note "every agent was dispatchable through both replicas at the end" \
         || fail "an agent was NOT dispatchable through both replicas at the end"
+    # A full replay that no window, round or trial counted: the gateways' total rise since the scenario started, less what it recorded.
+    # Read after the closing probe, so a replay that landed after the last one is seen too. It FAILS the run: what that replay belongs
+    # to is unknown, so no recorded outcome near it can be trusted.
+    if [ -n "$CH_SLS_BASE" ]; then
+        local now un; now="$(gw_trigger_all)"
+        if [ "$now" = unreadable ]; then fail "cannot read the gateways' full-replay count at the end"
+        else
+            un=$((now - CH_SLS_BASE - CH_SLS_SEEN))
+            echo "full replays (server_lost_state, all gateways) not counted by any window, round or trial: $un" >> "$CH_OUT/results.txt"
+            [ "$un" = 0 ] || fail "$un full replay(s) not counted by any window, round or trial"
+        fi
+        local other; other="$(gw_other_all)"
+        { [ "$other" != unreadable ] && [ "$CH_OTHER_BASE" != unreadable ]; } && other=$((other - CH_OTHER_BASE)) || other=unreadable
+        echo "full walks by the other triggers (notify_loss, manual), all gateways, whole run; not in the counts above: $other" >> "$CH_OUT/results.txt"
+    fi
     { cat "$CH_OUT/meta.txt"; cat "$CH_OUT/results.txt" 2>/dev/null
       echo "harness failures: $FAILS"
       echo "lab rig, $CH_TOTAL agents, one host: this does not lift the #5649 / ADR-2002 §7g gate; every fault is injected into a disposable rig"; } | tee "$CH_OUT/summary.txt"
@@ -1106,6 +1132,8 @@ chaos_cooldown() {
     local t=0 ga gap v0 v1 rc e1 fired_first=0 void=0 n_short_fire=0 n_short_hold=0 n_long_fire=0 n_long_hold=0 n_short_void=0 n_long_void=0 m s
     read -r -a ga <<< "$gaps"
     local base; base="$(chaos_rows_on "$ip")"; [ "$base" -ge 3 ] || die "chaos cooldown: $g1 holds fewer than 3 live rows"; base=$((base - 1))   # a row count that means the whole gateway is registered again, not just the first few ids
+    local last_v=""   # gateway-1's count at the end of the last resolved trial: a rise before the next one was missed by that trial
+    CH_SLS_BASE="$(gw_trigger_all)"; [ "$CH_SLS_BASE" != unreadable ] || die "chaos cooldown: cannot read the gateways' full-replay count"
     local last_end=$((SECONDS - 70)); : > "$out/trials.csv"; echo "trial,nominal_gap,measured_gap,first_fired,second_outcome" >> "$out/trials.csv"
     while [ "$t" -lt "$trials" ]; do
         gap="${ga[$((t % ${#ga[@]}))]}"; t=$((t + 1))
@@ -1113,10 +1141,14 @@ chaos_cooldown() {
         [ "$(chaos_rows_on "$ip")" -ge 3 ] || { fail "trial $t: $g1 holds fewer than 3 live rows before the first drop"; break; }
         chaos_all_labels "$out/pre-$t" || break
         v0="$(gw_trigger "$g1" server_lost_state)"; [ "$v0" != unreadable ] || { fail "trial $t: counter unreadable"; break; }
+        if [ -n "$last_v" ] && [ "$v0" -gt "$last_v" ]; then
+            fail "trial $t: unattributed full replay between trials ($g1 $last_v -> $v0): the previous trial's outcome may be wrong"
+            echo "$t,$gap,na,na,void_unattributed_replay_before" >> "$out/trials.csv"; last_v=""; last_end=$SECONDS; continue
+        fi
         chaos_drop_all_routes "$ip" >/dev/null || { fail "trial $t: the first drop failed"; break; }
         chaos_poll_trigger "$g1" "$v0" "$wait_s"; rc=$?
         [ "$rc" != 2 ] || { fail "trial $t: counter unreadable"; break; }
-        if [ "$rc" != 0 ]; then void=$((void + 1)); echo "$t,$gap,na,0,void_first_did_not_fire" >> "$out/trials.csv"; note "trial $t: void: the first drop started no full replay in ${wait_s}s"; last_end=$SECONDS; wait_for "gateway-1's rows to come back" 90 rows_at_least "$ip" "$base"; continue; fi
+        if [ "$rc" != 0 ]; then void=$((void + 1)); echo "$t,$gap,na,0,void_first_did_not_fire" >> "$out/trials.csv"; last_v=""; note "trial $t: void: the first drop started no full replay in ${wait_s}s"; last_end=$SECONDS; wait_for "gateway-1's rows to come back" 90 rows_at_least "$ip" "$base"; continue; fi
         fired_first=$((fired_first + 1))
         s=$SECONDS; until chaos_replay_idle "$g1"; do [ $((SECONDS - s)) -lt 60 ] || break; sleep 1; done
         e1=$SECONDS; last_end=$e1
@@ -1134,7 +1166,20 @@ chaos_cooldown() {
             if [ "$(chaos_rows_on "$ip")" -ge "$base" ]; then m_out=hold; seen=$SECONDS; break; fi
             sleep 1
         done
-        if [ -z "$m_out" ]; then echo "$t,$gap,na,1,void_second_not_resolved" >> "$out/trials.csv"; note "trial $t: void: the second drop was not resolved in time"; if [ "$gap" -lt 35 ]; then n_short_void=$((n_short_void + 1)); else n_long_void=$((n_long_void + 1)); fi; last_end=$SECONDS; continue; fi
+        if [ -z "$m_out" ]; then echo "$t,$gap,na,1,void_second_not_resolved" >> "$out/trials.csv"; note "trial $t: void: the second drop was not resolved in time"; if [ "$gap" -lt 35 ]; then n_short_void=$((n_short_void + 1)); else n_long_void=$((n_long_void + 1)); fi; last_end=$SECONDS; last_v=""; continue; fi
+        # "Rows back" alone is not a hold: ids named by the verdict are replayed by id while a full replay can still be waiting out its
+        # start jitter, and the last row (base is one short of all) may not have heartbeated yet. Watch for a whole heartbeat interval.
+        if [ "$m_out" = hold ]; then
+            s=$SECONDS
+            while [ $((SECONDS - s)) -lt 35 ]; do
+                v0="$(gw_trigger "$g1" server_lost_state)"; [ "$v0" != unreadable ] || { fail "trial $t: counter unreadable"; break 2; }
+                if [ "$v0" -gt "$v1" ]; then
+                    echo "trial $t: rows were back $((seen - e1))s after the first replay ended; the second full replay was seen at $((SECONDS - e1))s (binned on the latter)" >> "$out/restore.txt"
+                    m_out=fire; seen=$SECONDS; break
+                fi
+                sleep 1
+            done
+        fi
         m=$((seen - e1)); echo "$t,$gap,$m,1,$m_out" >> "$out/trials.csv"
         note "trial $t: nominal gap ${gap}s, measured gap ${m}s -> second replay: $m_out"
         if [ "$m_out" = fire ]; then
@@ -1143,11 +1188,11 @@ chaos_cooldown() {
         fi
         if [ "$m" -lt 60 ]; then [ "$m_out" = fire ] && n_short_fire=$((n_short_fire + 1)) || n_short_hold=$((n_short_hold + 1))
         else [ "$m_out" = fire ] && n_long_fire=$((n_long_fire + 1)) || n_long_hold=$((n_long_hold + 1)); fi
+        last_v="$(gw_trigger "$g1" server_lost_state)"; [ "$last_v" != unreadable ] || { fail "trial $t: counter unreadable"; break; }
         chaos_all_labels "$out/post-$t" || break
     done
+    CH_SLS_SEEN=$((fired_first + n_short_fire + n_long_fire))
     {   echo "trials started=$t first_fired=$fired_first first_void=$void"
-        # CAUTION: a "held" is the counter read BEFORE the rows read; a replay landing between them is scored a hold
-        # (cooldown-152619 trial 12). See "Harness limits" in docs/ha-spikes/ws9696-chaos-remaining.md.
         echo "second replay, measured gap < 60 s (inside the cooldown): held=$n_short_hold fired=$n_short_fire (a fire here means the cooldown did NOT hold) unresolved=$n_short_void"
         echo "second replay, measured gap >= 60 s: held=$n_long_hold fired=$n_long_fire unresolved=$n_long_void (a hold here is not a cooldown result: the evidence was every session unknown)"
         echo "per-trial rows: trials.csv; per-gateway metrics before and after each trial: pre-N.<gateway>, post-N.<gateway> (every trigger label)"
@@ -1167,18 +1212,22 @@ chaos_degraded_read() {
     while [ $# -gt 0 ]; do case "$1" in --windows) windows="$2"; shift 2;; --window) win="$2"; shift 2;; --gap) gap="$2"; shift 2;; *) die "chaos degraded-read: unknown arg $1";; esac; done
     chaos_posint --windows "$windows"; chaos_posint --window "$win"; chaos_posint --gap "$gap"
     [ "$win" -ge 35 ] || die "chaos degraded-read: --window must be at least 35 (a heartbeat comes every 30 s)"
+    # the replay can follow the restored row by a heartbeat, and arm B's next drop must not be judged inside the 60 s cooldown of it
+    [ "$gap" -ge 65 ] || die "chaos degraded-read: --gap must be at least 65 (the full-replay cooldown is 60 s)"
     chaos_begin degraded-read "windows=$windows window=$win gap=$gap"
     local out="$CH_OUT" ip="$CH_IP" gw_before arm w a f0 f1 d0 d1 t0 s rows0 rows1 full_before full_after voidn=0; gw_before="$(gw_started)"
     say "chaos degraded-read: $windows window(s) per arm of ${win}s -> $out"
     : > "$out/windows.csv"; echo "arm,window,proven_degraded,lookup_failed_delta,degraded_batches_delta,full_replays_delta,all_triggers_delta,rows_before,rows_after_fault,row_back_after_undo_s,unknown_agent" >> "$out/windows.csv"
     local proven_a=0 proven_b=0 full_a=0 full_b=0 back_b=0
+    # A window runs from one snapshot to the next, so no full replay falls between two windows.
+    local prev="$out/pre-A1"; chaos_all_labels "$prev" || die "chaos degraded-read: cannot read the gateways' metrics"
+    CH_SLS_BASE="$(chaos_trig_sum "$prev" server_lost_state)"
     for arm in A B; do
         for w in $(seq 1 "$windows"); do
             a=""
             f0="$(chaos_server_metric yuzu_server_gateway_route_write_failed_total 'op="session_lookup"')"
             d0="$(chaos_server_metric yuzu_server_gateway_batch_heartbeat_duration_seconds_count 'outcome="degraded"')"
             { [ "$f0" != unreadable ] && [ "$d0" != unreadable ]; } || { fail "arm $arm window $w: a server metric is unreadable"; break 2; }
-            chaos_all_labels "$out/pre-$arm$w" || break 2
             if [ "$arm" = B ]; then a="$(chaos_drop_route "$ip")" || { fail "arm B window $w: no live route to delete on $ip (live routes: total=$(live_routes) on this gateway=$(chaos_rows_on "$ip"); per node: $(node_counts | tr '\n' ' '))"; break 2; }; fi
             rows0="$(chaos_rows_on "$ip")"
             chaos_server_fault on || break 2
@@ -1197,11 +1246,14 @@ chaos_degraded_read() {
                 until route_back "$a"; do [ $((SECONDS - t0)) -lt 60 ] || break; sleep 1; done
                 route_back "$a" && back=$((SECONDS - t0))
             else sleep 40; fi
+            if ! wait_for "the fleet to be registered again" 120 fleet_registered; then
+                echo "$arm,$w,na,$((f1 - f0)),$((d1 - d0)),na,na,$rows0,$rows1,$back,${a:--}" >> "$out/windows.csv"; break 2
+            fi
+            sleep "$gap"
             chaos_all_labels "$out/post-$arm$w" || break 2
-            # CAUTION: post-$arm$w is taken when the row is back, BEFORE a later full replay, so this delta undercounts
-            # (degraded-read-112112 arm B: 1 recorded, 5 of 6 real). See "Harness limits" in docs/ha-spikes/ws9696-chaos-remaining.md.
-            full_after="$(chaos_trig_sum "$out/post-$arm$w" server_lost_state)"; full_before="$(chaos_trig_sum "$out/pre-$arm$w" server_lost_state)"
-            local all_d=$(( $(chaos_trig_sum "$out/post-$arm$w" "") - $(chaos_trig_sum "$out/pre-$arm$w" "") )) proven=0
+            full_after="$(chaos_trig_sum "$out/post-$arm$w" server_lost_state)"; full_before="$(chaos_trig_sum "$prev" server_lost_state)"
+            local all_d=$(( $(chaos_trig_sum "$out/post-$arm$w" "") - $(chaos_trig_sum "$prev" "") )) proven=0
+            prev="$out/post-$arm$w"; CH_SLS_SEEN=$((CH_SLS_SEEN + full_after - full_before))
             { [ $((f1 - f0)) -gt 0 ] && [ $((d1 - d0)) -gt 0 ]; } && proven=1
             echo "$arm,$w,$proven,$((f1 - f0)),$((d1 - d0)),$((full_after - full_before)),$all_d,$rows0,$rows1,$back,${a:--}" >> "$out/windows.csv"
             note "arm $arm window $w: proven_degraded=$proven lookup_failed+$((f1 - f0)) degraded_batches+$((d1 - d0)) full_replays+$((full_after - full_before)) all_triggers+$all_d rows $rows0 -> $rows1 row_back=$back"
@@ -1209,16 +1261,21 @@ chaos_degraded_read() {
                 if [ "$arm" = A ]; then proven_a=$((proven_a + 1)); [ $((full_after - full_before)) -gt 0 ] && full_a=$((full_a + 1))
                 else proven_b=$((proven_b + 1)); [ $((full_after - full_before)) -gt 0 ] && full_b=$((full_b + 1)); [ "$back" != na ] && back_b=$((back_b + 1)); fi
             else voidn=$((voidn + 1)); fi
-            wait_for "the fleet to be registered again" 120 fleet_registered || break 2
-            sleep "$gap"
         done
     done
     {   echo "windows: proven degraded arm A=$proven_a arm B=$proven_b of $windows each; voided (no failed lookup or no degraded batch seen)=$voidn"
         echo "arm A (no unknown session): proven windows with a full replay (server_lost_state)=$full_a of $proven_a"
         echo "arm B (one route row deleted before the fault): proven windows with a full replay=$full_b of $proven_b; the deleted row was replayed after the fault was undone in $back_b of $proven_b"
+        echo "a window's replay counts run from the end of the previous window to the end of its own ${gap}s gap"
         echo "per-window rows: windows.csv; the fault is a REJECT with tcp-reset of both replicas' connections to Postgres for ${win}s; lease rows before and after the fault are in the CSV (a window long enough to expire a lease is visible there)"
     } > "$out/results.txt"
     chaos_end "$gw_before"
+}
+
+chaos_replicas_running() {
+    local c; for c in "$(cname server)" "$(cname server-2)"; do
+        [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || return 1
+    done
 }
 
 # back-to-back (UP-13): restart BOTH server replicas (directory intact), then again after a gap, ROUNDS times per gap.
@@ -1229,35 +1286,49 @@ chaos_back_to_back() {
     local gaps="20 45 75" rounds=3
     while [ $# -gt 0 ]; do case "$1" in --gaps) gaps="$2"; shift 2;; --rounds) rounds="$2"; shift 2;; *) die "chaos back-to-back: unknown arg $1";; esac; done
     chaos_posint --rounds "$rounds"
+    [ -n "${gaps//[[:space:]]/}" ] || die "chaos back-to-back: --gaps is empty, so no round would run"
     local g; for g in $gaps; do chaos_posint "--gaps entry" "$g"; done
     chaos_begin back-to-back "gaps=\"$gaps\" rounds=$rounds"
     local out="$CH_OUT" gw_before r gp t0 conv; gw_before="$(gw_started)"
     say "chaos back-to-back: gaps '$gaps', $rounds round(s) each -> $out"
     echo "gap,round,full_replays_delta,all_triggers_delta,seconds_to_all_registered" > "$out/rounds.csv"
+    local prev="$out/pre-first"; chaos_all_labels "$prev" || die "chaos back-to-back: cannot read the gateways' metrics"
+    CH_SLS_BASE="$(chaos_trig_sum "$prev" server_lost_state)"
+    local full_d all_d
     for gp in $gaps; do
         for r in $(seq 1 "$rounds"); do
-            chaos_all_labels "$out/pre-$gp-$r" || break 2
+            # docker restart revives an exited replica, so one that died on its own must be caught before each restart
+            chaos_replicas_running || { fail "gap $gp round $r: a server replica had exited on its own before the first restart"; echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2; }
             docker restart -t 10 "$(cname server)" "$(cname server-2)" >/dev/null 2>&1 || { fail "gap $gp round $r: could not restart the servers"; break 2; }
             t0=$SECONDS
             sleep "$gp"
+            chaos_replicas_running || { fail "gap $gp round $r: a server replica had exited on its own before the second restart"; echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2; }
             docker restart -t 10 "$(cname server)" "$(cname server-2)" >/dev/null 2>&1 || { fail "gap $gp round $r: could not restart the servers the second time"; break 2; }
             # the REST ports are republished on restart: read them again, then log in again
             # NOTE: the route rows persist in Postgres across a server restart, so live_routes is full as soon as the servers
             # answer; conv below therefore times "REST answers and login works again", not agents re-registering.
             load_state; need_rest
-            conv=na; local s=$SECONDS
-            until [ "$(live_routes)" = "$CH_TOTAL" ] && relogin; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 3; done
-            [ "$(live_routes)" = "$CH_TOTAL" ] && conv=$((SECONDS - t0))
+            local s=$SECONDS up=0
+            until [ "$(live_routes)" = "$CH_TOTAL" ] && relogin && up=1; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 3; done
+            # a replica that never answers again means this round did not run the stated fault (both replicas back)
+            if [ "$up" != 1 ]; then
+                fail "gap $gp round $r: both replicas did not accept a login with the fleet's routes live within 240 s of the second restart"
+                echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2
+            fi
+            conv=$((SECONDS - t0))
             sleep 40
-            chaos_all_labels "$out/post-$gp-$r" || break 2
-            echo "$gp,$r,$(( $(chaos_trig_sum "$out/post-$gp-$r" server_lost_state) - $(chaos_trig_sum "$out/pre-$gp-$r" server_lost_state) )),$(( $(chaos_trig_sum "$out/post-$gp-$r" "") - $(chaos_trig_sum "$out/pre-$gp-$r" "") )),$conv" >> "$out/rounds.csv"
-            note "gap $gp round $r: $(tail -1 "$out/rounds.csv")"
-            wait_for "the fleet to be registered again" 240 fleet_registered || break 2
+            if ! wait_for "the fleet to be registered again" 240 fleet_registered; then echo "$gp,$r,na,na,$conv" >> "$out/rounds.csv"; break 2; fi
             sleep 70
+            chaos_all_labels "$out/post-$gp-$r" || break 2
+            full_d=$(( $(chaos_trig_sum "$out/post-$gp-$r" server_lost_state) - $(chaos_trig_sum "$prev" server_lost_state) ))
+            all_d=$(( $(chaos_trig_sum "$out/post-$gp-$r" "") - $(chaos_trig_sum "$prev" "") ))
+            prev="$out/post-$gp-$r"; CH_SLS_SEEN=$((CH_SLS_SEEN + full_d))
+            echo "$gp,$r,$full_d,$all_d,$conv" >> "$out/rounds.csv"
+            note "gap $gp round $r: $(tail -1 "$out/rounds.csv")"
         done
     done
-    { echo "expectation (stated before the run): zero full replays, every agent registered again; observations in rounds.csv (columns: gap between the two restarts, round, full replays, all replay triggers, seconds from the first restart to every agent registered)"
-      awk -F, 'NR > 1 { n++; if ($3 > 0) f++ } END { printf "rounds=%d with_a_full_replay=%d\n", n, f }' "$out/rounds.csv"; } > "$out/results.txt"
+    { echo "expectation (stated before the run): zero full replays, every agent registered again; observations in rounds.csv (columns: gap between the two restarts, round, full replays, all replay triggers, seconds from the first restart until the REST API answers and login works again, not agent re-registration)"
+      awk -F, 'NR > 1 { n++; if ($3 == "na") u++; else if ($3 > 0) f++ } END { printf "rounds=%d with_a_full_replay=%d not_measured=%d\n", n, f, u }' "$out/rounds.csv"; } > "$out/results.txt"
     chaos_end "$gw_before"
 }
 

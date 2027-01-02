@@ -29,11 +29,10 @@
 /// per-owner quota check on the three async result-set producers (#4306
 /// finding 1): a silently-empty/zero count there would let an over-quota
 /// dispatch fire for real before the authoritative in-txn recheck ever runs.
-/// `members_checked`/`list_by_owner_checked`/`lineage_checked` back every
-/// REST/MCP consumer that materialises or reports membership (#4306 finding 3
-/// / #4307 finding 2): a silently-truncated page there is indistinguishable
-/// from a genuine last page or an empty fleet. Every caller of these eight
-/// methods MUST apply the reviewer test: "if this value were silently
+/// `matching_parent_members`, `members_checked`, `list_by_owner_checked` and `lineage_checked` back
+/// every REST/MCP consumer that materialises or reports membership (#4306 finding 3 / #4307 finding
+/// 2): a silently-truncated page there is indistinguishable from a genuine last page or an empty
+/// fleet. Every caller of these methods MUST apply the reviewer test: "if this value were silently
 /// empty/false, could any downstream branch grant/target/enforce/skip/
 /// invert(NOT)/report success? If yes, fail closed (abort/503) on `DbError`
 /// — never treat it as empty-container."
@@ -153,7 +152,7 @@ struct MembersPageSql {
 /// Row metadata for a result set (members live in a separate table).
 struct ResultSet {
     std::string id;              // "rs_<time-hex><rand-hex>", lexically sortable
-    std::string name;            // operator alias, unique per owner; may be empty
+    std::string name;            // optional owner-scoped alias, may repeat
     std::string owner_principal; // result sets are per-operator
     int64_t created_at{0};       // epoch seconds
     int64_t ttl_at{0};           // epoch seconds; GC'd when now > ttl_at AND !pinned
@@ -221,15 +220,28 @@ enum class ResultSetError {
     Pinned,
     TooManyMembers,
     DbError,
+    /// Distinct causes for the audit trail, all reported as RESULT_SET_ORDERING_UNAVAILABLE.
+    CollationMismatch,
+    CollationVersionUnknown,
+    InvalidParentIndex,
+    ParentCoverageMismatch,
+    /// The PostgreSQL role lacks a privilege needed to read collation facts (SQLSTATE 42501).
+    CatalogPermissionDenied,
     /// The set exists and is owned, but is still `pending`: it has no membership yet, and may
-    /// fill. Returned by `member_set_owned` only.
+    /// fill. Returned by `member_set_owned` and `matching_parent_members`.
     NotReady,
     /// The set exists and is owned, but its fill `failed`: it never will have a membership.
-    /// Returned by `member_set_owned` only.
+    /// Returned by `member_set_owned` and `matching_parent_members`.
     Failed
 };
 
 const char* to_string(ResultSetError e);
+
+/// Closed audit vocabulary for inventory parent refusals. An empty cause means
+/// the error belongs to a different response path.
+[[nodiscard]] std::string_view parent_ordering_cause(ResultSetError error) noexcept;
+inline constexpr auto kParentOrderingRemediation =
+    "check database collation and parent membership, then retry only after repair";
 
 /// Parameters for creating a result set. `members` (for sync create) and
 /// `execution_id` (for async create) are supplied to the respective methods.
@@ -263,8 +275,12 @@ inline constexpr std::string_view kParentPendingMessage =
 inline constexpr std::string_view kParentFailedMessage =
     "RESULT_SET_NOT_READY: the parent result set failed and will never be materialized; "
     "re-create it";
+[[nodiscard]] inline std::string_view parent_not_ready_message(ResultSetError error) noexcept {
+    return error == ResultSetError::Failed ? kParentFailedMessage : kParentPendingMessage;
+}
 [[nodiscard]] inline std::string_view parent_not_ready_message(const ResultSet& parent) noexcept {
-    return parent.status == ResultSetStatus::Failed ? kParentFailedMessage : kParentPendingMessage;
+    return parent_not_ready_message(parent.status == ResultSetStatus::Failed ? ResultSetError::Failed
+                                                                           : ResultSetError::NotReady);
 }
 /// The A4 hint for that refusal: a pending parent is transient (retry after the hint, once it is
 /// materialized); a failed one is permanent (no retry hint).
@@ -272,10 +288,14 @@ struct ParentNotReadyAdvice {
     std::string_view remediation;
     std::optional<std::int64_t> retry_after_ms; ///< nullopt: no retry hint (null on the wire)
 };
-[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(const ResultSet& parent) noexcept {
-    if (parent.status == ResultSetStatus::Failed)
+[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(ResultSetError error) noexcept {
+    if (error == ResultSetError::Failed)
         return {"re-create the parent result set", std::nullopt};
     return {"wait until the set is materialized", std::int64_t{5000}};
+}
+[[nodiscard]] inline ParentNotReadyAdvice parent_not_ready_advice(const ResultSet& parent) noexcept {
+    return parent_not_ready_advice(parent.status == ResultSetStatus::Failed ? ResultSetError::Failed
+                                                                           : ResultSetError::NotReady);
 }
 
 /// Carry a parent's completeness onto a child created from its members: a child is never
@@ -309,7 +329,8 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
     // ── Create ───────────────────────────────────────────────────────────────
-    /// Synchronous create: members are known now; lands `materialized`.
+    /// Synchronous creation stores the supplied membership as materialized.
+    /// A missing parent at insertion returns NotFound for every source kind.
     std::expected<ResultSet, ResultSetError> create_materialized(
         const CreateRequest& req, const std::vector<std::string>& members);
 
@@ -361,16 +382,26 @@ public:
     ///
     /// `visible` is the caller's CURRENT list-read scope (the `fleet_read_fn` gate's `scope`,
     /// `Infrastructure:Read`): nullopt = unrestricted, engaged = only those device ids, engaged
-    /// but empty = none (an empty page without a round trip). It is applied in the SQL before
+    /// but empty = none. A missing set returns NotFound even for an empty scope. The same
+    /// SQL snapshot checks existence and applies the visibility filter before
     /// `ORDER BY`/`LIMIT` (ADR-0017 INV-3), so ids the caller can no longer see neither appear
     /// nor use up page slots, and the cursor walks only visible ids. EVERY read that DISPLAYS
-    /// membership to a person must pass the caller's scope. The default (unrestricted) is for
-    /// the two producer routes that materialise a parent set's members as the input of a
-    /// separately scoped query: narrowing the parent there would silently shrink a set that
-    /// targets the fleet (the #4306 target-erasure shape).
+    /// membership to a person must pass the caller's scope.
     std::expected<MembersPage, ResultSetError>
     members_checked(const std::string& id, const std::string& cursor, int limit,
                     const authz::VisibleSet& visible = std::nullopt);
+    /// Recheck the live parent in the membership snapshot. Missing, expired and
+    /// foreign parents yield NotFound. Pending and failed parents yield NotReady and
+    /// Failed respectively. Only a materialized parent can narrow scoped candidates.
+    /// The caller separates matched members from evidence used only for completeness.
+    /// One read-only snapshot covers the collation check, indexed pages and an independent
+    /// bytewise check of the exact intersection for nonempty candidate sets. RESULT_SET_ORDERING_UNAVAILABLE
+    /// reports a refused ordering check, invalid ID or coverage disagreement. A catalog permission
+    /// error returns CatalogPermissionDenied. Other SQL errors return DbError. No partial results.
+    std::expected<std::vector<std::string>, ResultSetError>
+    matching_parent_members(const std::string& id, const std::string& owner,
+                            std::unordered_set<std::string> candidates);
+
     /// Deny-or-benign plain wrapper over `members_checked` — see the
     /// file-header posture note. `out_next_cursor` is cleared on a `DbError`
     /// (same shape as a genuine last page), matching this method's pre-#4306
@@ -436,6 +467,8 @@ public:
     /// pending and `std::unexpected(ResultSetError::Failed)` once its fill failed: its membership
     /// says nothing about the fleet. A `materialized` set returns its members with `complete` false when any agent
     /// failed or went unanswered; the caller decides whether an incomplete set is usable.
+    /// A distinct membership count differing from the stored device_count is a DbError,
+    /// even for a set with unanswered agents. The header counts only stored members.
     std::expected<OwnedMembers, ResultSetError>
     member_set_owned(const std::string& id, const std::string& owner);
     /// Resolve an owner-scoped alias to a canonical id; `nullopt` if not

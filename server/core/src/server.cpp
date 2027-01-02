@@ -1834,6 +1834,10 @@ public:
             metrics_.counter("yuzu_mcp_tool_args_too_large_total",
                              {{"tool", std::string(tool)}, {"reason", "arg_too_large"}});
         }
+        metrics_.describe("yuzu_server_result_set_ordering_refused_total",
+                          "Inventory queries refused because parent ordering or membership "
+                          "could not be verified", "counter");
+        metrics_.counter("yuzu_server_result_set_ordering_refused_total");
         // #2500 REST targeting refusals. Deliberately NOT the MCP counter above:
         // these are different surfaces with different gates, and folding them into
         // one series would make `yuzu_mcp_*` count calls that never touched MCP.
@@ -9741,6 +9745,29 @@ public:
             }
         }
 
+        // The reader of this server's own addresses: the local interfaces plus the numeric
+        // listen addresses. ONE reader, given to the outbound connection rules below and to the
+        // CRL source check.
+        const auto own_addresses = net::make_own_addresses_fn(
+            {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
+             cfg_.gateway_upstream_address});
+
+        // The extra destination rules of every outbound connection call: the NAT64 prefixes
+        // declared with --oidc-nat64-prefix and this server's own addresses. ONE object, given
+        // to the sender's transport, the credential test's transport and the connection routes.
+        // A prefix list that does not parse refuses the start.
+        if (!startup_failed_) {
+            if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
+                outbound_address_rules_ = std::make_shared<const AddressRules>(
+                    AddressRules{.nat64_prefixes = std::move(*prefixes),
+                                 .own_addresses = own_addresses});
+            } else {
+                spdlog::error("Refusing to start: --oidc-nat64-prefix does not parse, so the "
+                              "outbound connection address check cannot apply it");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
         // refused when the store cannot open or a pack cannot be recorded. A stored version with
         // other contents is logged and counted, and the start goes on: nothing sends from this
@@ -9855,8 +9882,9 @@ public:
                                         return store->open_next(id, revision, next_revision);
                                     },
                                 .transport = std::make_unique<outbound::HttplibOutboundTransport>(
-                                    outbound::TransportConfig{}, net::LookupFn{},
-                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                    outbound::TransportConfig{.address_rules =
+                                                                  outbound_address_rules_},
+                                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, nullptr),
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
@@ -9945,8 +9973,8 @@ public:
                 // queued. The lambdas read the elector, the audit store and the stop flag at call
                 // time.
                 outbound_transport_ = std::make_unique<outbound::HttplibOutboundTransport>(
-                    outbound::TransportConfig{}, net::LookupFn{},
-                    std::shared_ptr<net::ResolverPool>{}, &metrics_);
+                    outbound::TransportConfig{.address_rules = outbound_address_rules_},
+                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, &metrics_);
                 outbound_sender_backend_ = std::make_unique<outbound::StoreSenderBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sender's check of who submitted a request (PR 1.8): the submitter must still
@@ -10159,8 +10187,8 @@ public:
                               "not be created/opened)");
                 startup_failed_ = true;
             } else {
-                // The service owns the registration-time address check: the listener addresses
-                // are the server's own, which a registered CRL URL may never name.
+                // The service owns the registration-time address check: this server's own
+                // addresses, which a registered CRL URL may never name.
                 // NAT64 prefixes the operator declared (--oidc-nat64-prefix) are decoded, so
                 // Pref64 + 169.254.169.254 classifies as metadata, not as "public IPv6".
                 std::vector<oidc::egress::Nat64Prefix> nat64;
@@ -10173,10 +10201,8 @@ public:
                                   "CRL source address check cannot apply it");
                     startup_failed_ = true;
                 }
-                auto egress_env = revocation_source::make_system_egress_env(
-                    {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
-                     cfg_.gateway_upstream_address},
-                    std::move(nat64));
+                auto egress_env =
+                    revocation_source::make_system_egress_env(own_addresses, std::move(nat64));
                 egress_env.note_degrade = [this](std::string_view reason) {
                     metrics_
                         .counter("yuzu_server_revocation_source_degrade_total",
@@ -10374,8 +10400,8 @@ public:
         // Authoritative reference data, so construction and the seed load are fail-closed like the
         // product registry (ADR-0012 s1): the seed is build-embedded, so a parse failure is a
         // defective build and a load failure is a database fault; either refuses the boot, and a
-        // newer binary's seed replaces the stored shipped rules in one transaction. No reader
-        // exists yet (SAM-24); /readyz alone borrows it.
+        // newer binary's seed replaces the stored shipped rules in one transaction. Both ingest
+        // services borrow it too: they record the support-end date a device's OS declares (AM-48).
         if (pg_pool_ && !startup_failed_) {
             software_lifecycle_store_ = std::make_unique<SoftwareLifecycleStore>(*pg_pool_);
             if (!software_lifecycle_store_->is_open()) {
@@ -10385,6 +10411,9 @@ public:
                 startup_failed_ = true;
             } else {
                 software_lifecycle_store_->set_metrics(&metrics_);
+                agent_service_.set_software_lifecycle_store(software_lifecycle_store_.get());
+                if (gateway_service_)
+                    gateway_service_->set_software_lifecycle_store(software_lifecycle_store_.get());
                 auto seed = parse_lifecycle_rules_csv(kSoftwareLifecycleSeed,
                                                       LifecycleSource::shipped);
                 if (!seed) {
@@ -13422,6 +13451,7 @@ public:
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
             .protection = protection_store_.get(),
+            .software_lifecycle = software_lifecycle_store_.get(),
             .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
@@ -14270,9 +14300,12 @@ public:
         // SAM-34 collection settings store: its routes capture it and are served only until
         // web_server_->stop(); drop it ahead of the pool with the other born-on-PG stores.
         software_collection_settings_store_.reset();
-        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps) and McpServer holds a raw
-        // pointer for the SAM-29 lifecycle tools; both servers are stopped above; drop it ahead of
-        // the pool.
+        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps), McpServer holds a raw
+        // pointer for the SAM-29 lifecycle tools, and the two ingest services write declared dates
+        // to it; the servers are stopped above; drop it ahead of the pool.
+        agent_service_.set_software_lifecycle_store(nullptr);
+        if (gateway_service_)
+            gateway_service_->set_software_lifecycle_store(nullptr);
         software_lifecycle_store_.reset();
         // B2: roll-up (query owner) then the fleet store; both before the pool.
         app_perf_rollup_.reset();
@@ -24546,6 +24579,7 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
+                .address_rules = outbound_address_rules_,
                 .health_fn = outbound_health_fn,
                 .trial = outbound_credential_trial_.get(),
                 .client_identities = outbound_client_identities_.get()});
@@ -29996,6 +30030,9 @@ private:
     std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The address rules of the sender's transport, the credential test's transport and the
+    // connection routes (one object, made before the connection store).
+    std::shared_ptr<const AddressRules> outbound_address_rules_;
     // The test of a staged credential: borrows the connection store, owns its transport.
     std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
@@ -30085,7 +30122,8 @@ private:
     std::unique_ptr<yuzu::server::collection_settings::CollectionSettingsPusher>
         inventory_settings_pusher_;
     // SAM-23 software lifecycle rules + host-declared facts. Declared after pg_pool_ so it
-    // destructs before the pool; no route or job reads it yet (only /readyz borrows it).
+    // destructs before the pool. Borrowed by /readyz, the lifecycle routes and MCP tools, the
+    // decommission cascade and the two ingest services (agent_service_, gateway_service_).
     std::unique_ptr<SoftwareLifecycleStore> software_lifecycle_store_;
     // SAM.4: declared AFTER the stores they borrow so they destruct first; stop() also
     // resets them explicitly before the stores and pool.

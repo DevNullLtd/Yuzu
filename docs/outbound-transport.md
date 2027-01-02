@@ -40,7 +40,7 @@ reason maps to exactly one outcome. The metric label and the log value use the s
 | `NotSent` | `not_sent` | No request byte could have left this host | Retry, or try the next address |
 | `Ambiguous` | `ambiguous` | Some or all of the request may have reached the server, and no complete answer that settles it came back | Must not retry blindly. Treat the effect as unknown |
 | `Definite` | `definite` | A complete response came back: a final status (200 or above), headers, and a body within the cap that was read to its end. For a 2xx answer, the request body was also fully written and acknowledged by the server host (or was empty) and the response body was identity-encoded. A non-2xx answer needs neither: it can come with request bytes still unacknowledged, and a non-identity body is dropped | Read the response and decide |
-| `EffectAssumed` | `effect_assumed` | The server answered 2xx and the request body was fully written, but the response could not be used: over the cap, truncated, the read failed, the deadline cut it, or the body was not identity-encoded | Treat the request as having taken effect |
+| `EffectAssumed` | `effect_assumed` | The server answered 2xx and the request body was fully written, but the response could not be used: over the cap, truncated, the read failed, the deadline cut it, or the body was not identity-encoded | Treat the request as having taken effect. The exception is a definition with a `job`, which the sender treats as an unclear send: it waits for an operator |
 
 ### `not_sent`: the header-writer rule
 
@@ -52,8 +52,8 @@ are all the reasons the transport reports it for:
 - `deadline_before_connect`: the deadline had already been reached on entry, or ran out during
   the destination check, or none was left before the first attempt. No client object is built;
 - `destination_refused`, `destination_unresolved`, `destination_resolver_busy`: the destination
-  check refused the URL, could not resolve the name, or its resolver pool was full. No client
-  object is built;
+  check refused the URL, could not resolve the name, or could not go on: its resolver pool was
+  full, or this server's own addresses could not be read. No client object is built;
 - `local_resource_unavailable`: the close guard could not reserve its descriptors, the watchdog
   thread could not start, the guard could not adopt the socket before the header writer fired, or
   an exception was caught in an attempt before it began building its client, or at the `send`
@@ -150,7 +150,9 @@ no acknowledgement sample was taken, and `final_mid_body` otherwise.
 - "Fully written" means the whole body was handed to the library **and** the unacknowledged
   payload was 0 when the final answer arrived.
 - A zero-length body counts as fully written.
-- A failure after a 2xx with the body fully written stays `effect_assumed`.
+- A failure after a 2xx with the body fully written stays `effect_assumed`. The transport does not read
+  the definition: for a definition with a `job`, the classification of the result
+  (`classify_send_result`) turns it into `ambiguous`.
 - A non-2xx early answer (for example 413 or 417) is not affected by this rule.
 
 The transport samples the acknowledgement state when the final answer arrives. It does this in
@@ -220,6 +222,21 @@ is the watchdog's.
 
 - The destination is vetted by `vet_delivery_destination`, the server's outbound destination guard,
   with the policy the caller passes. There is no default policy.
+- `TransportConfig::address_rules` carries the rules of an outbound connection: the NAT64 prefixes
+  declared with `--oidc-nat64-prefix` and one reader of this server's own addresses. With rules,
+  every address is judged by its class and by the IPv4 address it holds under each declared
+  prefix, and only when all pass is the own-address set read, once for the call, and every address
+  compared with it. A declared prefix can refuse an address, never permit one. The set is every
+  unicast address of every local network interface plus each numeric listen address; no name is
+  looked up for it. A set that cannot be read (the interfaces cannot be read, they give no address,
+  or an address does not parse) ends the call `not_sent` with reason `destination_resolver_busy`:
+  nothing is sent, the request is tried again, and the circuit breaker does not count it. One
+  warning for each such host in five minutes says that this server's network interfaces could not
+  be read, with the destination host as the log shows it (for a token request, the token host) and
+  no address. A destination refused by the guard (this server's own address included) ends
+  `not_sent` with reason `destination_refused` and logs one warning for each host in five minutes
+  with the closed class label and no address. The guard's `resolve_timeout` bounds the name lookup
+  only; the interface read is a local call outside that bound.
 - The transport tries at most `kMaxDeliveryConnectAddresses` (4) vetted addresses.
 - It moves to the next address **only** when the outcome is `not_sent` with reason
   `pre_write_error` and the error is not a local failure (`InvalidHeaders`, `SSLLoadingCerts` or
@@ -256,7 +273,7 @@ is the watchdog's.
 The OAuth token call of a connection that uses `oauth2_client_credentials`
 ([connections](outbound-connections.md#oauth-20-client-credentials)) goes through this same
 transport and the same guard: the destination is the connection's token host and port, vetted under
-the public-only policy, every resolved address is judged, a redirect is never followed, the answer
+the public-only policy and the same address rules, every resolved address is judged, a redirect is never followed, the answer
 is not decompressed and its body is bounded. The token call adds its own total deadline of 10
 seconds. The transport's own outcomes are read as follows: a not-sent, ambiguous or effect-assumed
 outcome is a transient token fault, and a complete answer is judged by the token rules (only a
