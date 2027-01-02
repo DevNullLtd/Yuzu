@@ -25839,30 +25839,37 @@ private:
                                                  /*broadcast_on_none=*/true);
 
                 if (outcome.sent > 0) {
-                    if (plugin == "echo")
-                        agent_service_.reset_echo_header(outcome.command_id);
-                    // Publish RUNNING status + clear results via SSE.
-                    // This MUST happen via SSE (not in the POST response)
-                    // because the POST response races with SSE output
-                    // events — fast agents respond before the browser
-                    // receives the POST reply, and an innerHTML OOB in
-                    // the POST response would wipe already-displayed rows.
-                    //
-                    // Each OOB element is published separately to avoid
-                    // mixing table elements (<tbody>) with non-table
-                    // elements (<span>, <strong>) in the same fragment.
-                    // Browsers apply table content model rules during
-                    // fragment parsing and silently discard <tbody> tags
-                    // outside a <table> context (foster parenting).
-                    event_bus_.publish("command-status",
-                                       "<span id=\"status-badge\" class=\"badge-running\""
-                                       " hx-swap-oob=\"outerHTML\">RUNNING</span>");
-                    event_bus_.publish(
-                        "output", "<tbody id=\"results-tbody\" hx-swap-oob=\"innerHTML\">"
-                                  "<tr id=\"empty-row\" data-live-table-reset=\"true\"><td colspan=\"99\" class=\"empty-state\">"
-                                  "Waiting for results...</td></tr></tbody>");
-                    event_bus_.publish("output",
-                                       "<strong id=\"row-count\" hx-swap-oob=\"true\">0</strong>");
+                    // A live listener can throw after dispatch. Preserve the receipt
+                    // for the route's audit and acknowledgement in that case.
+                    try {
+                        if (plugin == "echo")
+                            agent_service_.reset_echo_header(outcome.command_id);
+                        // Publish RUNNING status + clear results via SSE.
+                        // This MUST happen via SSE (not in the POST response)
+                        // because the POST response races with SSE output
+                        // events — fast agents respond before the browser
+                        // receives the POST reply, and an innerHTML OOB in
+                        // the POST response would wipe already-displayed rows.
+                        //
+                        // Each OOB element is published separately to avoid
+                        // mixing table elements (<tbody>) with non-table
+                        // elements (<span>, <strong>) in the same fragment.
+                        // Browsers apply table content model rules during
+                        // fragment parsing and silently discard <tbody> tags
+                        // outside a <table> context (foster parenting).
+                        event_bus_.publish("command-status",
+                                           "<span id=\"status-badge\" class=\"badge-running\""
+                                           " hx-swap-oob=\"outerHTML\">RUNNING</span>");
+                        event_bus_.publish(
+                            "output", "<tbody id=\"results-tbody\" hx-swap-oob=\"innerHTML\">"
+                                      "<tr id=\"empty-row\" data-live-table-reset=\"true\"><td colspan=\"99\" class=\"empty-state\">"
+                                      "Waiting for results...</td></tr></tbody>");
+                        event_bus_.publish("output",
+                                           "<strong id=\"row-count\" hx-swap-oob=\"true\">0</strong>");
+                    } catch (...) {
+                        // The command already went out. The next Echo frame retries
+                        // an interrupted header reset before publishing any data.
+                    }
                 }
                 return outcome;
             },
