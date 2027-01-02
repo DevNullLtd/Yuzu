@@ -41,7 +41,8 @@ bool same_directory(const std::string& a, const std::string& b) {
 }
 
 /// The whole OS side, on the worker: nothing unless the list lies on the root mount, then read, parse, filter, verify.
-Verified read_verified_firmlinks(const std::vector<std::string>& mount_points) {
+Verified read_verified_firmlinks(const std::vector<std::string>& mount_points,
+                                 const std::vector<std::string>& pair_mounts) {
     if (!yuzu::shared::firmlink_list_on_root(mount_points, &yuzu::shared::macos_mount_fold))
         return std::nullopt;
     const yuzu::shared::FileRead file = yuzu::shared::read_file_no_follow(kFirmlinksList, kMaxListBytes);
@@ -50,14 +51,14 @@ Verified read_verified_firmlinks(const std::vector<std::string>& mount_points) {
     const auto pairs = yuzu::shared::parse_firmlinks(file.data);
     if (!pairs)
         return std::nullopt;
-    return yuzu::shared::verified_firmlinks(yuzu::shared::probeable_firmlinks(*pairs, mount_points,
+    return yuzu::shared::verified_firmlinks(yuzu::shared::probeable_firmlinks(*pairs, pair_mounts,
                                                                           &yuzu::shared::macos_mount_fold),
                                             &same_directory);
 }
 
 #else
 
-Verified read_verified_firmlinks(const std::vector<std::string>&) {
+Verified read_verified_firmlinks(const std::vector<std::string>&, const std::vector<std::string>&) {
     return std::nullopt; // the system volume and its Data volume exist on macOS only
 }
 
@@ -66,13 +67,15 @@ Verified read_verified_firmlinks(const std::vector<std::string>&) {
 /// One bounded call through `slot`: the call waits behind a healthy read inside its own deadline (ADR-3008 D2), the
 /// worker owns copies of what it reads from, a reader that throws yields no list, and any status but Completed keeps
 /// nothing.
-FirmlinksRead run(SingleFlightSlot& slot, const std::vector<std::string>& mount_points, std::chrono::milliseconds deadline,
-                  std::function<Verified(const std::vector<std::string>&)> reader) {
+using Reader = std::function<Verified(const std::vector<std::string>&, const std::vector<std::string>&)>;
+
+FirmlinksRead run(SingleFlightSlot& slot, const std::vector<std::string>& mount_points,
+                  const std::vector<std::string>& pair_mounts, std::chrono::milliseconds deadline, Reader reader) {
     auto flight = detail::bounded_single_flight(
         slot, deadline, SlotWait::within_deadline,
-        [mounts = mount_points, reader = std::move(reader)]() -> Verified {
+        [mounts = mount_points, pairs = pair_mounts, reader = std::move(reader)]() -> Verified {
             try {
-                return reader(mounts);
+                return reader(mounts, pairs);
             } catch (...) {
                 return std::nullopt;
             }
@@ -86,14 +89,15 @@ FirmlinksRead run(SingleFlightSlot& slot, const std::vector<std::string>& mount_
 
 } // namespace
 
-FirmlinksRead read_macos_firmlinks(const std::vector<std::string>& mount_points, std::chrono::milliseconds deadline) {
-    return run(g_firmlinks_slot, mount_points, deadline, &read_verified_firmlinks);
+FirmlinksRead read_macos_firmlinks(const std::vector<std::string>& mount_points,
+                                   const std::vector<std::string>& pair_mounts, std::chrono::milliseconds deadline) {
+    return run(g_firmlinks_slot, mount_points, pair_mounts, deadline, &read_verified_firmlinks);
 }
 
-FirmlinksRead read_macos_firmlinks_for_test(
-    const std::vector<std::string>& mount_points, std::chrono::milliseconds deadline,
-    const std::function<std::optional<std::vector<yuzu::shared::Firmlink>>(const std::vector<std::string>&)>& reader) {
-    return run(g_firmlinks_test_slot, mount_points, deadline, reader);
+FirmlinksRead read_macos_firmlinks_for_test(const std::vector<std::string>& mount_points,
+                                            const std::vector<std::string>& pair_mounts,
+                                            std::chrono::milliseconds deadline, const Reader& reader) {
+    return run(g_firmlinks_test_slot, mount_points, pair_mounts, deadline, reader);
 }
 
 } // namespace yuzu::agent

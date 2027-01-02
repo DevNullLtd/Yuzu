@@ -48,8 +48,8 @@ using ReadChunk = std::function<ssize_t(char* buf, std::size_t len)>;
 
 /// The most one mount-table read keeps: the entries `keep` accepts, one per mount point (the last entry of a mount
 /// point replacing an earlier one: an overmount shadows what it covers), PLUS the covered points kept beside them
-/// (MountTable::covered_network). A point that is both kept and covered counts twice, and a read that keeps only
-/// network mounts counts its covered points too. A table with more is a failed read, never a truncated one.
+/// (MountTable::covered_network). A point that is both kept and covered counts twice; the network-mount read records
+/// none (its answer drops them). A table with more is a failed read, never a truncated one.
 inline constexpr std::size_t kMaxKeptMounts = 16'384;
 
 /// The most bytes of overlay options one kept table holds for the overlays other than the root's: the layers an
@@ -124,6 +124,7 @@ struct KeptMounts {
     shared::MountTable table;
     std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
     std::size_t overlay_bytes{0};                    // options kept for overlays other than the root's
+    bool record_covered{true}; // false: the caller drops table.covered_network, so no point is recorded or counted
 };
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
@@ -154,7 +155,7 @@ struct KeptMounts {
     };
     // Records a covered point, once; false when the bound is full.
     const auto cover = [&kept, max_kept](const std::string& point) {
-        if (kept.table.covered_network.contains(point))
+        if (!kept.record_covered || kept.table.covered_network.contains(point))
             return true;
         if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
             return false;
@@ -217,7 +218,7 @@ struct KeptMounts {
 [[nodiscard]] inline std::optional<shared::MountTable>
 read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
                           std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts,
-                          const std::function<bool()>& stop = {}) {
+                          const std::function<bool()>& stop = {}, bool record_covered = true) {
     const ReadChunk polled = [&read_chunk, &stop](char* buf, std::size_t len) -> ssize_t {
         if (stop && stop()) {
             errno = ECANCELED; // not EINTR: the stream does not retry it
@@ -226,6 +227,7 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
         return read_chunk(buf, len);
     };
     KeptMounts kept;
+    kept.record_covered = record_covered;
     const bool ok = posix_detail::stream_mount_tables(polled, max_total, [&](shared::MountTable batch) {
         return keep_mounts(kept, std::move(batch), keep, max_kept);
     });
@@ -303,6 +305,13 @@ struct NetworkMounts {
     return out;
 }
 
+/// The network mounts of a /proc/<pid>/mountinfo-format table streamed through `read_chunk`. The covered points are
+/// not recorded, since network_mounts_of drops them, so they take no room in the bound.
+[[nodiscard]] inline NetworkMounts read_network_mounts_stream(const ReadChunk& read_chunk) {
+    return network_mounts_of(read_mount_entries_stream(read_chunk, keeps_network_mount, kMaxMountTable,
+                                                       kMaxKeptMounts, {}, /*record_covered=*/false));
+}
+
 /// The mounts of a read that is whole: nullopt unless `read.complete`, so a caller that must not plan with part of a
 /// guard (a read that failed, or a line the parser refused) gets no list at all. Pure: no read, no OS call.
 [[nodiscard]] inline std::optional<std::vector<std::string>> whole_mounts(NetworkMounts read) {
@@ -376,9 +385,12 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
         .value_or(ProcVisibility::unknown);
 }
 
-/// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.
+/// The host's network mounts: /proc/<pid>/mountinfo through read_network_mounts_stream.
 [[nodiscard]] inline NetworkMounts read_network_mounts() {
-    return network_mounts_of(read_mount_table(keeps_network_mount));
+    return posix_detail::with_mountinfo([](const ReadChunk& chunk) -> std::optional<NetworkMounts> {
+               return read_network_mounts_stream(chunk);
+           })
+        .value_or(NetworkMounts{});
 }
 
 #elif defined(__APPLE__)

@@ -458,9 +458,11 @@ struct Work {
         return conclude(Status::failed, fsr::to_token(fsr::Reason::cancelled));
     if (!table || table->malformed > 0)
         return conclude(Status::failed, fsr::to_token(fsr::Reason::mount_table_unreadable));
-    const VolumePlan plan = build_plan(*table, "/", b.os, b.stop_requested);
+    yuzu::shared::OverlayJudgeBudget budget{.stop = b.stop_requested};
+    const VolumePlan plan = build_plan(*table, "/", b.os, budget);
     if (!plan.valid) {
         const bool stopped = b.stop_requested && b.stop_requested();
+        out.plan_budget_cut = budget.cut && !stopped;
         return conclude(Status::failed,
                         fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable));
     }

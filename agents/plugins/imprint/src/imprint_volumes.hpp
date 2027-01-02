@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -93,8 +94,11 @@ struct ImprintPlan {
 }
 
 /// The plan of a POSIX device: the shared volume rules over the mount table, planned from "/".
-/// `table` is the mount reader's answer; nullopt is a failed read.
-[[nodiscard]] inline ImprintPlan plan_posix(const std::optional<yuzu::shared::MountTable>& table, Os os) {
+/// `table` is the mount reader's answer; nullopt is a failed read. `stop` (when set) ends the planning and `steps`
+/// bounds its overlay judging: a stopped or over-budget plan is not ok, so nothing is read into the store from it.
+[[nodiscard]] inline ImprintPlan plan_posix(const std::optional<yuzu::shared::MountTable>& table, Os os,
+                                            const std::function<bool()>& stop = {},
+                                            std::uint64_t steps = yuzu::shared::kMaxOverlayJudgeSteps) {
     namespace fs = yuzu::shared::file_search;
     ImprintPlan out;
     if (!table)
@@ -104,11 +108,13 @@ struct ImprintPlan {
     yuzu::shared::MountTable mounts = *table;
     for (auto& entry : mounts.entries)
         entry.removable = false;
-    const fs::VolumePlan plan = fs::build_plan(mounts, "/", os);
+    yuzu::shared::OverlayJudgeBudget budget{.steps_left = steps, .stop = stop};
+    const fs::VolumePlan plan = fs::build_plan(mounts, "/", os, budget);
     if (!plan.valid)
         return out;
     out.ok = true;
-    out.partial = plan.volumes_dropped > 0 || table->malformed > 0;
+    const fs::RefusedRows refused = fs::refused_with_respelled(plan);
+    out.partial = refused.volumes_dropped > 0 || table->malformed > 0;
     out.inventory_complete = !out.partial;
     for (const auto& u : plan.units) {
         std::string key = volume_key_of(u);
@@ -117,7 +123,7 @@ struct ImprintPlan {
         else
             out.units.push_back({std::move(key), u.mount_point, u.fstype, u.walk_root, u.prune});
     }
-    for (const auto& r : plan.refused) {
+    for (const auto& r : refused.rows) {
         // The shared allow-list spells the FAT family FAT, FAT32 and exFAT only: a mount the kernel names vfat,
         // msdos or exfat is refused there, and here it is named as a volume that cannot be indexed.
         const auto fat = r.reason == fs::Reason::fstype_not_allowed && is_fat_family(r.fstype)

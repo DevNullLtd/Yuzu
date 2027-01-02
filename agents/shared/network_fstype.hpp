@@ -526,7 +526,8 @@ enum class OverlayBacking {
 
 /// The most steps of work one plan spends judging its overlays (4,294,967,296). A step is one mount point a scan is
 /// about to look at (the pass that lists the network points, each plain layer's scan of those points, each plain
-/// layer's scan of the table for the mount that holds it) or one layer split from an overlay's options.
+/// layer's scan of the table for the mount that holds it), one layer split from an overlay's options or one started
+/// 1,024 bytes of the option text a read of one option scans.
 inline constexpr std::uint64_t kMaxOverlayJudgeSteps = std::uint64_t{1} << 32;
 
 /// The work one plan has left for judging its overlays, shared by every overlay_backing call of that plan. `cut` is set
@@ -566,7 +567,9 @@ struct OverlayJudgeBudget {
 /// `unjudged`, whatever the layers judged so far said.
 [[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table,
                                                     OverlayJudgeBudget& budget, int depth = 0) {
-    if (detail::option_value(overlay.super_options, "lowerdir").empty())
+    // Each read of one option scans the option text: one step per started 1,024 bytes.
+    const std::uint64_t scan = (overlay.super_options.size() + 1023) / 1024;
+    if (!budget.take(scan) || detail::option_value(overlay.super_options, "lowerdir").empty())
         return OverlayBacking::unjudged;
     if (!budget.take(table.entries.size() + table.covered_network.size()))
         return OverlayBacking::unjudged;
@@ -580,6 +583,8 @@ struct OverlayJudgeBudget {
     bool unjudged = false;
     std::vector<std::string> plain;
     for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
+        if (!budget.take(scan))
+            return OverlayBacking::unjudged;
         const auto value = detail::option_value(overlay.super_options, key);
         std::size_t p = 0;
         while (!value.empty() && p <= value.size()) {

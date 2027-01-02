@@ -904,7 +904,7 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
     const std::string top = fs::canonical(tmp.path).string();
     fs::create_directories(top + "/nas/disk/inner");
     fs::create_directories(top + "/nas/keep");
-    for (const std::string fstype : {"exfat", "nfs4"}) {
+    for (const std::string fstype : {"apfs", "exfat", "nfs4"}) {
         CAPTURE(fstype);
         yuzu::file_search_test::Mounts m;
         m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(top + "/NAS/disk", fstype, "9:9", "/", "/dev/disk9s1");
@@ -913,9 +913,20 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
         const Unit& unit = plan.units[0];
         REQUIRE(unit.walk_root == top + "/nas");
         REQUIRE(unit.respelled == std::vector<std::string>{top + "/nas/disk"});
-        auto leg = fsw::make_search_leg(unit.prune, {}, {}, {}, unit.network, unit.respelled);
+        // only a mount a search enters is answered for: a refused one's entry is a gap with nothing of it read
+        const bool admitted = fstype == "apfs";
+        REQUIRE(unit.answered == (admitted ? unit.respelled : std::vector<std::string>{}));
+        std::vector<std::string> asked;
+        fsw::SearchHooks hooks;
+        if (!admitted) // would answer another device, which would leave the entry out
+            hooks.device = [&asked](const std::string& path) {
+                asked.push_back(path);
+                return std::uint64_t{1};
+            };
+        auto leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled, unit.answered);
         const auto listing = leg.ops.list(unit.walk_root, 100);
         REQUIRE_FALSE(listing.error);
+        CHECK(asked.empty());
         REQUIRE(listing.entries.size() == 2);
 #if defined(__APPLE__)
         const auto cause = fstype == "nfs4" ? fsr::GapCause::network_mount : fsr::GapCause::other_device;
@@ -931,7 +942,133 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
     }
 }
 
+TEST_CASE("file_search posix: a respelled entry on another device is the listed mount and is left out",
+          "[file_search][file_search_shell]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string();
+    fs::create_directories(top + "/disk/inner");
+    fs::create_directories(top + "/keep");
+    const std::string entry = top + "/disk";
+    struct Case {
+        std::uint64_t device; // what the entry's device read answers; the directory's own is never 1
+        bool network;
+        bool answered;
+        std::optional<fsr::GapCause> gap; // nullopt: left out
+    };
+    for (const Case c : {Case{1, false, true, std::nullopt}, Case{0, false, true, fsr::GapCause::other_device},
+                         Case{1, true, true, fsr::GapCause::network_mount},
+                         Case{1, false, false, fsr::GapCause::other_device}}) {
+        CAPTURE(c.device, c.network, c.answered);
+        std::vector<std::string> log, asked;
+        fsw::SearchHooks hooks;
+        hooks.device = [&](const std::string& path) {
+            asked.push_back(path);
+            return c.device;
+        };
+        auto leg = fsw::make_search_leg({entry}, [&log](const std::string& p) { log.push_back(p); }, std::move(hooks),
+                                        {}, c.network ? std::vector<std::string>{entry} : std::vector<std::string>{},
+                                        {entry}, c.answered ? std::vector<std::string>{entry} : std::vector<std::string>{});
+        const auto listing = leg.ops.list(top, 100);
+        REQUIRE_FALSE(listing.error);
+        CHECK(listing.entries.size() == (c.gap ? 2u : 1u));
+        for (const auto& e : listing.entries)
+            CHECK(e.gap == (e.name == "disk" ? c.gap : std::nullopt));
+        // a network spelling is answered before anything of it is read; of the others only an answered one is read
+        const bool read = c.answered && !c.network;
+        CHECK(asked == (read ? std::vector<std::string>{entry} : std::vector<std::string>{}));
+        CHECK(std::ranges::count(log, entry) == (read ? 1 : 0));
+        CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p.starts_with(entry + "/"); }));
+        CHECK(leg.ops.list(entry, 100).error);
+    }
+}
+
 #if defined(__APPLE__)
+TEST_CASE("file_search posix: a root typed in another case over a mount its unit searches leaves no gap",
+          "[file_search][file_search_shell]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string();
+    fs::create_directories(top + "/nas/disk/inner");
+    fs::create_directories(top + "/nas/keep");
+    yuzu::file_search_test::Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(top + "/nas/disk", "apfs", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan plan = build_plan(m.table(), top + "/NAS", Os::macos);
+    REQUIRE(plan.units.size() == 2); // the containing volume and the mount, which is searched as its own unit
+    const Unit& unit = plan.units[0];
+    REQUIRE(unit.walk_root == top + "/NAS");
+    REQUIRE(unit.respelled == std::vector<std::string>{top + "/NAS/disk"});
+    REQUIRE(unit.answered == unit.respelled);
+    fsw::SearchHooks hooks; // the temp tree is one device: the seam answers for the volume mounted there
+    hooks.device = [](const std::string&) { return std::uint64_t{1}; };
+    auto leg =
+        fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled, unit.answered);
+    std::vector<std::string> seen;
+    const auto res = fsw::walk_ordered(
+        unit.walk_root, {}, {}, leg.ops, std::chrono::steady_clock::time_point::max(),
+        [&seen](const std::string&, const fsw::DirEntry& e, std::uint64_t) {
+            seen.push_back(e.name);
+            return true;
+        });
+    CHECK(res.gaps.empty());
+    CHECK(res.stop == fsw::Stop::complete);
+    CHECK(seen == std::vector<std::string>{"keep"});
+}
+
+TEST_CASE("file_search posix: the plugin's leg leaves out a mount below a root typed in another case",
+          "[file_search][file_search_shell]") {
+    // /System/Volumes/VM is a volume of every macOS install: a second device, which no temp tree holds.
+    yuzu::file_search_test::Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/System/Volumes/VM", "apfs", "1:6", "/", "/dev/disk3s6");
+    const VolumePlan plan = build_plan(m.table(), "/system/volumes", Os::macos);
+    REQUIRE_FALSE(plan.units.empty());
+    const Unit& unit = plan.units[0];
+    REQUIRE(unit.answered == std::vector<std::string>{"/system/volumes/VM"});
+    const auto listing = os_make_leg(unit).ops.list(unit.walk_root, 100);
+    REQUIRE_FALSE(listing.error);
+    CHECK(std::ranges::none_of(listing.entries, [](const auto& e) { return e.name == "VM"; }));
+}
+
+TEST_CASE("file_search posix: a share's Data spelling is named only where it is listed, and never read",
+          "[file_search][file_search_shell][firmlinks]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
+    const std::string data = "/System/Volumes/Data";
+    // case bit 0 clear: the directory is there; bit 1: a partly verified firmlink list with no pair over the share
+    for (const int variant : {0, 1, 2, 3}) {
+        const bool listed = (variant & 1) == 0;
+        CAPTURE(listed, variant);
+        const std::string name = listed ? "/share" : "/gone";
+        if (listed)
+            fs::create_directories(top + name + "/inner");
+        yuzu::file_search_test::Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
+            .add(top + name, "nfs4", "0:9", "/", "nas:/x");
+        auto table = m.table();
+        if (variant >= 2)
+            table.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+        const VolumePlan plan = build_plan(table, data + top, Os::macos);
+        REQUIRE(plan.units.size() == 1);
+        const Unit& unit = plan.units[0];
+        CHECK(unit.answered.empty());
+        const std::string other = data + top + name;
+        CHECK(std::ranges::none_of(plan.refused, [&](const auto& r) { return r.mount_point == other; }));
+        std::vector<std::string> log;
+        auto leg = fsw::make_search_leg(
+            unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled,
+            unit.answered);
+        const auto listing = leg.ops.list(unit.walk_root, 100);
+        REQUIRE_FALSE(listing.error);
+        const auto named = std::ranges::count_if(
+            listing.entries, [](const auto& e) { return e.gap == fsr::GapCause::network_mount; });
+        CHECK(named == (listed ? 1 : 0));
+        CHECK(leg.ops.list(other, 100).error);
+        CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == other || p.starts_with(other + "/"); }));
+    }
+}
+
 TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never opens a refused mount's Data spelling",
           "[file_search][file_search_shell][firmlinks]") {
     yuzu::test::TempDir tmp;
@@ -947,13 +1084,22 @@ TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never op
     REQUIRE(plan.units.size() == 1);
     const Unit& unit = plan.units[0];
     const std::string left_out = data + top + "/disk";
-    std::vector<std::string> log;
+    REQUIRE(unit.respelled == std::vector<std::string>{left_out});
+    CHECK(unit.answered.empty());
+    std::vector<std::string> log, asked;
+    fsw::SearchHooks hooks; // would answer another device: nothing answers for this spelling, so it is not asked
+    hooks.device = [&asked](const std::string& path) {
+        asked.push_back(path);
+        return std::uint64_t{1};
+    };
     auto leg = fsw::make_search_leg(
-        unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled);
+        unit.prune, [&log](const std::string& path) { log.push_back(path); }, std::move(hooks), {}, unit.network,
+        unit.respelled, unit.answered);
     const auto listing = leg.ops.list(unit.walk_root, 100);
     REQUIRE_FALSE(listing.error);
     REQUIRE(listing.entries.size() == 1);
     CHECK(listing.entries[0].gap == fsr::GapCause::other_device);
+    CHECK(asked.empty());
     CHECK(leg.ops.list(left_out, 100).error);
     CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p.starts_with(left_out); }));
     CHECK(os_make_leg(unit).ops.list(left_out, 100).error);

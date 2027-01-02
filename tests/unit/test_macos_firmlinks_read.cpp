@@ -49,7 +49,7 @@ public:
         running_ = entered->get_future();
         thread_ = std::thread([this, entered] {
             result = read_macos_firmlinks_for_test(
-                kMounts, 30000ms, [gate = gate_f_, entered, done = finished_](const std::vector<std::string>&) -> Pairs {
+                kMounts, kMounts, 30000ms, [gate = gate_f_, entered, done = finished_](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs {
                     entered->set_value();
                     gate.wait();
                     done->store(true);
@@ -91,9 +91,13 @@ private:
 
 TEST_CASE("read_macos_firmlinks returns a completed reader's pairs", "[firmlinks][agent]") {
     auto seen = std::make_shared<std::vector<std::string>>(); // by value: the reader is abandonable
+    auto filter = std::make_shared<std::vector<std::string>>();
+    const std::vector<std::string> pair_mounts{"/"};
     const auto r = read_macos_firmlinks_for_test(
-        kMounts, 5000ms, [seen](const std::vector<std::string>& mounts) -> Pairs {
+        kMounts, pair_mounts, 5000ms,
+        [seen, filter](const std::vector<std::string>& mounts, const std::vector<std::string>& pairs) -> Pairs {
             *seen = mounts;
+            *filter = pairs;
             return std::vector<Firmlink>{{"/Applications", "Applications"}, {"/Users", "Users"}};
         });
     REQUIRE(r.status == BoundedStatus::Completed);
@@ -103,24 +107,25 @@ TEST_CASE("read_macos_firmlinks returns a completed reader's pairs", "[firmlinks
     CHECK((*r.verified)[0].data == "Applications");
     CHECK((*r.verified)[1].system == "/Users");
     CHECK(*seen == kMounts);
+    CHECK(*filter == pair_mounts);
 }
 
 TEST_CASE("a verified list that is empty stays an answer, a list not read stays no answer", "[firmlinks][agent]") {
     const auto verified_none = read_macos_firmlinks_for_test(
-        kMounts, 5000ms, [](const std::vector<std::string>&) -> Pairs { return std::vector<Firmlink>{}; });
+        kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { return std::vector<Firmlink>{}; });
     REQUIRE(verified_none.status == BoundedStatus::Completed);
     REQUIRE(verified_none.verified.has_value());
     CHECK(verified_none.verified->empty());
 
     const auto unread = read_macos_firmlinks_for_test(
-        kMounts, 5000ms, [](const std::vector<std::string>&) -> Pairs { return std::nullopt; });
+        kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { return std::nullopt; });
     CHECK(unread.status == BoundedStatus::Completed);
     CHECK_FALSE(unread.verified.has_value());
 }
 
 TEST_CASE("a reader that throws leaves no list", "[firmlinks][agent]") {
     const auto r = read_macos_firmlinks_for_test(
-        kMounts, 5000ms, [](const std::vector<std::string>&) -> Pairs { throw std::runtime_error("boom"); });
+        kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { throw std::runtime_error("boom"); });
     CHECK_FALSE(r.verified.has_value());
 }
 
@@ -137,26 +142,31 @@ TEST_CASE("the worker owns its mount points", "[firmlinks][agent]") {
     auto gate_f = gate.get_future().share();
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
-    auto seen_after = std::make_shared<std::vector<std::string>>();
+    auto seen_after = std::make_shared<std::pair<std::vector<std::string>, std::vector<std::string>>>();
 
-    std::vector<std::string> caller_copy = kMounts;
+    const std::vector<std::string> pairs{"/", "/pairs-only"}; // unlike kMounts: one list copied for both shows
+    std::vector<std::string> caller_mounts = kMounts;
+    std::vector<std::string> caller_pairs = pairs;
     const auto r = read_macos_firmlinks_for_test(
-        caller_copy, 200ms, [gate_f, entered, seen_after](const std::vector<std::string>& m) -> Pairs {
+        caller_mounts, caller_pairs, 200ms,
+        [gate_f, entered, seen_after](const std::vector<std::string>& m, const std::vector<std::string>& p) -> Pairs {
             entered->set_value();
             gate_f.wait();
-            *seen_after = m; // read after the caller has returned and mutated its own vector
+            *seen_after = {m, p}; // read after the caller has returned and mutated its own vectors
             return std::nullopt;
         });
     CHECK(r.status == BoundedStatus::TimedOut);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
-    caller_copy.assign(3, "/changed"); // the worker still holds the mount points it was given
+    caller_mounts.assign(3, "/changed"); // the worker still holds the mount points it was given
+    caller_pairs.assign(3, "/changed");
     release();
     CHECK(yuzu::test::spin_until([&] {
         const auto next = read_macos_firmlinks_for_test(
-            kMounts, 5000ms, [](const std::vector<std::string>&) -> Pairs { return std::nullopt; });
+            kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { return std::nullopt; });
         return next.status == BoundedStatus::Completed;
     }));
-    CHECK(*seen_after == kMounts);
+    CHECK(seen_after->first == kMounts);
+    CHECK(seen_after->second == pairs);
 }
 
 TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then recovers", "[firmlinks][agent]") {
@@ -178,7 +188,7 @@ TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then re
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto r1 = read_macos_firmlinks_for_test(
-        kMounts, 300ms, [gate_f, entered, readers_started](const std::vector<std::string>&) -> Pairs {
+        kMounts, kMounts, 300ms, [gate_f, entered, readers_started](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs {
             ++*readers_started;
             entered->set_value();
             gate_f.wait();
@@ -191,8 +201,8 @@ TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then re
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
     // The worker is still blocked past a deadline: a second call is told so, and no reader is started.
-    const auto r2 = read_macos_firmlinks_for_test(kMounts, 300ms,
-                                                  [readers_started](const std::vector<std::string>&) -> Pairs {
+    const auto r2 = read_macos_firmlinks_for_test(kMounts, kMounts, 300ms,
+                                                  [readers_started](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs {
                                                       ++*readers_started;
                                                       return std::nullopt;
                                                   });
@@ -206,7 +216,7 @@ TEST_CASE("a blocked reader times out, blocks a second call (Abandoned), then re
     std::size_t count = 0;
     CHECK(yuzu::test::spin_until([&] {
         const auto r3 = read_macos_firmlinks_for_test(
-            kMounts, 5000ms, [](const std::vector<std::string>&) -> Pairs {
+            kMounts, kMounts, 5000ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs {
                 return std::vector<Firmlink>{{"/Library", "Library"}};
             });
         st = r3.status;
@@ -221,7 +231,7 @@ TEST_CASE("a second caller waits behind a healthy read for its own deadline", "[
     HeldRead held;
     const auto began = std::chrono::steady_clock::now();
     const auto second = read_macos_firmlinks_for_test(
-        kMounts, 100ms, [](const std::vector<std::string>&) -> Pairs { return std::nullopt; });
+        kMounts, kMounts, 100ms, [](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs { return std::nullopt; });
     // Busy, not Abandoned (the holder is healthy), and only after this caller's own deadline: a lower bound, which
     // a loaded host cannot fail. A call that answered at once would be the degraded answer D2 rules out.
     CHECK(second.status == BoundedStatus::Busy);
@@ -237,7 +247,7 @@ TEST_CASE("a second caller is answered once the healthy read before it finishes"
     yuzu::agent::FirmlinksRead second;
     std::thread caller([&second, first_done = held.finished(), first_done_when_run] {
         second = read_macos_firmlinks_for_test(
-            kMounts, 30000ms, [first_done, first_done_when_run](const std::vector<std::string>&) -> Pairs {
+            kMounts, kMounts, 30000ms, [first_done, first_done_when_run](const std::vector<std::string>&, const std::vector<std::string>&) -> Pairs {
                 first_done_when_run->store(first_done->load());
                 return std::vector<Firmlink>{{"/Library", "Library"}};
             });

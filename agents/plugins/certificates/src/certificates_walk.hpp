@@ -146,9 +146,13 @@ struct WalkVolumes {
     /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
     /// facts (read_once) instead of reading the list again.
     std::optional<scan::WindowsFacts> windows;
-    /// Windows: the cause of a ProfileList read that did not answer (ProfileListFacts::cause), which leaves no unit; the
-    /// disk stage says so and carries it (cd::Source::unanswered). Empty: it answered.
+    /// The cause of a read that did not answer, which leaves no unit: Windows' ProfileList or volume listing
+    /// (ProfileListFacts::cause), or a POSIX mount plan the slice's stop ended. The disk stage says so and carries it
+    /// (cd::Source::unanswered). Empty: the reads answered.
     std::string unanswered{};
+    /// POSIX: no plan was made of a read that answered: the status of the `walk:mounts` note, which the disk stage
+    /// writes as `walk:disks`, because a slice parked before the disks reads no note.
+    std::optional<cd::SourceStatus> unplanned{};
 };
 
 using scan::without_volume;
@@ -193,14 +197,18 @@ using scan::without_volume;
 /// The units and notes of a POSIX mount table, read through the shared plan. A unit whose root is in a user directory
 /// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/jsmith/Documents
 /// a unit of its own, and pruning entries cannot stop a root): the one `walk:user_directories` note covers both.
-/// nullopt, or a table that describes no root: one note and no unit.
-[[nodiscard]] inline WalkVolumes volumes_of(const std::optional<fsr::VolumePlan>& plan, fsr::Os os) {
+/// nullopt, or a table that describes no root: one note and no unit. `cut`: the planning was stopped or passed its step
+/// bound, so the note says a bound of the walk and not an unread table.
+[[nodiscard]] inline WalkVolumes volumes_of(const std::optional<fsr::VolumePlan>& plan, fsr::Os os, bool cut = false) {
     WalkVolumes v;
     v.os = os;
     if (!plan || !plan->valid) {
-        v.notes.push_back({"walk:mounts", {cd::CoverageState::inaccessible, "read_failed"}});
+        v.unplanned = cut ? cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}
+                          : cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"};
+        v.notes.push_back({"walk:mounts", *v.unplanned});
     } else {
-        bool dropped = plan->volumes_dropped != 0;
+        const fsr::RefusedRows refused = fsr::refused_with_respelled(*plan);
+        bool dropped = refused.volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
             const fsr::Unit& u = *tree;
             if (in_user_dir(u.walk_root, v))
@@ -211,7 +219,7 @@ using scan::without_volume;
             }
             v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os), u.network});
         }
-        for (const fsr::Refused& r : plan->refused) {
+        for (const fsr::Refused& r : refused.rows) {
             if (in_user_dir(r.mount_point, v))
                 continue;
             if (r.mount_point.size() > kMaxWalkPathBytes) {
@@ -242,30 +250,50 @@ using scan::without_volume;
 /// it is asked only about the mount points of the plan's units: such a mount leaves the table, the plan is built again
 /// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
 /// asked about and stays in the table: its note and its prune are what keep the walk off it.
+///
+/// `stop` (when set) ends the planning and is asked before each `is_file_mount` call too, so a plan not wholly probed
+/// is a stopped one; `steps` bounds the overlay judging of one slice's plan, every rebuild together. A stopped or
+/// over-budget plan is no plan, so the one note and no unit. A plan the stop ended is also a read that did not answer
+/// (`deadline_exceeded`: the stop turns true while a plan is built only by the slice's deadline), so a resumed disk
+/// slice asks again.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
-                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {}) {
+                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {},
+                                                  const std::function<bool()>& stop = {},
+                                                  std::uint64_t steps = yuzu::shared::kMaxOverlayJudgeSteps) {
     std::optional<fsr::VolumePlan> plan;
+    yuzu::shared::OverlayJudgeBudget budget{.steps_left = steps, .stop = stop};
     if (table && table->malformed == 0) {
-        plan = fsr::build_plan(*table, "/", os);
+        plan = fsr::build_plan(*table, "/", os, budget);
         if (os == fsr::Os::linux_os && is_file_mount) {
             yuzu::shared::MountTable kept = *table;
             std::set<std::string> asked;
             for (bool dropped = true; dropped;) {
                 dropped = false;
                 for (const fsr::Unit* tree : fsr::trees(*plan))
-                    if (asked.insert(tree->mount_point).second && is_file_mount(tree->mount_point)) {
-                        std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
-                            return e.mount_point == tree->mount_point &&
-                                   yuzu::shared::is_searchable_local_fstype(e.fstype);
-                        });
-                        dropped = true;
+                    if (asked.insert(tree->mount_point).second) {
+                        if (!budget.take(0)) // one stop poll before each probe
+                            break;
+                        if (is_file_mount(tree->mount_point)) {
+                            std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
+                                return e.mount_point == tree->mount_point &&
+                                       yuzu::shared::is_searchable_local_fstype(e.fstype);
+                            });
+                            dropped = true;
+                        }
                     }
+                if (budget.cut) { // a unit left unprobed can be a file mount
+                    plan.reset();
+                    break;
+                }
                 if (dropped)
-                    plan = fsr::build_plan(kept, "/", os);
+                    plan = fsr::build_plan(kept, "/", os, budget);
             }
         }
     }
-    return volumes_of(plan, os);
+    WalkVolumes v = volumes_of(plan, os, budget.cut);
+    if (budget.cut && stop && stop())
+        v.unanswered = "deadline_exceeded";
+    return v;
 }
 
 // ---- Windows: the drives and the profile list, judged whole ----
@@ -456,16 +484,20 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                       },
                       false});
     stages.push_back({[ctx, volumes, leg_for = std::move(leg_for)] {
-                          std::vector<cd::Source> plan;
-                          if (!ctx.view_ok) { // the thread's view of the disks is not in place: nothing is walked
-                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}}));
+                          // no disk is walked: one row says why, whatever the stop says
+                          const auto not_walked = [](cd::SourceStatus why) {
+                              std::vector<cd::Source> plan{note_source({"walk:disks", std::move(why)})};
+                              plan.front().written_past_stop = true;
                               return plan;
-                          }
+                          };
+                          if (!ctx.view_ok) // the thread's view of the disks is not in place
+                              return not_walked({cd::CoverageState::inaccessible, "read_failed"});
                           const auto all = volumes();
-                          if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
-                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)}}));
-                              return plan;
-                          }
+                          if (!all->unanswered.empty())
+                              return not_walked({cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)});
+                          if (all->unplanned)
+                              return not_walked(*all->unplanned);
+                          std::vector<cd::Source> plan;
                           for (const WalkUnit& unit : all->units)
                               plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace, ctx.platform.yielding),
                                                          ctx.links_are_gaps));
@@ -480,8 +512,8 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
 // Defined by the one shell compiled for this OS (certificates_walk_{linux,macos,win}.cpp); no unit test links them.
 
 /// The disks of this device, read once per slice: the mount table (POSIX) or the drive list and the profile list
-/// (Windows), judged by volumes_of or windows_volumes.
-[[nodiscard]] WalkVolumes read_walk_volumes();
+/// (Windows), judged by volumes_of or windows_volumes. `stop` ends the planning of the mount table (POSIX).
+[[nodiscard]] WalkVolumes read_walk_volumes(const std::function<bool()>& stop);
 
 /// The leg of one unit: the shell's listing, content read and clock, with `stop` as the slice's stop predicate.
 [[nodiscard]] cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop);

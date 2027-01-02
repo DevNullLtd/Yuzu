@@ -31,7 +31,7 @@ namespace yuzu::certificates_walk {
 static_assert(kErrorSuccess == ERROR_SUCCESS);
 static_assert(kErrorNoMoreItems == ERROR_NO_MORE_ITEMS);
 
-WalkVolumes read_walk_volumes() {
+WalkVolumes read_walk_volumes(const std::function<bool()>& /*stop: the volume list is not planned*/) {
     // The drives and the ProfileList, read by the ONE shell function the scan shares (certificates_scan_win.cpp); the plan
     // judges them before it walks a drive.
     scan::WindowsFacts facts = scan::read_windows_facts();

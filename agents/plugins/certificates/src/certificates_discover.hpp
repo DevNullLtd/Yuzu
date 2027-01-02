@@ -250,6 +250,9 @@ struct Source {
     /// Set only on a status-only source for a plan read that did not answer (unanswered_cause): a resumed stage whose plan
     /// that read changed is answered `busy` with it, not `bad_cursor`. Empty: the plan's reads answered.
     std::string unanswered{};
+    /// A status-only row that is written after the slice's stop too: it reads nothing, and a cursor left standing in it
+    /// would name a source the next slice's plan does not hold.
+    bool written_past_stop = false;
     /// What its coverage row counts: `objects` (the certificates written from it) or, for a source that delivers text
     /// items, the unit of its rows (a closed token, written through the row sanitiser).
     std::string unit = "objects";
@@ -1174,7 +1177,8 @@ namespace detail {
     case fsr::GapCause::name_too_long: return "name_too_long";
     case fsr::GapCause::depth:
     case fsr::GapCause::dir_truncated:
-    case fsr::GapCause::memory_cap: return "walk_budget";
+    case fsr::GapCause::memory_cap:
+    case fsr::GapCause::slice_cut: return "walk_budget";
     default: return "unreadable_directory";
     }
 }
@@ -2872,7 +2876,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     bool source_done = false;
     bool first_read = true; // this slice's first read of the source: the one a missed read of the last slice is asked again by
     while (!source_done && !s.ended) {
-        if (env.stop && env.stop()) { // between two reads: a deadline ends the slice
+        if (!src.written_past_stop && env.stop && env.stop()) { // between two reads: a deadline ends the slice
             end_in_source(s, run, si, at.position, at);
             s.next.missed = first_read && resume && resume->missed; // no read was made: the retry the cursor owes is still owed
             s.keep = std::exchange(carried, std::nullopt);         // and so is the rest of the read, at the same place

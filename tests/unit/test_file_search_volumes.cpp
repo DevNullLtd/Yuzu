@@ -76,6 +76,7 @@ std::vector<std::string> mount_points(const VolumePlan& p) {
 }
 
 using Strs = std::vector<std::string>;
+using Rows = std::vector<std::pair<std::string, fsr::Reason>>;
 
 const Refused* refused_at(const VolumePlan& p, const std::string& mp) {
     for (const auto& r : p.refused)
@@ -471,7 +472,7 @@ TEST_CASE("file_search volumes: no firmlink probe when the mount at '/' or at th
         shared_data.add(point, "nfs4", "9:9", "/", "server:/share");
         for (const auto& table : tables_of(shared_data, "/", Os::macos)) {
             // the pair filter alone keeps pairs: it places a side by the mount point, whatever the type there
-            CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table)).empty());
+            CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table).pairs).empty());
             CHECK_FALSE(fsr::firmlink_probe_for("/", table));
         }
     }
@@ -553,6 +554,61 @@ TEST_CASE("file_search volumes: with no verified pair the data tree leaves out t
     const Unit full_tree = unit_at(build_plan(with_firmlinks(m, kLinks), data, Os::macos), data);
     CHECK(std::ranges::count(full_tree.prune, alias) == 1);
     CHECK(full_tree.respelled.empty());
+}
+
+// On the row rule itself: no mount table found gives one point two reasons.
+TEST_CASE("file_search volumes: two reasons at one mount point both keep their row", "[file_search][file_search_volumes]") {
+    std::vector<fsr::Refused> rows{{"/mnt", "nfs4", fsr::Reason::network_mount},
+                                   {"/mnt", "tmpfs", fsr::Reason::fstype_not_allowed},
+                                   {"/mnt", "cifs", fsr::Reason::network_mount}};
+    fsr::detail::one_row_per_point_and_reason(rows);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].reason != rows[1].reason);
+}
+
+TEST_CASE("file_search volumes: a root typed in another case answers only for the mounts the type rules admit",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/T/disk", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/T/twin", "apfs", "9:9", "/", "/dev/disk9s1") // one volume twice
+        .add("/Volumes/T/usb", "exfat", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/T/nas", "nfs4", "0:9", "/", "server:/x");
+    for (const auto& table : tables_of(m, "/volumes/t", Os::macos)) {
+        const VolumePlan p = build_plan(table, "/volumes/t", Os::macos);
+        REQUIRE(p.valid);
+        const Unit& tree = p.units.front();
+        CHECK(tree.respelled == Strs{"/volumes/t/disk", "/volumes/t/nas", "/volumes/t/twin", "/volumes/t/usb"});
+        CHECK(tree.answered == Strs{"/volumes/t/disk", "/volumes/t/twin"});
+    }
+    // a volume the cap drops is still one a search enters
+    for (std::size_t i = 0; i < fsr::kMaxVolumes; ++i)
+        m.add("/Volumes/T/x" + std::to_string(i), "apfs", "10:" + std::to_string(i), "/",
+              "/dev/disk10s" + std::to_string(i + 1));
+    const VolumePlan many = build_plan(m.table(), "/volumes/t", Os::macos);
+    CHECK(many.volumes_dropped > 0);
+    CHECK(many.units.front().answered.size() == fsr::kMaxVolumes + 2);
+}
+
+TEST_CASE("file_search volumes: a mount under /System/Volumes is not left out of the Data tree by its Data spelling",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/System/Volumes/disk", "exfat", "9:9", "/", "/dev/disk9s1").add("/mnt/disk", "exfat", "9:8", "/", "/dev/disk8s1");
+    for (const auto& table : tables_of(m, data, Os::macos)) {
+        const Unit tree = unit_at(build_plan(table, data, Os::macos), data);
+        CHECK(std::ranges::count(tree.prune, data + "/mnt/disk") == 1); // the rule the exception is from
+        CHECK(std::ranges::count(tree.prune, data + "/System/Volumes/disk") == 0);
+    }
+}
+
+TEST_CASE("file_search volumes: a share differing only in case from a local mount is not a case twin",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "nfs4", "0:9", "/", "server:/x");
+    // a third spelling of the name is still the local mount (no twin decides by bytes), and behind the share
+    const VolumePlan p = build_plan(m.table(), "/volumes/Nas", Os::macos);
+    CHECK(p.units.empty());
+    CHECK(reason_at(p, "/Volumes/nas") == fsr::Reason::behind_network_mount);
 }
 
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
@@ -712,6 +768,92 @@ TEST_CASE("file_search volumes: a case twin's bytes decide only from the compone
     for (const auto& table : tables_of(up, "/VOLUMES/nas", Os::macos))
         CHECK(mount_points(build_plan(table, "/VOLUMES/nas", Os::macos)) == Strs{"/"});
 }
+
+TEST_CASE("file_search volumes: a refused mount that only the twin rule keeps from holding the root refuses it",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/A", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/a", "apfs", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/A/EFI", "msdos", "9:7", "/", "/dev/disk7s1")
+        .add("/Volumes/a/EFI", "apfs", "9:6", "/", "/dev/disk6s1");
+    // on a volume that ignores case /Volumes/A/efi is the msdos mount, so it is refused as on a whole-disk search
+    const Rows efi{{"/Volumes/A/EFI", fsr::Reason::fstype_not_allowed}};
+    const std::string data = "/System/Volumes/Data"; // the same three, and each spelled through the Data volume
+    for (const std::string& root : {std::string{"/Volumes/A/efi"}, std::string{"/Volumes/A/efi/"},
+                                    std::string{"/Volumes/A/efi/sub"}, data + "/Volumes/A/efi",
+                                    data + "/Volumes/A/efi/", data + "/Volumes/A/efi/sub"}) {
+        for (const auto& table : tables_of(m, root, Os::macos)) {
+            CAPTURE(root);
+            const VolumePlan p = build_plan(table, root, Os::macos);
+            REQUIRE(p.valid);
+            CHECK(p.units.empty());
+            CHECK(rows_of(p) == efi);
+        }
+    }
+    CHECK(reason_at(build_plan(m.table(), "/", Os::macos), "/Volumes/A/EFI") == fsr::Reason::fstype_not_allowed);
+    // the other twin's side holds an APFS volume there, which the msdos mount says nothing about
+    const VolumePlan other = build_plan(m.table(), "/Volumes/a/efi", Os::macos);
+    CHECK(mount_points(other) == Strs{"/Volumes/a"});
+    CHECK(other.refused.empty());
+}
+
+TEST_CASE("file_search volumes: of two refused spellings of one length the row names the root's, else the first",
+          "[file_search][file_search_volumes]") {
+    const std::string data = "/System/Volumes/Data";
+    for (const bool upper_first : {false, true}) {
+        CAPTURE(upper_first);
+        Mounts m = boot_container();
+        m.add(upper_first ? "/mnt/X" : "/mnt/x", "exfat", "9:8", "/", "/dev/disk8s1")
+            .add(upper_first ? "/mnt/x" : "/mnt/X", "exfat", "9:9", "/", "/dev/disk9s1")
+            .add("/Volumes/T", "apfs", "9:1", "/", "/dev/disk1s1")
+            .add("/Volumes/t", "apfs", "9:2", "/", "/dev/disk2s1")
+            .add(upper_first ? "/Volumes/T/EFI" : "/Volumes/T/Efi", "msdos", "9:3", "/", "/dev/disk3s1")
+            .add(upper_first ? "/Volumes/T/Efi" : "/Volumes/T/EFI", "msdos", "9:4", "/", "/dev/disk4s1");
+        const auto row = [&m](const std::string& root) { return rows_of(build_plan(m.table(), root, Os::macos)); };
+        CHECK(row(data + "/mnt/x") == Rows{{"/mnt/x", fsr::Reason::fstype_not_allowed}});
+        CHECK(row(data + "/mnt/X/sub") == Rows{{"/mnt/X", fsr::Reason::fstype_not_allowed}});
+        CHECK(row("/Volumes/T/efi") == Rows{{"/Volumes/T/EFI", fsr::Reason::fstype_not_allowed}});
+        CHECK(row(data + "/mnt/X/") == Rows{{"/mnt/X", fsr::Reason::fstype_not_allowed}});
+        CHECK(row("/Volumes/T/efi/") == Rows{{"/Volumes/T/EFI", fsr::Reason::fstype_not_allowed}});
+    }
+#if defined(__APPLE__)
+    // a decomposed root is neither listed spelling byte for byte: the first in byte order is named
+    Mounts m = boot_container();
+    m.add("/mnt/\xC3\xA9", "exfat", "9:8", "/", "/dev/disk8s1").add("/mnt/\xC3\x89", "exfat", "9:9", "/", "/dev/disk9s1");
+    const std::string nfd = data + "/mnt/e\xCC\x81";
+    CHECK(rows_of(build_plan(m.table(), nfd, Os::macos)) ==
+          Rows{{"/mnt/\xC3\x89", fsr::Reason::fstype_not_allowed}});
+#endif
+}
+
+#if defined(__APPLE__)
+TEST_CASE("file_search volumes: twins whose folded spelling differs in length are placed by their own components",
+          "[file_search][file_search_volumes]") {
+    // composed and decomposed forms of one name are one folded name of another byte length than at least one of them
+    const std::string nfc = "/Volumes/Caf\xC3\xA9";
+    const std::string nfd = "/Volumes/Cafe\xCC\x81";
+    for (const std::string& other : {nfd, std::string{"/Volumes/caf\xC3\xA9"}, std::string{"/Volumes/CAFE\xCC\x81"}}) {
+        Mounts m = boot_container();
+        m.add(nfc, "apfs", "9:9", "/", "/dev/disk9s1")
+            .add(other, "apfs", "9:8", "/", "/dev/disk8s1")
+            .add(nfc + "/disk", "apfs", "9:7", "/", "/dev/disk7s1")
+            .add(other + "/usb", "exfat", "9:6", "/", "/dev/disk6s1");
+        for (const auto& [mine, mounts, rows] :
+             {std::tuple{nfc, Strs{nfc, nfc + "/disk"}, Rows{}},
+              std::tuple{other, Strs{other}, Rows{{other + "/usb", fsr::Reason::fstype_not_allowed}}}}) {
+            // the components before the differing one fold: another case of `Volumes` changes nothing
+            for (const std::string root : {mine, mine + "/", "/volumes" + mine.substr(8)}) {
+                for (const auto& table : tables_of(m, root, Os::macos)) {
+                    CAPTURE(other, root);
+                    const VolumePlan p = build_plan(table, root, Os::macos);
+                    CHECK(mount_points(p) == mounts);
+                    CHECK(rows_of(p) == rows);
+                }
+            }
+        }
+    }
+}
+#endif
 
 TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",
           "[file_search][file_search_volumes]") {
@@ -971,8 +1113,9 @@ TEST_CASE("file_search volumes: the plan judges an overlay once and is invalid o
     Mounts m;
     add_overlay(m, "/", "rw,lowerdir=/a:/b,upperdir=/u,workdir=/w");
     m.add("/data", "ext4", "8:2");
-    // E = 2 entries, no covered or network point, P = L = 4 plain layers: (E + C) + P + L*N + L*E
-    constexpr std::uint64_t kOne = 2 + 4 + 0 + 4 * 2;
+    // S = 4 option reads of under 1,024 bytes, E = 2 entries, no covered or network point, P = L = 4 plain layers:
+    // S + (E + C) + P + L*N + L*E
+    constexpr std::uint64_t kOne = 4 + 2 + 4 + 0 + 4 * 2;
     OverlayJudgeBudget exact{.steps_left = kOne};
     const VolumePlan p = build_plan(m.table(), "/", Os::linux_os, exact);
     REQUIRE(p.valid);
@@ -1025,6 +1168,16 @@ TEST_CASE("file_search volumes: a stop set while the plan is built gives an inva
     const VolumePlan third = build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls >= 3; });
     CHECK_FALSE(third.valid);
     CHECK(polls == 3);
+
+    // four mount points and then four units: a stop set at the second unit ends the plan there
+    polls = 0;
+    const VolumePlan unit = build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls >= 6; });
+    CHECK_FALSE(unit.valid);
+    CHECK(unit.units.empty());
+    CHECK(polls == 6);
+    polls = 0;
+    CHECK(build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls > 8; }).valid);
+    CHECK(polls == 8);
 }
 
 #if !defined(_WIN32)
@@ -1244,10 +1397,10 @@ std::string seal_inner(const CursorKey& key, const std::string& mac, const std::
     return "fs1:" + yuzu::shared::base64_encode(*body);
 }
 
-/// The [start, end) of the fifth dot-separated field of `token`; npos start when there are fewer than four dots.
-std::pair<std::size_t, std::size_t> fifth_field(const std::string& token) {
+/// The [start, end) of the sixth dot-separated field of `token`; npos start when there are fewer than five dots.
+std::pair<std::size_t, std::size_t> inner_field(const std::string& token) {
     std::size_t start = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         start = token.find('.', start);
         if (start == std::string::npos)
             return {std::string::npos, std::string::npos};
@@ -1257,12 +1410,12 @@ std::pair<std::size_t, std::size_t> fifth_field(const std::string& token) {
 }
 
 /// plaintext + "." + mac, the way the codec issues a token: the mac is the 16 leading bytes of HMAC-SHA-256 of
-/// the PLAINTEXT as hex, and the fifth field (the fs1 token) is sealed under it. A body with no sealable fifth
+/// the PLAINTEXT as hex, and the sixth field (the fs1 token) is sealed under it. A body with no sealable sixth
 /// field is signed as it is.
 std::string signed_with(const CursorKey& key, const std::string& plain) {
     const std::string_view k(reinterpret_cast<const char*>(key.data()), key.size());
     const std::string mac = yuzu::shared::hmac_sha256_hex(k, plain).substr(0, 32);
-    const auto [start, end] = fifth_field(plain);
+    const auto [start, end] = inner_field(plain);
     if (start != std::string::npos) {
         const std::string sealed = seal_inner(key, mac, plain.substr(start, end - start));
         if (!sealed.empty())
@@ -1275,7 +1428,7 @@ std::string signed_with(const CursorKey& key, const std::string& plain) {
 std::string plaintext_of(const CursorKey& key, const std::string& token) {
     const std::string mac = token.substr(token.rfind('.') + 1);
     const std::string body = token.substr(0, token.rfind('.'));
-    const auto [start, end] = fifth_field(body);
+    const auto [start, end] = inner_field(body);
     return body.substr(0, start) + seal_inner(key, mac, body.substr(start, end - start)) + body.substr(end);
 }
 
@@ -1304,12 +1457,13 @@ fsr::Position pos_in(std::string dir, std::string after) {
 
 } // namespace
 
-TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fields",
+TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its seven fields",
           "[file_search][file_search_volumes]") {
-    const VolumeCursor c = cursor_at(3, 12, 1, 4, pos_in("a", "b"));
+    VolumeCursor c = cursor_at(3, 12, 1, 4, pos_in("a", "b"));
+    c.volumes_dropped = 9;
     const std::string token = encode_volume_cursor(c, kKey);
     REQUIRE_FALSE(token.empty());
-    CHECK(token.starts_with("fsv1.3.0123456789abcdef.fedcba9876543210.fs1:"));
+    CHECK(token.starts_with("fsv1.3.0123456789abcdef.fedcba9876543210.9.fs1:"));
     const auto back = decode_volume_cursor(token, hash_of(7), kKey);
     REQUIRE(back.has_value());
     CHECK(*back == c);
@@ -1319,6 +1473,7 @@ TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fiel
     REQUIRE(fields.has_value());
     CHECK(fields->index == 3);
     CHECK(fields->units_hash == "0123456789abcdef");
+    CHECK(fields->volumes_dropped == 9);
     CHECK(fields->inner.starts_with("fs1:"));
     CHECK(fields->mac.size() == 32);
     CHECK(token.ends_with("." + fields->mac));
@@ -1329,7 +1484,10 @@ TEST_CASE("file_search volumes: the fsv1 cursor round-trips through its six fiel
 
     // the framing around the inner token, at its widest, stays inside the slack the splitter and the
     // definition's maxLength allow beyond the fs1 bound
-    const std::string widest = encode_volume_cursor(cursor_at(kMaxVolumes - 1, 1), kKey);
+    VolumeCursor wide = cursor_at(kMaxVolumes - 1, 1);
+    wide.volumes_dropped = (std::numeric_limits<std::uint32_t>::max)();
+    const std::string widest = encode_volume_cursor(wide, kKey);
+    CHECK(decode_volume_cursor(widest, hash_of(7), kKey) == wide);
     const auto widest_fields = split_volume_cursor(widest);
     REQUIRE(widest_fields.has_value());
     CHECK(widest.size() - widest_fields->inner.size() <= 128);
@@ -1426,25 +1584,31 @@ TEST_CASE("file_search volumes: every non-canonical spelling is refused even whe
     const std::vector<std::string> bodies = {
         "",
         "fsv1",
-        "fsv2.3." + uh + "." + rh + "." + inner,           // another version
-        "FSV1.3." + uh + "." + rh + "." + inner,
-        "fsv1.03." + uh + "." + rh + "." + inner,          // leading zero
-        "fsv1.+3." + uh + "." + rh + "." + inner,          // sign
-        "fsv1.-3." + uh + "." + rh + "." + inner,
-        "fsv1..." + uh + "." + rh + "." + inner,           // empty index
-        "fsv1.64." + uh + "." + rh + "." + inner,          // an index of kMaxVolumes
-        "fsv1.100." + uh + "." + rh + "." + inner,
-        "fsv1.3.0123456789ABCDEF." + rh + "." + inner,     // uppercase hash
-        "fsv1.3.0123456789abcde." + rh + "." + inner,      // short hash
-        "fsv1.3." + uh + "0." + rh + "." + inner,          // long hash
-        "fsv1.3." + uh + "." + rh + "x." + inner,
-        "fsv1.3." + uh + "." + rh + "." + "xs1:" + inner.substr(4),
-        "fsv1.3." + uh + "." + rh + "." + inner + ".",      // a seventh field
-        "fsv1.3." + uh + "." + rh + "." + inner + ".x",
-        "fsv1.3." + uh + "." + rh + "." + inner + "\n",
-        "fsv1.3." + uh + "." + rh,                          // no inner token
-        "fsv1.3." + uh + "." + rh + ".",
-        "fsv1.3." + uh + "." + rh + ".fs1:",                // an inner token with no body
+        "fsv2.3." + uh + "." + rh + ".0." + inner,           // another version
+        "FSV1.3." + uh + "." + rh + ".0." + inner,
+        "fsv1.03." + uh + "." + rh + ".0." + inner,          // leading zero
+        "fsv1.+3." + uh + "." + rh + ".0." + inner,          // sign
+        "fsv1.-3." + uh + "." + rh + ".0." + inner,
+        "fsv1..." + uh + "." + rh + ".0." + inner,           // empty index
+        "fsv1.64." + uh + "." + rh + ".0." + inner,          // an index of kMaxVolumes
+        "fsv1.100." + uh + "." + rh + ".0." + inner,
+        "fsv1.3.0123456789ABCDEF." + rh + ".0." + inner,     // uppercase hash
+        "fsv1.3.0123456789abcde." + rh + ".0." + inner,      // short hash
+        "fsv1.3." + uh + "0." + rh + ".0." + inner,          // long hash
+        "fsv1.3." + uh + "." + rh + "x.0." + inner,
+        "fsv1.3." + uh + "." + rh + ".0." + "xs1:" + inner.substr(4),
+        "fsv1.3." + uh + "." + rh + ".0." + inner + ".",      // a seventh field
+        "fsv1.3." + uh + "." + rh + ".0." + inner + ".x",
+        "fsv1.3." + uh + "." + rh + ".0." + inner + "\n",
+        "fsv1.3." + uh + "." + rh + ".0",                   // no inner token
+        "fsv1.3." + uh + "." + rh + ".0.",
+        "fsv1.3." + uh + "." + rh + ".0.fs1:",              // an inner token with no body
+        "fsv1.3." + uh + "." + rh + "." + inner,            // no dropped count
+        "fsv1.3." + uh + "." + rh + ".." + inner,           // an empty one
+        "fsv1.3." + uh + "." + rh + ".01." + inner,         // leading zero
+        "fsv1.3." + uh + "." + rh + ".-1." + inner,         // sign
+        "fsv1.3." + uh + "." + rh + ".1x." + inner,
+        "fsv1.3." + uh + "." + rh + ".4294967296." + inner, // above the field's width
     };
     for (const auto& body : bodies) {
         const std::string t = signed_with(kKey, body);
@@ -1559,6 +1723,17 @@ TEST_CASE("file_search volumes: volume_advances accepts exactly the two transiti
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 1, 2)));                  // generation moved
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 0, 2, pos_in("a", "b")))); // a stale position
         CHECK_FALSE(volume_advances(prev, cursor_at(2, 6, 0, 2, {}, 8)));           // another query
+    }
+    SECTION("the dropped count is kept or grows, never falls") {
+        VolumeCursor from = prev;
+        from.volumes_dropped = 3;
+        VolumeCursor move = cursor_at(2, 6, 0, 2);
+        move.volumes_dropped = 3;
+        CHECK(volume_advances(from, move));
+        move.volumes_dropped = 5;
+        CHECK(volume_advances(from, move));
+        move.volumes_dropped = 2;
+        CHECK_FALSE(volume_advances(from, move));
     }
     SECTION("a changed units hash ends it, a changed refused hash does not") {
         VolumeCursor next = cursor_at(1, 6, 0, 2, pos_in("a", "c"));
@@ -2055,7 +2230,7 @@ TEST_CASE("file_search volumes: a root above, at or below a share is judged by b
     for (const std::string listed : {std::string{"/usr/local"}, data + "/usr/local", std::string{"/system/volumes/data/usr/local"}}) {
         Mounts m = boot_container();
         m.add(listed, "nfs4", "9:9", "/", "server:/share");
-        const auto probed = yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(m.table()));
+        const auto probed = yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(m.table()).pairs);
         CHECK(std::ranges::none_of(probed, [](const Firmlink& l) { return l.system == "/usr/local"; }));
         const auto table = with_firmlinks(m, probed);
         for (const std::string& spelling : {std::string{}, data}) {
@@ -2080,12 +2255,31 @@ TEST_CASE("file_search volumes: a root above, at or below a share is judged by b
     }
 }
 
+TEST_CASE("file_search volumes: a local mount on the system side of a firmlink keeps its pair and the Data tree skips it",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/Users", "apfs", "9:9", "/", "/dev/disk9s1").add("/Applications", "exfat", "9:8", "/", "/dev/disk8s1");
+    const auto probe = fsr::firmlink_probe_for("/", m.table());
+    REQUIRE(probe.has_value());
+    CHECK(std::ranges::count(probe->mounts, "/Users") == 1); // the list guard judges every mount
+    CHECK(std::ranges::count(probe->pairs, "/Users") == 0);
+    CHECK(std::ranges::count(probe->pairs, "/Applications") == 1); // a type no search enters is never looked up
+    CHECK(std::ranges::count(probe->pairs, data) == 1);
+    // a reader that finds every pair it is asked about to be one directory
+    const auto verified = yuzu::shared::probeable_firmlinks(kLinks, probe->pairs);
+    CHECK(verified.size() == 2);
+    const VolumePlan p = build_plan(with_firmlinks(m, verified), "/", Os::macos);
+    CHECK(std::ranges::count(unit_at(p, data).prune, data + "/Users") == 1);
+    CHECK(unit_at(p, "/Users").walk_root == "/Users");
+}
+
 TEST_CASE("file_search volumes: the firmlink read is given both spellings of every share",
           "[file_search][file_search_volumes][firmlinks]") {
     // a share over the list's directory, listed only under the Data volume
     Mounts m = boot_container();
     m.add("/System/Volumes/Data/usr/share", "nfs4", "9:9", "/", "server:/share");
-    const Strs probe = fsr::firmlink_probe_mounts(m.table());
+    const Strs probe = fsr::firmlink_probe_mounts(m.table()).mounts;
     CHECK(std::ranges::find(probe, "/usr/share") != probe.end());
     CHECK(std::ranges::find(probe, "/System/Volumes/Data/usr/share") != probe.end());
     CHECK_FALSE(yuzu::shared::firmlink_list_on_root(probe, &yuzu::shared::macos_mount_spelling));
@@ -2223,22 +2417,52 @@ TEST_CASE("file_search volumes: a root below nested refused volumes on the Data 
     }
 }
 
-TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for has its own row",
+TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for is a gap where it is listed",
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";
     Mounts m = boot_container();
     m.add("/mnt/share", "smbfs", "9:8", "/", "//host/share").add("/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan p = build_plan(with_firmlinks(m, kLinks), "/", Os::macos);
     REQUIRE(p.valid);
-    // /mnt is on no firmlink: the Data volume's mnt/share may be its own directory, and it is not searched
-    CHECK(reason_at(p, data + "/mnt/share") == fsr::Reason::network_mount);
+    // /mnt is on no firmlink: the Data volume's mnt/share may be its own directory, and it is not searched. The walk
+    // names it where it lists it, so the plan states no row for a spelling that may name nothing
+    CHECK(refused_at(p, data + "/mnt/share") == nullptr);
+    CHECK(std::ranges::count(unit_at(p, data).respelled, data + "/mnt/share") == 1);
     CHECK(refused_at(p, data + "/Users/jsmith/share") == nullptr); // one directory with /Users/jsmith/share, which has its row
+    CHECK(std::ranges::count(unit_at(p, data).respelled, data + "/Users/jsmith/share") == 0);
     // a share listed outside the root: the root-relative spelling the root unit skips is named
     Mounts listed = boot_container();
     listed.add(data + "/Users/jsmith/share", "nfs4", "9:9", "/", "srv:/e");
     const VolumePlan users = build_plan(with_firmlinks(listed, kLinks), "/Users", Os::macos);
     REQUIRE(users.valid);
-    CHECK(reason_at(users, "/Users/jsmith/share") == fsr::Reason::network_mount);
+    CHECK(refused_at(users, "/Users/jsmith/share") == nullptr);
+    CHECK(std::ranges::count(unit_at(users, "/").respelled, "/Users/jsmith/share") == 1);
+}
+
+TEST_CASE("file_search volumes: the rows added for re-spelled entries take only the room the cap leaves",
+          "[file_search][file_search_volumes]") {
+    // shares under a local volume's root-relative path: each has its own row and an entry in that volume's tree
+    const auto table_of = [](std::size_t shares) {
+        Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add("/System/Volumes/Data/mnt", "apfs", "9:9", "/", "/dev/disk9s1");
+        for (std::size_t i = 0; i < shares; ++i)
+            m.add("/mnt/x" + std::to_string(i), "nfs4", "0:" + std::to_string(100 + i), "/", "server:/x");
+        return m.table();
+    };
+    const VolumePlan room = build_plan(table_of(40), "/", Os::macos);
+    REQUIRE(room.valid);
+    REQUIRE(room.refused.size() == 40);
+    const auto partly = fsr::refused_with_respelled(room);
+    CHECK(tree_count(room.units) + partly.rows.size() == kMaxVolumes);
+    CHECK(partly.volumes_dropped == tree_count(room.units) + 40 + 40 - kMaxVolumes);
+    CHECK(partly.rows.back().mount_point.starts_with("/System/Volumes/Data/mnt/x"));
+    // a plan the cap already cut has no room: a share whose own row was dropped gets none either, and each is counted
+    const VolumePlan capped = build_plan(table_of(70), "/", Os::macos);
+    REQUIRE(capped.volumes_dropped == tree_count(capped.units) + 70 - kMaxVolumes);
+    const auto none = fsr::refused_with_respelled(capped);
+    CHECK(none.rows.size() == capped.refused.size());
+    CHECK(none.volumes_dropped == capped.volumes_dropped + 70);
 }
 
 #if !defined(_WIN32)

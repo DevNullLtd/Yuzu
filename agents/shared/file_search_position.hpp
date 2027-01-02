@@ -17,6 +17,7 @@
 // this directory (docs/cpp-conventions.md).
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -69,7 +70,9 @@ enum class GapCause {
     hash_timed_out,
     hash_busy,
     // a file whose name matched and that is the agent's own secret: never read
-    reserved
+    reserved,
+    // matches of a file whose names were left when the slice deadline or stop hook cut the answer
+    slice_cut
 };
 
 [[nodiscard]] constexpr const char* to_token(GapCause c) noexcept {
@@ -110,8 +113,21 @@ enum class GapCause {
         return "hash_busy";
     case GapCause::reserved:
         return "reserved";
+    case GapCause::slice_cut:
+        return "slice_cut";
     }
     return "unknown";
+}
+
+inline constexpr std::size_t kGapCauseCount = static_cast<std::size_t>(GapCause::slice_cut) + 1;
+
+/// Whether a gap list bounded by `cap` takes a gap of `cause`: any under the cap, past it only the first of its
+/// cause, so the first gap of each cause is never left out for the number of gaps. A list holds at most `cap` plus one
+/// per cause.
+// ponytail: a linear scan per gap past the cap; a seen-cause mask if a profile shows it.
+template <class Gaps>
+[[nodiscard]] bool gap_list_takes(const Gaps& gaps, std::size_t cap, GapCause cause) noexcept {
+    return gaps.size() < cap || std::ranges::none_of(gaps, [cause](const auto& g) { return g.cause == cause; });
 }
 
 /// One directory entered below the root: its name and the (dev, file id) seen when it was listed.

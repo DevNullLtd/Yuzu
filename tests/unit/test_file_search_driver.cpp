@@ -2033,8 +2033,8 @@ TEST_CASE("file_search driver: a forged cursor is refused before any boundary is
         "garbage",
         encode_volume_cursor(foreign, rig.b.cursor_key),
         // spelled as no token can be, even under the agent's own key
-        signed_with(rig.b.cursor_key, "fsv1.64." + plan.units_hash + "." + plan.refused_hash + "." + inner), // kMaxVolumes
-        signed_with(rig.b.cursor_key, "fsv1.0.ZZZZZZZZZZZZZZZZ." + plan.refused_hash + "." + inner),        // not hex
+        signed_with(rig.b.cursor_key, "fsv1.64." + plan.units_hash + "." + plan.refused_hash + ".0." + inner), // kMaxVolumes
+        signed_with(rig.b.cursor_key, "fsv1.0.ZZZZZZZZZZZZZZZZ." + plan.refused_hash + ".0." + inner),        // not hex
         // right spelling, but not signed by this agent process
         body,                                           // no mac at all
         signed_with(test_key(0x43), body),              // another process's key
@@ -2220,18 +2220,23 @@ TEST_CASE("file_search driver: no mount table while the agent stops answers canc
     CHECK(rig.runner_calls == 0);
     CHECK_FALSE(rig.slot.load());
 
-    // a stop first seen while the plan is built (the second poll after the read) ends the slice the same way
+    // a stop first seen while the plan is built ends the slice the same way: at the mount point (the second poll
+    // after the read) and at the unit (the third)
     int polls = -1; // counts from the read on
     rig.b.read_mounts = [&](const std::string&) {
         polls = 0;
         return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
     };
-    rig.b.stop_requested = [&polls] { return polls >= 0 && ++polls > 1; };
-    const SliceResult planning = checked_slice(make_request(kCtl), rig.b);
-    CHECK(planning.status == Status::failed);
-    CHECK(planning.reason == "cancelled");
-    CHECK(rig.runner_calls == 0);
-    CHECK_FALSE(rig.slot.load());
+    for (const int running : {1, 2}) {
+        CAPTURE(running);
+        polls = -1;
+        rig.b.stop_requested = [&polls, running] { return polls >= 0 && ++polls > running; };
+        const SliceResult planning = checked_slice(make_request(kCtl), rig.b);
+        CHECK(planning.status == Status::failed);
+        CHECK(planning.reason == "cancelled");
+        CHECK(rig.runner_calls == 0);
+        CHECK_FALSE(rig.slot.load());
+    }
 }
 
 // ---- caps ----
@@ -2363,6 +2368,19 @@ TEST_CASE("file_search driver: more than a thousand depth gaps end partial with 
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
+TEST_CASE("file_search driver: a second cause is still named after the first fills the cap, and the dropped count is exact",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d");
+    for (std::size_t i = 0; i < fsr::kMaxGaps + 50; ++i)
+        rig.fs.add_dir(deepest + "/e" + std::to_string(i));
+    rig.fs.dangling_dir("/r/z"); // listed after the folder of the depth gaps: another cause
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(count_rows(run, "gap|") == fsr::kMaxGaps + 1);
+    CHECK(count_rows(run, "gap|/r/z|dir_unreadable") == 1);
+    CHECK(count_rows(run, "gaps_dropped|50") == 1);
+}
+
 TEST_CASE("file_search driver: a depth gap path over the row bound is counted, never emitted",
           "[file_search][file_search_driver][depth]") {
     Rig rig;
@@ -2451,6 +2469,13 @@ TEST_CASE("file_search driver: a changed unit set between slices ends the search
     CHECK(two.cursor.empty());
     CHECK(starts(row_of(two, "coverage|"), "coverage|partial|"));
     CHECK(starts(row_of(two, "search|"), "search|failed|mount_table_changed|"));
+
+    // a unit that turns into a share between the slices keeps its own row beside the changed table
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "ext4", "8:1").add("/r/data", "nfs4", "0:40");
+    const SliceResult three = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+    CHECK(three.reason == "mount_table_changed");
+    CHECK(count_rows(Run{{three}}, "volume|/r/data|nfs4|not_searched|network_mount|") == 1);
 }
 
 /// Two lettered NTFS volumes, a control file on each, searched as every volume: C: is unit 0, D: unit 1.
@@ -2494,6 +2519,9 @@ TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or i
             CHECK(two.reason == "mount_table_changed");
             CHECK(two.cursor.empty());
             CHECK(count_rows(Run{{two}}, "match|") == 0);
+            // the volume that stopped answering is named beside the changed table, not only lost to it
+            CHECK(count_rows(Run{{two}}, "volume|/D:|unreadable|not_searched|volume_unreadable|") ==
+                  (change == Change::unreadable ? 1 : 0));
         }
     }
 }
@@ -2644,7 +2672,71 @@ TEST_CASE("file_search driver: volumes dropped by the cap keep a later slice par
     CHECK(run.last().status == Status::ok);
     CHECK(run.last().cursor.empty());
     CHECK(count_rows(Run{{run.slices.front()}}, "volumes_dropped|") == 1);
-    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|") == 0);
+    // the cursor carries the count, so the last slice still states it
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|7") == 1);
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: a slice that ends before it has a plan still states the carried dropped count",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    for (int i = 0; i < 70; ++i) { // 71 units, 64 planned
+        const std::string mp = "/r/u" + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    }
+    const SliceResult one = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    const auto resumed = [&](std::string_view reason) {
+        const SliceResult r = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+        CHECK(r.reason == reason);
+        CHECK(count_rows(Run{{r}}, "volumes_dropped|7") == 1);
+        CHECK(starts(row_of(r, "coverage|"), "coverage|partial|"));
+    };
+    rig.b.stop_requested = [] { return true; };
+    resumed("cancelled");
+    rig.b.stop_requested = {};
+    rig.b.read_mounts = [&rig](const std::string&) {
+        auto table = rig.mounts.table();
+        table.malformed = 1;
+        return std::optional<yuzu::shared::MountTable>(std::move(table));
+    };
+    resumed("mount_table_unreadable");
+    rig.b.read_mounts = [](const std::string&) { // a table with no mount that holds the root: no plan
+        Mounts elsewhere;
+        elsewhere.add("/other", "ext4", "8:9");
+        return std::optional<yuzu::shared::MountTable>(elsewhere.table());
+    };
+    resumed("mount_table_unreadable");
+}
+
+TEST_CASE("file_search driver: a drop in a later slice is carried after an earlier gap, and never lowered",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    const auto add = [&rig](int i) {
+        const std::string mp = "/r/u" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    };
+    for (int i = 0; i < 63; ++i)
+        add(i);
+    rig.fs.dirs.erase("/r/u00"); // a gap in the first slices
+    const std::string within_cap = rig.mounts.text;
+    for (int i = 63; i < 66; ++i)
+        add(i);
+    const std::string three_over = rig.mounts.text;
+    add(66);
+    const std::string four_over = rig.mounts.text;
+    rig.mounts.text = within_cap;
+    // nothing is dropped, then three volumes, then four, then none again: the count only grows
+    const Run run = search(rig, kCtl, "/r", "files", [&](std::size_t slice) {
+        rig.mounts.text = slice < 3 ? within_cap : slice < 5 ? three_over : slice == 5 ? four_over : within_cap;
+    });
+    REQUIRE(run.slices.size() == 64);
+    CHECK(count_rows(Run{{run.slices[1]}}, "volumes_dropped|") == 0);
+    CHECK(count_rows(Run{{run.slices[3]}}, "volumes_dropped|3") == 1);
+    CHECK(count_rows(Run{{run.slices[5]}}, "volumes_dropped|4") == 1);
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|4") == 1);
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
@@ -4474,6 +4566,16 @@ TEST_CASE("file_search driver: the failed-slice and given-up log lines name the 
     CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=walk");
     r.source = UnitSource::ntfs_enum;
     CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=ntfs_enum");
+    // a plan past its step budget answers the token of an unread table, and the log tells the two apart
+    SliceResult cut;
+    cut.status = Status::failed;
+    cut.reason = "mount_table_unreadable";
+    cut.query = "0a1b2c3d";
+    CHECK(failed_slice_log_text("search", cut) ==
+          "files: search 0a1b2c3d slice failed: mount_table_unreadable, source=none");
+    cut.plan_budget_cut = true;
+    CHECK(failed_slice_log_text("search", cut) == "files: search 0a1b2c3d slice failed: mount_table_unreadable (the "
+                                                  "volume plan passed its overlay step budget), source=none");
     r.status = Status::ok;
     r.read_given_up = true;
     CHECK(failed_slice_log_text("search", r).empty());
@@ -4560,6 +4662,61 @@ TEST_CASE("file_search driver: a multi-name file the byte budget cuts is counted
     CHECK(found(run) == want);                       // each name once, none missed
     CHECK(count_rows(run, "gap|") == 0);
     CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a name the byte budget leaves out does not count against its folder",
+          "[file_search][file_search_driver][ntfs]") {
+    std::string deep;
+    for (int i = 0; i < 13; ++i)
+        deep += "/" + std::string(205, '%');
+    const auto name = [&](int i, std::size_t pad) {
+        return deep + "/yuzu-fs-control-" + std::to_string(1000 + i) + std::string(pad, 'x') + ".bin";
+    };
+    // The bytes of each of the first two names' rows, with `pad` more characters in every name.
+    const auto sizes = [&](std::size_t pad) {
+        NtfsRig n;
+        n.record(0, 100, 20, name(0, pad));
+        n.link(20, name(1, pad));
+        const Run run = search(n.rig, kCtl, "/C:");
+        const Strs match = rows_of_kind(run, "match|");
+        const Strs extents = rows_of_kind(run, "extents|");
+        REQUIRE(match.size() == 2);
+        REQUIRE(extents.size() == 2);
+        return std::pair{match[0].size() + extents[0].size() + 2, match[1].size() + extents[1].size() + 2};
+    };
+    // A size at which one file's names fill a slice's match budget one short of the folder's cap.
+    const auto [first, linked] = sizes(0);
+    const std::size_t each = (kMatchRowBudget + linked - first) / (kMaxMatchesPerDirectory - 1);
+    REQUIRE(each >= linked);
+    const std::size_t pad = each - linked;
+    NtfsRig n;
+    n.record(0, 100, 20, name(0, pad));
+    for (int i = 1; i <= static_cast<int>(kMaxMatchesPerDirectory); ++i)
+        n.link(20, name(i, pad));
+    n.record(0, 100, 21, name(900, pad));
+    const Run run = search(n.rig, kCtl, "/C:");
+    REQUIRE(run.slices.size() == 2);
+    CHECK(found(Run{{run.slices[0]}}).size() == kMaxMatchesPerDirectory - 1);
+    CHECK(found(Run{{run.slices[1]}}) == Strs{"/C:" + name(900, pad)});
+    for (const std::string& gap : rows_of_kind(run, "gap|"))
+        CHECK_FALSE(gap.ends_with("|match_cap"));
+}
+
+TEST_CASE("file_search driver: matches past the depth limit on the file records give one depth gap at the boundary",
+          "[file_search][file_search_driver][ntfs][depth]") {
+    std::string boundary; // the first folder no walk enters
+    for (std::size_t level = 0; level <= fsr::kMaxPositionDepth; ++level)
+        boundary += "/d";
+    NtfsRig n;
+    SECTION("a match more than one level past it") { n.record(0, 100, 20, boundary + "/e/f/yuzu-fs-control-1.bin"); }
+    SECTION("two matches under it") {
+        n.record(0, 100, 20, boundary + "/e/yuzu-fs-control-1.bin");
+        n.record(0, 100, 21, boundary + "/g/h/yuzu-fs-control-2.bin");
+    }
+    const Run run = search(n.rig, kCtl, "/C:");
+    CHECK(found(run).empty());
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/C:" + boundary + "|depth"});
+    CHECK_FALSE(complete(run));
 }
 
 TEST_CASE("file_search driver: a cursor is bound to its source, and stands when the choice comes back",

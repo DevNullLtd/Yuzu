@@ -78,6 +78,7 @@ struct GapCoverage {
     case GapCause::hash_too_large:
     case GapCause::hash_timed_out:
     case GapCause::hash_busy:
+    case GapCause::slice_cut:
         return {CoverageKind::failed, to_token(cause)};
     }
     return {CoverageKind::failed, "unknown"};

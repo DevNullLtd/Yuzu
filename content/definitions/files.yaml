@@ -118,7 +118,7 @@ spec:
         type: string
         displayName: Search Root
         description: >
-          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search. On Linux
+          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search, counting the volumes searched and the mounts refused together. On Linux
           and macOS a root of / is the whole filesystem and * plans exactly as /. A
           trailing slash is ignored; empty, . and .. components, a doubled slash and a NUL
           byte are refused. On Windows the root is a drive path (C:\Users or C:/Users), a
@@ -255,12 +255,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
+        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped: how many gaps were left out of the answer; the first gap of each cause is never left out for the number of gaps. volumes_dropped: how many searched volumes and refused mounts past the 64 of a plan were left out, the most any slice counted. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by a search; package_files writes network_mount). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as ntfs_read_failed (a read of a volume''s NTFS file records failed: the search ended) or device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
+        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable, slice_cut, network_mount; a search writes network_mount only on macOS, for a directory spelled as a share otherwise than the mount table lists it, package_files for a listed path on a network mount; private_namespace is reserved and a search never writes it). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as ntfs_read_failed (a read of a volume''s NTFS file records failed: the search ended) or device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
         example: file
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -395,7 +395,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'package: the package name asked for. match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; a path reached through the merged-usr alias is the path under /usr. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the listed path that was not checked, escaped like a path. gaps_dropped: how many gaps were left out of the answer. files: checked=<n>, the listed paths this answer checked. coverage: complete or partial. search: ok, invalid, busy or failed.'
+        description: 'package: the package name asked for. match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; a path reached through the merged-usr alias is the path under /usr. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the listed path that was not checked, escaped like a path. gaps_dropped: how many gaps were left out of the answer; the first gap of each cause is never left out for the number of gaps. files: checked=<n>, the listed paths this answer checked. coverage: complete or partial. search: ok, invalid, busy or failed.'
         example: /usr/bin/ssh
         platforms: [windows, linux, darwin]
       - name: field_2
@@ -1301,7 +1301,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match: file. extents: the extents state. volume: the filesystem type. gap: the cause (the causes of search, and hash_unreadable, hash_too_large, hash_timed_out, hash_busy and reserved; a hash_busy file was not read because another read was still outstanding). coverage: slices=<n>. search: the reason, a closed token (bad_sha256 among them).'
+        description: 'match: file. extents: the extents state. volume: the filesystem type. gap: the cause (the causes of search, slice_cut among them, and hash_unreadable, hash_too_large, hash_timed_out, hash_busy and reserved; a hash_busy file was not read because another read was still outstanding). coverage: slices=<n>. search: the reason, a closed token (bad_sha256 among them).'
         example: file
         platforms: [windows, linux, darwin]
       - name: field_3

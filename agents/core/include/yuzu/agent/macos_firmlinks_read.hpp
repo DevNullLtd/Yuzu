@@ -27,8 +27,9 @@
  * ---------------------------------
  * Nothing is read unless the longest mount point at or above the list's path is `/` (a list that lies on another
  * mount is never opened). Mount paths compare in macos_mount_fold. Then: one no-follow bounded read of /usr/share/firmlinks, parse_firmlinks, the pairs
- * probeable_firmlinks keeps (a side on any other mount than `/` and the Data volume is never looked up), and one
- * open of both sides of each kept pair, with no link followed at any hop, whose device and inode must be equal (verified_firmlinks). The answer is
+ * probeable_firmlinks keeps (a side on or under a mount of `pair_mounts` other than `/` and the Data volume is never
+ * looked up; the planner leaves a local mount of a searchable type out of that list), and one open of both sides of
+ * each kept pair, with no link followed at any hop, whose device and inode must be equal (verified_firmlinks). The answer is
  * the status plus the verified pairs, and `verified` is set ONLY for a Completed read of a list that parsed: a list
  * that was not read, not parsed or not looked up is never an empty verified list. No status but Completed keeps
  * anything. Non-macOS builds answer Completed with no list.
@@ -61,14 +62,19 @@ struct FirmlinksRead {
 };
 
 /// Reads the verified firmlinks in ONE bounded call. `mount_points` are the mount points of the host as the caller
-/// read them, with both spellings of every share (file_search::firmlink_probe_mounts); the worker copies them. Out-of-line (agent-core only). No default arguments (see keychain_read.hpp).
+/// read them, with both spellings of every share; the list guard judges them all. `pair_mounts` are those the pair
+/// filter drops a side by (file_search::firmlink_probe_mounts builds both); the worker copies them. Out-of-line
+/// (agent-core only). No default arguments (see keychain_read.hpp).
 YUZU_EXPORT FirmlinksRead read_macos_firmlinks(const std::vector<std::string>& mount_points,
+                                               const std::vector<std::string>& pair_mounts,
                                                std::chrono::milliseconds deadline);
 
 /// Test seam: same driver and a slot of its own, an injected reader of the whole OS side: it receives the worker's
-/// copy of `mount_points` and answers the verified pairs or none.
+/// copies of `mount_points` and `pair_mounts` and answers the verified pairs or none.
 YUZU_EXPORT FirmlinksRead read_macos_firmlinks_for_test(
-    const std::vector<std::string>& mount_points, std::chrono::milliseconds deadline,
-    const std::function<std::optional<std::vector<yuzu::shared::Firmlink>>(const std::vector<std::string>&)>& reader);
+    const std::vector<std::string>& mount_points, const std::vector<std::string>& pair_mounts,
+    std::chrono::milliseconds deadline,
+    const std::function<std::optional<std::vector<yuzu::shared::Firmlink>>(const std::vector<std::string>&,
+                                                                           const std::vector<std::string>&)>& reader);
 
 } // namespace yuzu::agent

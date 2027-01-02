@@ -6,16 +6,18 @@
  * never enter) is agents/shared/file_search_volume_plan.hpp; this header re-exports its names so the plugin
  * spells them as it always has.
  *
- * THE FSV1 CURSOR wraps the unchanged fs1 cursor:  fsv1.<volume index>.<units hash>.<refused hash>.<fs1>.<mac>
+ * THE FSV1 CURSOR wraps the unchanged fs1 cursor:  fsv1.<volume index>.<units hash>.<refused hash>.<dropped>.<fs1>.<mac>
  * The units hash covers the trees of the walk units, in search order: each tree's mount point, label, root and
  * fstype, the source of a tree that is not walked, and the verified firmlink prune of a tree that has one (a
  * disk container's further trees are covered like the first); the refused hash covers the refused rows (mount
  * point, reason). A changed units hash ends the search. A changed refused hash does not: refused mounts come
  * and go (overlays, snaps, automounts) and are only re-reported.
+ * <dropped> is the most volumes any slice's plan could not list: they are never searched, so the count
+ * is carried to every later slice and no later plan lowers it.
  * Decoding is strict: every accepted token re-encodes to itself.
  *
- * THE MAC. The verdict is cumulative through the cursor (its prior_gaps, and the units and refused sets it
- * names), so a cursor an agent did not issue must never be believed: a forged last-unit token would read
+ * THE MAC. The verdict is cumulative through the cursor (its prior_gaps and dropped count, and the units
+ * and refused sets it names), so a cursor an agent did not issue must never be believed: a forged last-unit token would read
  * `complete` over volumes never searched. The <mac> is the first 16 bytes (32 lowercase hex digits) of
  * HMAC-SHA-256, under a per-process key the agent draws once (file_search_shell.cpp), over every other
  * byte of the PLAINTEXT token (before the seal below). The inner fs1 token is not authenticated on its
@@ -36,7 +38,7 @@
  * the seal can only refuse a token, never admit one. The seal hides names from a reader without the key;
  * it is not a second authenticator, and it protects nothing once the issuing process's key is known.
  *
- * The mac, the compare and the keystream live in agents/shared/sealed_token.hpp; the fsv1 format is unchanged.
+ * The mac, the compare and the keystream live in agents/shared/sealed_token.hpp.
  */
 #pragma once
 
@@ -52,6 +54,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -89,6 +92,7 @@ struct VolumeCursor {
     std::string units_hash;
     std::string refused_hash;
     fsr::Cursor inner; // the fs1 cursor of that unit's walk
+    std::uint32_t volumes_dropped{0};
     bool operator==(const VolumeCursor&) const = default;
 };
 
@@ -108,6 +112,15 @@ namespace detail {
 
 [[nodiscard]] inline bool is_hash16(std::string_view s) noexcept {
     return is_lower_hex(s, 16);
+}
+
+/// A canonical decimal: digits only, no sign, no leading zero.
+[[nodiscard]] inline std::optional<std::uint32_t> canonical_u32(std::string_view s) noexcept {
+    std::uint32_t v = 0;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || end != s.data() + s.size() || (s.size() > 1 && s[0] == '0'))
+        return std::nullopt;
+    return v;
 }
 
 [[nodiscard]] inline std::string cursor_mac(const CursorKey& key, std::string_view message) {
@@ -137,11 +150,12 @@ inline constexpr std::string_view kCursorSealLabel = "yuzu.file_search.cursor.se
     return std::string(fsr::kCursorPrefix) + yuzu::shared::base64_encode(*body);
 }
 
-/// The token before sealing and without its mac: fsv1.<index>.<units hash>.<refused hash>.<fs1>.
+/// The token before sealing and without its mac: fsv1.<index>.<units hash>.<refused hash>.<dropped>.<fs1>.
 [[nodiscard]] inline std::string plain_token(std::size_t index, std::string_view units_hash,
-                                             std::string_view refused_hash, std::string_view inner) {
+                                             std::string_view refused_hash, std::uint32_t dropped,
+                                             std::string_view inner) {
     return std::string(kVolumeCursorPrefix) + "." + std::to_string(index) + "." + std::string(units_hash) + "." +
-           std::string(refused_hash) + "." + std::string(inner);
+           std::string(refused_hash) + "." + std::to_string(dropped) + "." + std::string(inner);
 }
 
 } // namespace detail
@@ -154,19 +168,21 @@ inline constexpr std::string_view kCursorSealLabel = "yuzu.file_search.cursor.se
     const std::string inner = fsr::encode_cursor(c.inner);
     if (inner.empty())
         return {};
-    const std::string mac = detail::cursor_mac(key, detail::plain_token(c.index, c.units_hash, c.refused_hash, inner));
+    const std::string mac = detail::cursor_mac(key, detail::plain_token(c.index, c.units_hash, c.refused_hash,
+                                                                      c.volumes_dropped, inner));
     const auto sealed = detail::xor_inner_body(key, mac, inner);
     if (!sealed)
         return {};
-    return detail::plain_token(c.index, c.units_hash, c.refused_hash, *sealed) + "." + mac;
+    return detail::plain_token(c.index, c.units_hash, c.refused_hash, c.volumes_dropped, *sealed) + "." + mac;
 }
 
-/// The six fields of a token, strictly: nullopt for any other spelling. The inner token is returned as
+/// The seven fields of a token, strictly: nullopt for any other spelling. The inner token is returned as
 /// text; it is decoded by fsr::decode_cursor, and only after the mac has been checked.
 struct VolumeTokenFields {
     std::size_t index{0};
     std::string units_hash;
     std::string refused_hash;
+    std::uint32_t volumes_dropped{0};
     std::string inner;
     std::string mac;
 };
@@ -175,7 +191,7 @@ struct VolumeTokenFields {
     if (token.size() > fsr::kMaxCursorTokenBytes + 128)
         return std::nullopt;
     std::string_view rest = token;
-    std::string_view f[5];
+    std::string_view f[6];
     for (auto& field : f) {
         const auto dot = rest.find('.');
         if (dot == std::string_view::npos)
@@ -185,17 +201,16 @@ struct VolumeTokenFields {
     }
     if (f[0] != kVolumeCursorPrefix)
         return std::nullopt;
-    // the volume index: canonical decimal, below kMaxVolumes
-    if (f[1].empty() || f[1].size() > 2 || (f[1].size() > 1 && f[1][0] == '0') ||
-        !std::ranges::all_of(f[1], [](char c) { return c >= '0' && c <= '9'; }))
+    // the volume index, below kMaxVolumes, and the dropped count: canonical decimals
+    const auto index = detail::canonical_u32(f[1]);
+    const auto dropped = detail::canonical_u32(f[4]);
+    if (!index || *index >= kMaxVolumes || !dropped || !detail::is_hash16(f[2]) || !detail::is_hash16(f[3]))
         return std::nullopt;
-    const std::size_t index = static_cast<std::size_t>(std::stoul(std::string(f[1])));
-    if (index >= kMaxVolumes || !detail::is_hash16(f[2]) || !detail::is_hash16(f[3]))
+    // the inner token is the sixth field and the mac is what is left, the seventh: 32 hex digits, no dot
+    if (!f[5].starts_with(fsr::kCursorPrefix) || !detail::is_lower_hex(rest, kCursorMacHexBytes))
         return std::nullopt;
-    // the inner token is the fifth field and the mac is what is left, the sixth: 32 hex digits, no dot
-    if (!f[4].starts_with(fsr::kCursorPrefix) || !detail::is_lower_hex(rest, kCursorMacHexBytes))
-        return std::nullopt;
-    return VolumeTokenFields{index, std::string(f[2]), std::string(f[3]), std::string(f[4]), std::string(rest)};
+    return VolumeTokenFields{*index,  std::string(f[2]), std::string(f[3]),
+                             *dropped, std::string(f[5]), std::string(rest)};
 }
 
 /// Decodes a token for the query whose hash is `expected`, issued under `key`. Nothing is opened. The fs1
@@ -211,13 +226,15 @@ struct VolumeTokenFields {
     const auto plain_inner = detail::xor_inner_body(key, fields->mac, fields->inner);
     if (!plain_inner)
         return std::nullopt;
-    const std::string plain = detail::plain_token(fields->index, fields->units_hash, fields->refused_hash, *plain_inner);
+    const std::string plain = detail::plain_token(fields->index, fields->units_hash, fields->refused_hash,
+                                                  fields->volumes_dropped, *plain_inner);
     if (!detail::mac_equal(fields->mac, detail::cursor_mac(key, plain)))
         return std::nullopt;
     auto inner = fsr::decode_cursor(*plain_inner, expected);
     if (!inner)
         return std::nullopt;
-    VolumeCursor c{fields->index, fields->units_hash, fields->refused_hash, std::move(*inner)};
+    VolumeCursor c{fields->index, fields->units_hash, fields->refused_hash, std::move(*inner),
+                   fields->volumes_dropped};
     if (encode_volume_cursor(c, key) != token)
         return std::nullopt;
     return c;
@@ -226,9 +243,9 @@ struct VolumeTokenFields {
 /// True for exactly two transitions, both with the same units hash: a step of the unit's own walk (the
 /// fs1 rule, fsr::strictly_advances) or the move to the next unit (index + 1, a fresh position, sequence
 /// + 1, the same generation and query, prior_gaps not smaller). A changed refused hash is not a change:
-/// refused mounts are only re-reported.
+/// refused mounts are only re-reported. The dropped count never falls.
 [[nodiscard]] inline bool volume_advances(const VolumeCursor& prev, const VolumeCursor& next) noexcept {
-    if (prev.units_hash != next.units_hash)
+    if (prev.units_hash != next.units_hash || next.volumes_dropped < prev.volumes_dropped)
         return false;
     if (next.index == prev.index)
         return fsr::strictly_advances(prev.inner, next.inner);

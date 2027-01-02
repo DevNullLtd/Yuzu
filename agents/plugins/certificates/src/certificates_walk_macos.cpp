@@ -13,10 +13,10 @@
 
 namespace yuzu::certificates_walk {
 
-WalkVolumes read_walk_volumes() {
+WalkVolumes read_walk_volumes(const std::function<bool()>& stop) {
     // getmntinfo_r_np(MNT_NOWAIT) is the kernel's cache, answered without a call into any server (the shared reader).
     // No entry, or more mount points than the reader keeps, is not read; volumes_of_table plans nothing for it.
-    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::macos);
+    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::macos, {}, stop);
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop) {

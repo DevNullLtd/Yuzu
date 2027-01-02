@@ -19,8 +19,8 @@ namespace yuzu::imprint {
 /// read is a plan that is not ok (nothing detached).
 ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel) {
     // A read that did not complete holds no table: a plan that is not ok.
-    return plan_posix(yuzu::agent::read_walk_mounts(std::move(cancel), yuzu::agent::kWalkMountsDeadline).table,
-                      kHostOs);
+    const auto stop = [cancel] { return cancel && cancel->load(); };
+    return plan_posix(yuzu::agent::read_walk_mounts(cancel, yuzu::agent::kWalkMountsDeadline).table, kHostOs, stop);
 }
 
 ScopeGuard make_fs_scope() {

@@ -97,7 +97,7 @@ static_assert(kMaxVersionRowBytes <= kMaxMatchRowBytes, "a version row is never 
 /// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer. The
 /// coverage row, its load columns included (under 80 bytes), and the trailer sit in the 1,024 bytes of slack.
 inline constexpr std::size_t kTailReserveBytes = 4u * 1024 * 1024;
-static_assert(fsr::kMaxGaps * (3 * kMaxGapPathBytes + 64) +
+static_assert((fsr::kMaxGaps + fsr::kGapCauseCount) * (3 * kMaxGapPathBytes + 64) +
                       kMaxVolumes * (3 * kMaxVolumePathBytes + 3 * kMaxFstypeBytes + 128) +
                       fsr::kMaxCursorTokenBytes + 1'024 <=
                   kTailReserveBytes,

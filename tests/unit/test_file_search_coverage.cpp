@@ -177,6 +177,22 @@ TEST_CASE("coverage: add_gap caps at kMaxGaps", "[file_search][coverage]") {
     CHECK(rows.back().rfind("coverage|partial|", 0) == 0);
 }
 
+TEST_CASE("coverage: past the cap the first gap of each cause is still kept", "[file_search][coverage]") {
+    auto e = clean();
+    for (std::size_t i = 0; i < fs::kMaxGaps + 5; ++i)
+        e.add_gap({"/g" + std::to_string(i), fs::GapCause::dir_truncated});
+    e.add_gap({"/first", fs::GapCause::permission_denied});
+    e.add_gap({"/second", fs::GapCause::permission_denied});
+    REQUIRE(e.gaps.size() == fs::kMaxGaps + 1);
+    CHECK(e.gaps.back().path == "/first");
+    CHECK(e.gaps_dropped == 6);
+    // the bound: the cap plus one per cause
+    for (std::size_t c = 0; c < fs::kGapCauseCount; ++c)
+        for (int twice = 0; twice < 2; ++twice)
+            e.add_gap({"/c", static_cast<fs::GapCause>(c)});
+    CHECK(e.gaps.size() == fs::kMaxGaps + fs::kGapCauseCount - 1);
+}
+
 TEST_CASE("coverage: a volume that is complete while naming a reason reads partial", "[file_search][coverage]") {
     fs::CoverageEnvelope e;
     e.volumes.push_back(vol("/", fs::VolumeState::complete, fs::Reason::budget_time)); // contradicts itself
@@ -277,6 +293,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {GapCause::hash_timed_out, "hash_timed_out"},
         {GapCause::hash_busy, "hash_busy"},
         {GapCause::reserved, "reserved"},
+        {GapCause::slice_cut, "slice_cut"},
     };
     std::set<std::string> gaps;
     for (const auto& [c, token] : causes) {

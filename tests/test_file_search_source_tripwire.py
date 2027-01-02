@@ -58,6 +58,8 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
   - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
     any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
     is made where a leg reaches a matched file, once per OS shell;
+  - the OS side of the firmlink read (agents/core/src/macos_firmlinks_read.cpp, loaded for this check only) gives
+    the pair filter `pair_mounts`, never the list of every mount;
   - the reader's thread environment (agents/core/src/binary_version_read.cpp, loaded for this check and never
     for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
     directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
@@ -114,6 +116,10 @@ server stores one row per frame up to a per-agent cap, so `kSliceRowBytes // kOu
 both the store's default and the server setting (rule id `frame-count`). The four numbers are read from their
 source lines as products of integer literals; one that cannot be read that way is named.
 
+PART 6, the planner's stop. `build_plan` keeps a defaulted stop for tests, so every call of it under `agents/` must
+pass a fourth argument (a stop, or the step budget that holds one) (rule id `plan-stop`), and the calls above it that
+hand the stop down are pinned statement by statement (rule id `plan-stop-wiring`).
+
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
@@ -149,9 +155,10 @@ EXTENTS_LINUX = os.path.join(PLUGIN_SRC, "file_search_extents_linux.cpp")
 POSIX_CPP = os.path.join(PLUGIN_SRC, "file_search_posix.cpp")
 CONFINED_WIN = os.path.join("agents", "core", "src", "confined_fs_win.cpp")
 READER_CPP = os.path.join("agents", "core", "src", "binary_version_read.cpp")
+FIRMLINKS_CPP = os.path.join("agents", "core", "src", "macos_firmlinks_read.cpp")
 PLACEHOLDER_VIEW = os.path.join(SHARED, "win_placeholder_view.hpp")
 # Loaded for the required-statement checks only, never scanned for the forbidden spellings.
-PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP})
+PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP, FIRMLINKS_CPP})
 APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
@@ -325,13 +332,17 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "spdlog::info(\"{}\", given_up);",
      "a slice that gave up on a busy or abandoned read says so"),
     ("firmlink-probe-question", POSIX_CPP,
-     "auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!mounts)\n"
-     "return std::nullopt;\nauto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts),",
+     "const auto probe = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!probe)\n"
+     "return std::nullopt;\nauto answer =\nyuzu::agent::read_macos_firmlinks(probe->mounts, probe->pairs,",
      "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
      "answers none"),
+    ("firmlink-pair-filter", FIRMLINKS_CPP, "yuzu::shared::probeable_firmlinks(*pairs, pair_mounts,",
+     "the OS side of the firmlink read drops a pair by the pair list, never by the list of every mount, which "
+     "would drop a pair under a searchable local mount (no test reaches this call: the seam replaces the OS side)"),
     ("walk-environment-check", POSIX_CPP,
-     "const WorkerEnvironment environment;\nif (!environment.ok())\n"
-     "throw std::runtime_error(\"files: the worker read environment did not take\");\nbody();",
+     "const WorkerEnvironment environment;\nif (!environment.ok()) {\n"
+     "spdlog::warn(\"files: the worker read environment did not take\");\n"
+     "throw std::runtime_error(\"files: the worker read environment did not take\");\n}\nbody();",
      "the walk does not run on a worker whose capability drop or dataless policy did not take"),
     # What ok() answers from: the pin above holds the refusal, these two hold what it reads.
     ("walk-cap-read-back", POSIX_CPP,
@@ -348,9 +359,10 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
     ("win-named-root-stop", "depth_limited);\n}, stop);", "depth_limited);\n}, [] { return false; });"),
     ("log-slice-source", "spdlog::warn(\"{}\", failed);",
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
-    ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
-     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
-    ("walk-environment-check", "if (!environment.ok())\nthrow", "body();\nif (!environment.ok())\nthrow"),
+    ("firmlink-probe-question", "read_macos_firmlinks(probe->mounts, probe->pairs,",
+     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table).mounts, probe->pairs,"),
+    ("firmlink-pair-filter", "probeable_firmlinks(*pairs, pair_mounts,", "probeable_firmlinks(*pairs, mount_points,"),
+    ("walk-environment-check", "if (!environment.ok()) {", "body();\nif (!environment.ok()) {"),
     ("walk-cap-read-back",
      "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
      "cap_dropped_ = true;"),
@@ -660,6 +672,67 @@ def frame_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     frames = value["kSliceRowBytes"] // value["kOutputFlushThreshold"] + 1
     return [("frame-count", f"one slice is {frames} frames, over {cap} = {value[cap]}{FRAME_HINT}")
             for cap in ("kDefaultResponseMaxRowsPerAgent", "response_max_rows_per_agent") if frames > value[cap]]
+
+
+# ---- part 6 ----
+
+PLANNER_HPP = os.path.join(SHARED, "file_search_volume_plan.hpp")
+PLAN_CALL = re.compile(_ID + r"build_plan\(")
+_CERT_SRC = os.path.join("agents", "plugins", "certificates", "src")
+_IMPRINT_SRC = os.path.join("agents", "plugins", "imprint", "src")
+# (file, the statement, canonicalised like the text it is looked for in): the calls that hand a stop to the planner.
+STOP_WIRING = (
+    (os.path.join(_CERT_SRC, "certificates_plugin.cpp"), "return cw::read_walk_volumes(stop);"),
+    (os.path.join(_CERT_SRC, "certificates_walk_linux.cpp"), "}, stop);"),
+    (os.path.join(_CERT_SRC, "certificates_walk_macos.cpp"), "fsr::Os::macos, {}, stop);"),
+    (os.path.join(_IMPRINT_SRC, "imprint_fs_posix.cpp"), "kHostOs, stop);"),
+)
+STOP_HINT = (" (this gate pins that every production caller of the volume planner can be stopped: pass the caller's "
+             "stop; see tests/test_file_search_source_tripwire.py part 6)")
+
+
+def load_planner(root: str = REPO_ROOT) -> dict[str, str]:
+    """{path relative to the repo: canonical text} for every source under agents/ that calls the planner or is wired."""
+    wired = {path for path, _ in STOP_WIRING}
+    out: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(os.path.join(root, AGENTS)):
+        for name in files:
+            if not name.endswith(_SRC_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            if rel != PLANNER_HPP and ("build_plan" in raw or rel in wired):
+                out[rel] = canonical(raw)
+    return out
+
+
+def _arguments(text: str, start: int) -> int:
+    """The number of top-level arguments of the call whose `(` ends at `start`."""
+    depth, commas = 0, 0
+    for i in range(start, len(text)):
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return commas + 1 if text[start:i].strip() else 0
+            depth -= 1
+        elif c == "," and depth == 0:
+            commas += 1
+    return 0
+
+
+def planner_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """Every violated part-6 rule as (id, message); empty when the gate holds."""
+    found = [("plan-stop", f"{path} calls build_plan with no stop{STOP_HINT}")
+             for path, text in sorted(texts.items())
+             for m in PLAN_CALL.finditer(text) if _arguments(text, m.end()) < 4]
+    for path, snippet in STOP_WIRING:
+        if texts.get(path, "").count(canonical(snippet).strip()) != 1:
+            found.append(("plan-stop-wiring", f"{path} must hold `{snippet}` exactly once{STOP_HINT}"))
+    return found
 
 
 def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str],
@@ -1190,6 +1263,21 @@ def selftest() -> int:
         "if (caller.continuation_binding == b) {}")})),
            "binding-wiring: a comparison must not count as an assignment")
 
+    # Part 6: a production call with no stop, and a wiring statement removed, are each named.
+    planner = load_planner()
+    expect(planner_problems(planner) == [], "plan-stop: the real tree must pass")
+    expect(sum(len(PLAN_CALL.findall(t)) for t in planner.values()) >= 4, "plan-stop: the callers are gone (stale gate)")
+    for call in ('auto p = build_plan(t, "/", os);', "auto p = fsr::build_plan(*table, root(a, b), os);"):
+        expect("plan-stop" in {r for r, _ in planner_problems(dict(planner, **{second: canonical(call)}))},
+               f"plan-stop: `{call}` was NOT detected")
+    for call in ('auto p = build_plan(t, "/", os, stop);', "auto v = iptables_build_plan(a, b);"):
+        expect(planner_problems(dict(planner, **{second: canonical(call)})) == [],
+               f"plan-stop: `{call}` must pass")
+    for path, snippet in STOP_WIRING:
+        gone = planner.get(path, "").replace(canonical(snippet).strip(), "x")
+        expect("plan-stop-wiring" in {r for r, _ in planner_problems(dict(planner, **{path: gone}))},
+               f"plan-stop-wiring: removing `{snippet}` from {path} was NOT detected")
+
     frames = load_frames()
     expect(frame_problems(frames) == [], "frame-count: the real tree must pass")
     for name, (path, pattern) in FRAME_SIZES.items():
@@ -1210,7 +1298,8 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
+    found = (problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
+             + planner_problems(load_planner()))
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

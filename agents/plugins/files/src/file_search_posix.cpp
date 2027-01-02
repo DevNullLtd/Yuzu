@@ -44,6 +44,8 @@
 #include <macos_name_fold.hpp>
 #include <posix_secure_read.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -106,10 +108,11 @@ namespace {
 /// leave it absent, and the plan then reads the Data volume as firmlinks_only.
 [[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
 verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
-    auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);
-    if (!mounts)
+    const auto probe = yuzu::shared::file_search::firmlink_probe_for(root, table);
+    if (!probe)
         return std::nullopt;
-    auto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts), yuzu::agent::kFirmlinksReadDeadline);
+    auto answer =
+        yuzu::agent::read_macos_firmlinks(probe->mounts, probe->pairs, yuzu::agent::kFirmlinksReadDeadline);
     if (answer.status != yuzu::agent::BoundedStatus::Completed)
         return std::nullopt;
     return std::move(answer.verified);
@@ -163,7 +166,8 @@ UnitLeg os_make_leg(const Unit& unit) {
     fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled);
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks), {}, unit.network, unit.respelled,
+                                               unit.answered);
 
     UnitLeg out;
     out.ops = std::move(leg.ops);
@@ -417,8 +421,10 @@ void set_worker_environment_failure_for_test(bool fail) {
 
 void os_in_worker_environment(const std::function<void()>& body) {
     const WorkerEnvironment environment;
-    if (!environment.ok())
+    if (!environment.ok()) { // the worker's catch drops the message, so it is logged here
+        spdlog::warn("files: the worker read environment did not take");
         throw std::runtime_error("files: the worker read environment did not take");
+    }
     body();
 }
 

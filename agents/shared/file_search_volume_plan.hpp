@@ -79,17 +79,23 @@
  * that volume through its firmlinks, so no walk of any root is planned.
  *
  * PRUNING. A unit's prune set is its network spellings and every in-scope mount point strictly BELOW its walk root,
- * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
+ * refused and dropped mounts included, never an ancestor. The walk never enters them and reports nothing for them: the
  * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
  * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
- * directory name is not a match candidate. The exception is a path in Unit::respelled: the walk never enters it and
- * names it as a gap where its directory is listed (a root typed in another case; a macOS Data tree with no verified
- * firmlinks).
+ * directory name is not a match candidate. The exception is a path in Unit::respelled, a spelling the table does not
+ * list: walk_root's spelling of a mount under a root typed in another case, a share's other spelling that the share's
+ * own row does not stand for, and, on a Data tree with no verified firmlink, the Data spelling of a refused local
+ * mount. A walk given the list names such a path as a gap where its directory is listed (network_mount for a share's
+ * spelling on macOS, else other_device) and adds no row. Unit::answered holds the re-spellings of a typed root that
+ * stand for a mount the type rules admit: the walk reads the device of such an entry, and leaves it out with no gap
+ * when it is on another device, since that mount's own unit, row or dropped count answers for it. Nothing of any other
+ * respelled entry is read.
  * The Data volume's tree also prunes its verified firmlink directories (DATA VOLUME).
  *
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
  * in volumes_dropped and make the verdict partial. A mount point longer than kMaxVolumePathBytes cannot
- * be a row and is counted the same way. Prune sets are computed before the cap.
+ * be a row and is counted the same way. Prune sets are computed before the cap. The rows refused_with_respelled adds
+ * take the room the cap left, and the rest are counted in the count it returns.
  *
  * CONTAINERS. On macOS the kept mounts whose source parses as one APFS container (parse_apfs_source) are ONE unit:
  * its first tree is the mount containing the root, else the first by mount point, and the container's other mounts
@@ -119,8 +125,8 @@
  * own mount point prunes no firmlink directory: the volume is the containing mount. With verified pairs the Data tree
  * also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
  * SPELLINGS covers every share). A share's other spelling that the share's own row does not stand for (a Data
- * spelling on no verified firmlink, or a share listed outside the root) is a refused row too, since it can be a local
- * directory of its own.
+ * spelling on no verified firmlink, or a share listed outside the root) goes to Unit::respelled, since it can be a
+ * local directory of its own (PRUNING).
  *
  * ALL VOLUMES. The root `*` (kAllVolumesRoot) names every local volume of the host. It is not a path on any
  * OS, so one spelling serves all three. On Linux and macOS it plans exactly as root `/`, which already
@@ -148,6 +154,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -288,6 +295,10 @@ struct Unit {
     /// otherwise, or, on a macOS Data tree with no verified firmlink, the Data spelling of a refused local mount. Either
     /// can be a local directory of its own, so a walk reports it as a gap.
     std::vector<std::string> respelled;
+    /// The `respelled` entries that are walk_root's spelling of a mount the type rules admit (a unit, its twin, or a
+    /// unit the cap drops): that mount is searched or counted under its own name, so a walk may leave such an entry out
+    /// when it is on another device. No other entry is read.
+    std::vector<std::string> answered;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
     std::vector<std::string> firmlink_prune;
@@ -352,6 +363,29 @@ struct VolumePlan {
 /// The trees of a plan in search order (see trees(units)).
 [[nodiscard]] inline std::vector<const Unit*> trees(const VolumePlan& plan) {
     return trees(plan.units);
+}
+
+/// Refused rows, and how many volumes and rows are left out of them.
+struct RefusedRows {
+    std::vector<Refused> rows;
+    std::size_t volumes_dropped{0};
+};
+
+/// The refused rows of a plan of "/" for a caller whose walk takes no Unit::respelled list: the plan's own, then a
+/// network_mount row per re-spelled entry while trees plus rows are below kMaxVolumes; each entry past that is counted
+/// on top of the plan's volumes_dropped. A plan of "/" with no firmlink list re-spells one thing, a share's other
+/// spelling that the share's own row does not stand for.
+[[nodiscard]] inline RefusedRows refused_with_respelled(const VolumePlan& plan) {
+    RefusedRows out{plan.refused, plan.volumes_dropped};
+    const std::size_t planned = tree_count(plan.units);
+    for (const Unit* tree : trees(plan))
+        for (const std::string& path : tree->respelled) {
+            if (planned + out.rows.size() < kMaxVolumes)
+                out.rows.push_back({path, {}, Reason::network_mount});
+            else
+                ++out.volumes_dropped;
+        }
+    return out;
 }
 
 /// The fstype column of a refused row whose volume the kernel marks removable (a Windows removable drive reads the same).
@@ -420,6 +454,15 @@ inline void group_by_container(std::vector<Unit>& units) {
         buf += p;
     }
     return yuzu::shared::sha256_hex(buf).substr(0, 16);
+}
+
+/// Sorts the refused rows and keeps one per mount point and reason: two shares at one point are one row, a second
+/// reason there is its own.
+inline void one_row_per_point_and_reason(std::vector<Refused>& refused) {
+    const auto point_and_reason = [](const Refused& r) { return std::tie(r.mount_point, r.reason); };
+    std::ranges::sort(refused, {}, point_and_reason);
+    const auto repeated = std::ranges::unique(refused, {}, point_and_reason);
+    refused.erase(repeated.begin(), repeated.end());
 }
 
 } // namespace detail
@@ -566,14 +609,29 @@ struct NetworkSpelling {
     return out;
 }
 
-/// The mount paths the macOS firmlink read is given: every listed mount point and both spellings of every share, so
-/// neither its list guard nor its pair filter looks up a directory on a share.
-[[nodiscard]] inline std::vector<std::string> firmlink_probe_mounts(const yuzu::shared::MountTable& table) {
-    std::vector<std::string> out;
-    for (const auto& e : table.entries)
-        out.push_back(e.mount_point);
-    for (NetworkSpelling& n : network_spellings(table, Os::macos))
-        out.push_back(std::move(n.path));
+/// The mount paths the macOS firmlink read is given. Both lists hold both spellings of every share, so neither its
+/// list guard nor its pair filter looks up a directory on a share.
+struct FirmlinkProbe {
+    std::vector<std::string> mounts; ///< every listed mount point: the list guard
+    /// The pair filter's: without the mounts of a searchable local type other than `/` and the Data volume. A pair
+    /// under one is looked up, and verifies where the mount shows at both of its sides, which the Data tree then
+    /// leaves to the mount's own tree.
+    std::vector<std::string> pairs;
+    bool operator==(const FirmlinkProbe&) const = default;
+};
+[[nodiscard]] inline FirmlinkProbe firmlink_probe_mounts(const yuzu::shared::MountTable& table) {
+    const std::string data = detail::plan_spelling(Os::macos, detail::kMacosDataVolume);
+    FirmlinkProbe out;
+    for (const auto& e : table.entries) {
+        out.mounts.push_back(e.mount_point);
+        const std::string at = detail::plan_spelling(Os::macos, e.mount_point);
+        if (at == "/" || at == data || !yuzu::shared::is_searchable_local_fstype(e.fstype))
+            out.pairs.push_back(e.mount_point);
+    }
+    for (NetworkSpelling& n : network_spellings(table, Os::macos)) {
+        out.mounts.push_back(n.path);
+        out.pairs.push_back(std::move(n.path));
+    }
     return out;
 }
 
@@ -581,7 +639,7 @@ struct NetworkSpelling {
 /// not read the list (plan_reads_firmlinks), the table lists no Data volume, or an entry at `/` or at the Data volume's
 /// mount point is not of a searchable local type. The pair filter judges a side by which mount point holds it, not by
 /// that mount's type, so a share at either point would be looked up.
-[[nodiscard]] inline std::optional<std::vector<std::string>>
+[[nodiscard]] inline std::optional<FirmlinkProbe>
 firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table) {
     if (!plan_reads_firmlinks(root))
         return std::nullopt;
@@ -602,7 +660,8 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
 
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot. `budget` is what the plan may spend judging its overlays, and its stop flag is asked at every
-/// charge and once per mount point; a cut budget answers an invalid plan, never one with an overlay left unjudged.
+/// charge, once per mount point and once per unit; a cut budget answers an invalid plan, never one with an overlay left
+/// unjudged.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os,
                                            yuzu::shared::OverlayJudgeBudget& budget) {
     using yuzu::shared::MountEntry;
@@ -736,23 +795,38 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                !yuzu::shared::is_searchable_local_fstype(m.fstype) && !in(listed, "/System/Volumes");
     };
 
-    // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
-    // root-relative path: refused when named as listed, so refused here too. The firmlink list is not consulted: a
-    // pair on or under a mount is never verified, so the list cannot show that the two spellings are two directories.
-    // Of nested such volumes the innermost answers.
-    const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
+    // The innermost mount of a type no search enters, below `outer` byte for byte, that holds `walk_root` when its
+    // mount point is spelled under `base`. Of two of one length, the one spelled as the root is, then byte order.
+    const auto innermost_refused = [&](std::string_view walk_root, std::string_view base,
+                                       std::string_view outer) -> const MountEntry* {
         const MountEntry* inner = nullptr;
-        std::size_t inner_size = 0;
-        if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
-            for (const auto& m : table.entries) {
-                const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
-                if (refused_local(m, listed) && fold(listed).size() > inner_size &&
-                    in(walk_root, std::string{detail::kMacosDataVolume} + listed)) {
-                    inner = &m;
-                    inner_size = fold(listed).size();
-                }
+        std::pair<std::size_t, bool> best{}; // folded length, spelled as the root is
+        std::string inner_at;
+        for (const auto& m : table.entries) {
+            const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
+            const std::string at = std::string{base} + listed;
+            if (!refused_local(m, listed) || listed.size() <= outer.size() || !under(listed, outer) || !in(walk_root, at))
+                continue;
+            const std::pair key{fold(listed).size(), under(walk_root, at)};
+            if (inner == nullptr || key > best || (key == best && listed < inner_at)) {
+                inner = &m;
+                best = key;
+                inner_at = listed;
             }
+        }
         return inner;
+    };
+    // The mount of a type no search enters that holds the root though the containing mount `at` was chosen:
+    // - a root spelled through the Data volume can lie on one listed under its root-relative path: refused when
+    //   named as listed, so refused here too. The firmlink list is not consulted: a pair on or under a mount is
+    //   never verified, so the list cannot show that the two spellings are two directories;
+    // - a mount inside the containing one that only the case-twin rule keeps from holding the root: on a volume
+    //   that ignores case the root is on it.
+    const auto refused_holding = [&](std::string_view at) -> const MountEntry* {
+        if (os == Os::macos && in(root, detail::kMacosDataVolume))
+            if (const MountEntry* m = innermost_refused(root, detail::kMacosDataVolume, "/"))
+                return m;
+        return innermost_refused(root, {}, at);
     };
 
     std::vector<const MountEntry*> candidates; // searchable so far
@@ -798,7 +872,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e, is_containing ? std::string_view{root} : std::string_view{mp}))
             refuse(Reason::behind_network_mount);
-        else if (const MountEntry* other = is_containing ? refused_under_data(root) : nullptr; other != nullptr)
+        else if (const MountEntry* other = is_containing ? refused_holding(mp) : nullptr; other != nullptr)
             refused.push_back({std::string{yuzu::shared::detail::without_trailing_separators(other->mount_point)},
                                other->fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
         else
@@ -832,6 +906,8 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         return a->mount_point < b->mount_point;
     });
     for (const auto* e : kept) {
+        if (!budget.take(0)) // one stop poll per unit: each scans every mount point and network spelling
+            return VolumePlan{};
         Unit u;
         u.mount_point = e->mount_point;
         u.fstype = e->fstype;
@@ -851,9 +927,9 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
             u.prune.push_back(n.path);
             u.network.push_back(n.path);
             // The other spelling can be a local directory of its own (a share at /mnt/x and the Data volume's mnt/x),
-            // so the tree that skips it says so (a Data spelling is in the Data volume's tree alone), unless the share's
-            // own row already stands for both: always for a root-relative spelling, for a Data one only through a
-            // verified firmlink.
+            // so the walk names it as a gap where it lists it (a Data spelling is in the Data volume's tree alone), and
+            // a spelling that names nothing leaves no row. Not where the share's own row already stands for both: always
+            // for a root-relative spelling, for a Data one only through a verified firmlink.
             const std::string listed{yuzu::shared::detail::without_trailing_separators(n.mount->mount_point)};
             if (!n.alias || (in(listed, "/System/Volumes") && !in(listed, detail::kMacosDataVolume)) ||
                 (in(n.path, detail::kMacosDataVolume) && !in(u.walk_root, detail::kMacosDataVolume)) ||
@@ -863,7 +939,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 (by_point.contains(listed) &&
                  (!in(n.path, detail::kMacosDataVolume) || on_firmlink(listed))))
                 continue;
-            refused.push_back({n.path, n.mount->fstype.substr(0, kMaxFstypeBytes), Reason::network_mount});
+            u.respelled.push_back(e == containing ? detail::respelled_below(n.path, u.walk_root) : n.path);
         }
         const bool data_unit = os == Os::macos && fold(e->mount_point) == fold(detail::kMacosDataVolume);
         if (data_unit && root == "/" && has_verified_firmlinks) {
@@ -898,8 +974,13 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (e == containing)
             for (std::string& pruned : u.prune) {
                 std::string walked = detail::respelled_below(pruned, u.walk_root);
-                if (walked != pruned)
+                if (walked != pruned) {
                     u.respelled.push_back(walked);
+                    if (std::ranges::any_of(candidates, [&](const MountEntry* admitted) {
+                            return yuzu::shared::detail::without_trailing_separators(admitted->mount_point) == pruned;
+                        }))
+                        u.answered.push_back(walked);
+                }
                 pruned = std::move(walked);
             }
         // With no verified pair, which directories the firmlinks join is not known: the Data tree leaves out the Data
@@ -916,16 +997,14 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 u.prune.push_back(walked);
                 u.respelled.push_back(walked);
             }
-        for (auto* list : {&u.prune, &u.network, &u.respelled}) {
+        for (auto* list : {&u.prune, &u.network, &u.respelled, &u.answered}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);
             list->erase(twice.begin(), twice.end());
         }
         plan.units.push_back(std::move(u));
     }
-    std::ranges::sort(refused, {}, &Refused::mount_point);
-    const auto repeated = std::ranges::unique(refused, {}, &Refused::mount_point); // two shares at one point
-    refused.erase(repeated.begin(), repeated.end());
+    detail::one_row_per_point_and_reason(refused);
 
     // The cap: units first, then refused rows; whatever does not fit is counted.
     if (plan.units.size() > kMaxVolumes) {

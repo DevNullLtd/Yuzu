@@ -106,6 +106,33 @@ TEST_CASE("imprint volumes: a macOS table keeps the system volume, refuses its d
           Strs{"/System/Volumes/Data", "/System/Volumes/Update/mnt1", "/dev"});
 }
 
+TEST_CASE("imprint volumes: a share spelling the plan gives no row of its own is still refused", "[imprint][volumes]") {
+    // A local volume listed under the Data volume, and a share listed root-relative inside it.
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/Data/mnt", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/mnt/x", "nfs4", "0:9", "/", "server:/x");
+    const ImprintPlan p = plan_posix(m.table(), Os::macos);
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/", "/System/Volumes/Data/mnt"});
+    CHECK(reason_of(p, "/System/Volumes/Data/mnt/x") == "network_mount");
+}
+
+TEST_CASE("imprint volumes: re-spelled share refusals past the volume cap leave the plan partial",
+          "[imprint][volumes]") {
+    // 40 shares, each with its own refusal and a re-spelled entry in the volume under the Data volume.
+    Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add("/System/Volumes/Data/mnt", "apfs", "9:9", "/", "/dev/disk9s1");
+    for (int i = 0; i < 40; ++i)
+        m.add("/mnt/x" + std::to_string(i), "nfs4", "0:" + std::to_string(100 + i), "/", "server:/x");
+    const ImprintPlan p = plan_posix(m.table(), Os::macos);
+    REQUIRE(p.ok);
+    CHECK(p.units.size() + p.refusals.size() == yuzu::shared::file_search::kMaxVolumes);
+    CHECK(p.partial);
+    CHECK_FALSE(p.inventory_complete);
+}
+
 TEST_CASE("imprint volumes: a removable macOS volume is indexed", "[imprint][volumes]") {
     Mounts m;
     m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/Volumes/card", "apfs", "1:3", "/", "/dev/disk5s1");
@@ -216,6 +243,25 @@ TEST_CASE("imprint volumes: a failed read, or a table that does not describe the
     CHECK_FALSE(p.inventory_complete);
     CHECK(p.units.empty());
     CHECK(p.refusals.empty());
+}
+
+TEST_CASE("imprint volumes: a planning the stop ended, or one past the step bound, is not a plan",
+          "[imprint][volumes]") {
+    Mounts m;
+    m.add("/", "overlay", "0:50").add("/home", "ext4", "8:2");
+    auto table = m.table();
+    table.entries[0].super_options = "rw,lowerdir=/l,upperdir=/u,workdir=/w";
+    const ImprintPlan stopped = plan_posix(table, Os::linux_os, [] { return true; });
+    CHECK_FALSE(stopped.ok);
+    CHECK(stopped.units.empty());
+    const ImprintPlan past = plan_posix(table, Os::linux_os, {}, 1);
+    CHECK_FALSE(past.ok);
+    CHECK_FALSE(past.inventory_complete);
+    CHECK(past.units.empty());
+    // the control: the same table on the production bound is a plan
+    const ImprintPlan p = plan_posix(table, Os::linux_os, [] { return false; });
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/", "/home"});
 }
 
 // ---- Windows ----
