@@ -2104,6 +2104,19 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                      return;
                  }
 
+                 // Preserve evidence of an attempted send even if the process exits
+                 // before returning its receipt. Never log the SQL or its parameters.
+                 if (!audit_attempted(req, res, "echo.sql", "command", "", "Echo SQL",
+                                      "<span id=\"result-context\" hx-swap-oob=\"true\""
+                                      " class=\"result-context is-error\" data-reason=\"audit_unavailable\">"
+                                      "Could not save the audit record. No query was sent.</span>"))
+                     return;
+                 if (!perm_fn_(req, res, "Execution", "Execute")) {
+                     audit_or_flag(req, res, "echo.sql", "failure", "command", "",
+                                   "reason=permission_revoked");
+                     return;
+                 }
+
                  std::unordered_map<std::string, std::string> params;
                  params["sql"] = sql;
                  // CDX-R7-02: same confinement as /api/dashboard/execute — narrow
@@ -2129,6 +2142,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  }
 
                  if (sent == 0) {
+                     audit_or_flag(req, res, "echo.sql", "failure", "command", command_id,
+                                   "reason=no_agents_reached");
                      res.set_content("<span id=\"result-context\" hx-swap-oob=\"true\""
                                      " class=\"result-context is-error\">"
                                      "No agents connected.</span>",

@@ -46,6 +46,7 @@
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <algorithm>
 #include <expected>

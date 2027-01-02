@@ -925,7 +925,7 @@
           path.indexOf('/api/dashboard/echo-execute') !== 0) return;
       if (x.status === 403) {
         setContext('Your role may not run instructions. Ask an administrator for the Execution permission.', true);
-      } else if ((x.status === 400 || x.status === 503) && path.indexOf('/api/dashboard/execute') === 0) {
+      } else if (x.status === 400 || x.status === 503) {
         /* The route's refusal reason rides in an OOB span; read its text, never its markup. */
         var msg = '';
         try {
