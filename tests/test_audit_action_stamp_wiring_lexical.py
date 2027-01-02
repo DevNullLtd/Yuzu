@@ -531,7 +531,7 @@ SERVER_MUTATIONS = [
         "notify_exec_tracker(resp.command_id(), agent_id, resp);\n\n        std::string status_str",
     ),
     # a fifth output-storing site appears
-    (r"response_store_->store\(sr\)", "response_store_->store(sr);\nresponse_store_->store(sr)"),
+    (r"response_store_->store\(sr, &output_repaired\)", r"\g<0>;\n\g<0>"),
     # the hook reads the raw store instead of the weak one
     (r"registry_audit_store_\.lock\(\)", "std::shared_ptr<AuditStore>(audit_store_, [](AuditStore*) {})"),
     # the rows are charged without the overflow key: agents past the exact table share ONE allowance
