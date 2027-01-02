@@ -1867,7 +1867,9 @@ static const ToolDef kTools[] = {
     {"create_result_set_from_inventory_query",
      "Create an owner-scoped result set from a SYNCHRONOUS inventory query — evaluates "
      "conditions against every agent's stored inventory server-side; membership is every "
-     "match, optionally narrowed to an owned parent set's CURRENT members. Requires "
+     "match, optionally narrowed to an owned parent set's CURRENT members. Zero matches "
+     "applies only to visible stored inventory within that scope. Check partial and use "
+     "get_result_set_members with the returned ID to inspect the set. Requires "
      "Inventory:Read (a synchronous read against InventoryStore, not a dispatch — same "
      "securable as query_installed_software). Service-scoped API tokens are denied "
      "outright, same as every other result-set tool in this family (#4980). If any "
@@ -1895,10 +1897,14 @@ static const ToolDef kTools[] = {
      "parent's agents_failed and agents_unanswered. A device whose version_gte or version_lte "
      "value cannot be compared, and that no condition matched, is not judged a non-match: it "
      "also counts in agents_unanswered (with a `parent_id`, only members of the parent), so the "
-     "set is partial and a NOT scope over it is refused. REST v1 twin: "
+     "set is partial and a NOT scope over it is refused. A failed collation check or a difference "
+     "between indexed and bytewise parent membership returns "
+     "RESULT_SET_ORDERING_UNAVAILABLE (check index maintenance, no retry hint); a failed catalog, page or verification read "
+     "returns RESULT_SET_STORE_UNAVAILABLE (5000 ms), except catalog permission denial "
+     "(RESULT_SET_CATALOG_PERMISSION_DENIED, no retry hint). REST v1 twin: "
      "POST /api/v1/result-sets/from-inventory-query."
      " Approval-gated at the supervised tier: the first call returns approval_required (-32006) with an approval_id and changes nothing; once an administrator approves it, repeat the identical call with that approval_id.",
-     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"name":{"type":"string","maxLength":256},"combine":{"type":"string","enum":["all","any"],"default":"all"},"conditions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64},"field":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":["string","integer","boolean"],"maxLength":512,"description":"The handler accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members narrow the candidate set"}},"required":["conditions"]})j",
+     R"j({"type":"object","properties":{"approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"name":{"type":"string","maxLength":256,"description":"Display name of the new result set."},"combine":{"type":"string","enum":["all","any"],"default":"all","description":"Require all conditions or accept any matching condition."},"conditions":{"type":"array","maxItems":500,"description":"Predicates to evaluate against the stored inventory of each visible device.","items":{"type":"object","properties":{"plugin":{"type":"string","maxLength":64,"description":"Inventory plugin that supplied the record."},"field":{"type":"string","maxLength":128,"description":"Field to test in the plugin record."},"op":{"type":"string","maxLength":32,"description":"version_gte and version_lte compare dotted all-digit versions; a value with any other segment matches under neither operator."},"value":{"type":["string","integer","boolean"],"maxLength":512,"description":"The handler accepts a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically) and a boolean for == and != only. Under > >= < <= a string that is a plain decimal number (e.g. \"4\", \"2e-7\") is compared exactly against a stored number or fully numeric string; a stored string that merely starts with a number (a dotted version, \"5 GB\") keeps the legacy leading-number read (use version_gte or version_lte for dotted versions) and any other stored value never matches, whereas a JSON number operand never matches a non-numeric stored string; == and != with a string stay an exact text compare. JSON integers are exact; every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is -32602: send an integer, or send the decimal as a string under > >= < <= (at most 15 significant digits, a magnitude below 2^53, not subnormal, within the range of a double), where == and != stay a text compare; write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as 1e16 (read exactly). Null, an array, an object, or a number/boolean under another op is -32602. maxLength bounds the string form."}}}},"parent_id":{"type":"string","maxLength":64,"description":"Use an owned ID from list_result_sets to narrow candidates to its current members. Inspect them with get_result_set_members."}},"required":["conditions"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(,"excluded_agents":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"Devices left out of the inventory read for being over the per-device record or byte limit, in byte order, only devices the caller may read"},"excluded_agent_count":{"type":"integer","minimum":0,"description":"Exact number of devices left out for that reason"}},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED
      R"j(,"excluded_agents","excluded_agent_count"]})j"},
@@ -10805,6 +10811,19 @@ McpServer::HandlerFn McpServer::build_handler(
                 return true;
             };
 
+            // Keep missing, unowned and concurrently deleted sets indistinguishable.
+            auto rs_not_found = [&](const std::string& rs_id) {
+                const auto cid = yuzu::server::detail::make_correlation_id();
+                const auto reason = "not found or not owned correlation_id=" + cid;
+                const bool tool_ok =
+                    mcp_audit("denied", "id=" + audit_caller_id(rs_id) + " reason=" + reason);
+                const bool access_ok = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, "result_set.access", "denied", "ResultSet", rs_id, reason);
+                res.set_content(a4_error(kInvalidParams, "RESULT_SET_NOT_FOUND: result set not found",
+                                         {}, /*retry_after_ms=*/-1, cid, tool_ok && access_ok),
+                                "application/json");
+            };
+
             // #2146 Batch B2 — shared across the 12 result-set MCP tools.
             //
             // `rs_load_owned`: owner-scoped result-set fetch, matching
@@ -10835,23 +10854,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::optional<ResultSet>& row = *row_result;
                 if (!row || row->owner_principal != session->username) {
-                    mcp_audit("denied", "id=" + rs_id + " reason=not found or not owned");
-                    // #2146 Batch B2 review fix: also emit the structured
-                    // result_set.access audit REST's own load_owned twin uses
-                    // (target_type=ResultSet, target_id=rs_id) - the generic
-                    // mcp_audit call above records this under target_type=
-                    // mcp_tool with the id only in free text, so an auditor
-                    // filtering by ResultSet target/id previously missed every
-                    // MCP-sourced ownership-probe denial across all 12 tools
-                    // that share this helper.
-                    (void)audit_fn(req, "result_set.access", "denied", "ResultSet", rs_id,
-                                   "not found or not owned");
-                    // retry-hint-exempt: not found/not owned, a permanent
-                    // outcome — existence-oracle-safe (matches REST's 404).
-                    res.set_content(
-                        error_response(id, kInvalidParams,
-                                       "RESULT_SET_NOT_FOUND: result set not found"),
-                        "application/json");
+                    rs_not_found(rs_id);
                     return std::nullopt;
                 }
                 return row;
@@ -20707,6 +20710,10 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
+                    if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                        rs_not_found(*cr.parent_id);
+                        return;
+                    }
                     if (created.error() == ResultSetError::DbError) {
                         res.set_content(
                             a4_error(kInternalError,
@@ -20885,7 +20892,6 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                std::optional<std::unordered_set<std::string>> parent_members;
                 CreateRequest cr;
                 cr.owner_principal = session->username;
                 cr.name = param_str(args, "name");
@@ -20916,40 +20922,6 @@ McpServer::HandlerFn McpServer::build_handler(
                     inherit_completeness(cr, *parent);
                     cr.parent_id = pid;
                     args["scope_input_id"] = pid;
-                    std::unordered_set<std::string> ms;
-                    std::string cur;
-                    while (true) {
-                        // #4306 finding 3: the plain members() silently
-                        // truncated the loop on a degraded page,
-                        // indistinguishable from a genuine last page — this
-                        // tool MATERIALISES the narrowed match set into a
-                        // durable result set, so a truncated read here
-                        // silently narrows who future dispatches against it
-                        // reach. Fail CLOSED: refuse the whole operation
-                        // rather than materialise a partial parent_members
-                        // set. Mirrors REST's identical fix.
-                        auto page_result = result_set_store_->members_checked(pid, cur, 5000);
-                        if (!page_result) {
-                            const bool audit_ok = audit_fn(
-                                req, "result_set.create", "failure", "ResultSet", "",
-                                "reason=store_degraded source_kind=inventory_query");
-                            res.set_content(
-                                a4_error(kInternalError,
-                                         "RESULT_SET_STORE_UNAVAILABLE: could not read the "
-                                         "parent set's members; refusing to materialise a "
-                                         "partial result set",
-                                         "retry once the server reports ready",
-                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, {},
-                                         audit_ok),
-                                "application/json");
-                            return;
-                        }
-                        ms.insert(page_result->device_ids.begin(), page_result->device_ids.end());
-                        if (page_result->next_cursor.empty())
-                            break;
-                        cur = std::move(page_result->next_cursor);
-                    }
-                    parent_members = std::move(ms);
                 }
                 // `args` is not read anywhere below this point in this handler.
                 auto stored_args = args; // the ticket id is call control, not part of the query
@@ -20966,12 +20938,13 @@ McpServer::HandlerFn McpServer::build_handler(
                     iq, inventory_read::effective_agent_set(gate.scope, std::string()), nullptr,
                     &read_info);
                 if (!records_raw) {
-                    (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                   "reason=store_degraded source_kind=inventory_query");
+                    const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "result_set.create", "failure", "ResultSet", "",
+                        "reason=store_degraded source_kind=inventory_query");
                     res.set_content(
                         a4_error(kInternalError, "inventory store degraded",
                                  "retry once the server reports ready",
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, {}, audit_ok),
                         "application/json");
                     return;
                 }
@@ -21065,15 +21038,82 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                std::unordered_set<std::string> seen;
-                std::vector<std::string> members;
+                std::unordered_set<std::string> candidates;
                 for (const auto& r : results) {
-                    if (!r.match)
-                        continue;
-                    if (parent_members && !parent_members->count(r.agent_id))
-                        continue;
-                    if (seen.insert(r.agent_id).second)
-                        members.push_back(r.agent_id);
+                    if (r.match)
+                        candidates.insert(r.agent_id);
+                }
+                std::vector<std::string> members;
+                std::optional<std::unordered_set<std::string>> parent_members;
+                if (cr.parent_id) {
+                    // Intersect all bounded, caller-visible evidence in one snapshot.
+                    // Unjudged devices contribute to completeness only.
+                    auto evidence = candidates;
+                    evidence.insert(read_info.excluded_agents.begin(), read_info.excluded_agents.end());
+                    evidence.insert(unjudged_by_version.begin(), unjudged_by_version.end());
+                    auto matched = result_set_store_->matching_parent_members(
+                        *cr.parent_id, cr.owner_principal, std::move(evidence));
+                    if (!matched) {
+                        if (matched.error() == ResultSetError::NotFound) {
+                            rs_not_found(*cr.parent_id);
+                            return;
+                        }
+                        if (matched.error() == ResultSetError::NotReady ||
+                            matched.error() == ResultSetError::Failed) {
+                            const auto advice = parent_not_ready_advice(matched.error());
+                            res.set_content(
+                                a4_error(kInvalidParams, parent_not_ready_message(matched.error()),
+                                         advice.remediation,
+                                         static_cast<long>(advice.retry_after_ms.value_or(-1))),
+                                "application/json");
+                            return;
+                        }
+                        if (matched.error() == ResultSetError::CatalogPermissionDenied) {
+                            const bool audited = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "result_set.create", "failure", "ResultSet", "",
+                                "reason=store_degraded source_kind=inventory_query");
+                            res.set_content(
+                                a4_error(kInternalError, to_string(matched.error()),
+                                         "restore catalog privileges for the Yuzu PostgreSQL role",
+                                         -1, {}, audited), "application/json"); // retry-hint-exempt: the PostgreSQL role needs an operator grant
+                            return;
+                        }
+                        if (const auto cause = parent_ordering_cause(matched.error());
+                            !cause.empty()) {
+                            if (metrics)
+                                metrics->counter("yuzu_server_result_set_ordering_refused_total")
+                                    .increment();
+                            const bool audited = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "result_set.create", "failure", "ResultSet", "",
+                                std::format("reason=ordering_unavailable source_kind=inventory_query "
+                                            "cause={}", cause));
+                            res.set_content(
+                                a4_error(kInternalError, to_string(matched.error()),
+                                         kParentOrderingRemediation, -1, {}, audited),
+                                "application/json"); // retry-hint-exempt: requires operator investigation
+                            return;
+                        }
+                        const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "result_set.create", "failure", "ResultSet", "",
+                            "reason=store_degraded source_kind=inventory_query");
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     "RESULT_SET_STORE_UNAVAILABLE: could not read the "
+                                     "parent set's members; refusing to materialise a "
+                                     "partial result set",
+                                     "retry once the server reports ready",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, {},
+                                     audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    parent_members.emplace(matched->begin(), matched->end());
+                    for (const auto& id : *matched) {
+                        if (candidates.contains(id))
+                            members.push_back(id);
+                    }
+                } else {
+                    members.assign(candidates.begin(), candidates.end());
                 }
                 // A device left out of the read was not judged: the set may be missing it
                 // (with a parent, only if it is a member of it). Added after
@@ -21086,6 +21126,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
+                    if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                        rs_not_found(*cr.parent_id);
+                        return;
+                    }
                     if (created.error() == ResultSetError::DbError) {
                         res.set_content(
                             a4_error(kInternalError,
@@ -21807,6 +21851,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto page = result_set_store_->members_checked(rs_id, cursor,
                                                                static_cast<int>(limit), gate.scope);
                 if (!page) {
+                    if (page.error() == ResultSetError::NotFound) {
+                        rs_not_found(rs_id);
+                        return;
+                    }
                     const bool audit_ok = mcp_audit("failure", rs_id);
                     res.set_content(
                         a4_error(kInternalError, "RESULT_SET_STORE_UNAVAILABLE: could not read "
