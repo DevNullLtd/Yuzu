@@ -3,7 +3,7 @@
 #include "http_route_sink.hpp"
 #include "rest_audit.hpp" // emit_behavioral_audit, try_persist_audit
 
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe
 
 #include <algorithm>
 #include <stdexcept>

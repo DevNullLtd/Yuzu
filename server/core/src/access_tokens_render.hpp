@@ -19,7 +19,7 @@
 #include "engine_principal_store.hpp"
 #include "rbac_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <cstddef>
 #include <cstdint>

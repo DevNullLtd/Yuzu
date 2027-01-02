@@ -54,6 +54,22 @@ steps with the differences listed in "The automatic check of a class C request".
 | 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. A late finding of more than one row also sets `duplicate_found` on the request. |
 | 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared, only while the request still holds the reason the row was written for. If the row cannot be stored, or the request's reason changed meanwhile (the sweep ended a check), the flag stays and the reconciler writes the row for the reason the request holds. |
 
+**The client identity.** When the connection's TLS settings name a client certificate, the sender loads the
+key file and builds the identity for the attempt after the credential step (step 5) and before the audit row
+that announces a send (step 8). It covers a send, the automatic check of a class C request and the duplicate
+look. The validity of our own certificate is judged first, before the file is opened. Nothing is cached: each
+attempt reads the file again, uses the key for that attempt and frees it. The read of the file has a bound of 5
+seconds, as the token call has 10 and the send 30: it runs on a worker that the sender waits for, only one read
+is outstanding on a server, and while one has not returned every other load is refused at once, so a stalled
+disk holds every connection with a client certificate (connections without one are not affected) and does not
+park the sender's workers. A failure is a hold
+(`client_key_unavailable` or `client_certificate_expired`, in the table below), so no `send_intent` or
+`attempt` row is written and nothing reaches the vendor for a first send. The certificate and the key are
+always put on the connection; the vendor receives the certificate only when it asks for one and accepts its key
+type and signature type, and a request to a vendor that does not is sent without it, with nothing in Yuzu
+reporting that. Only the server that leads sends, so a key file that is missing on the leader holds every
+request of the connection, and one that is missing on another server shows when that server takes over.
+
 An exception after step 8 is treated as an ambiguous send, never as "not sent".
 
 ## What is checked at send time
@@ -71,7 +87,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
 | The connection is **paused** | hold `connection_paused` (the credential is not opened; resume works) |
-| The connection does not allow the definition | denial `definition_not_allowed` |
+| The connection does not allow the definition, or the definition is a check request or a job poll (a read that no submitter queues) | denial `definition_not_allowed`, decided before the credential is opened |
 | No loaded pack has the definition | denial `definition_not_shipped` |
 | The pack digest is not the one the request was made against | denial `pack_changed` |
 | The connection row fails the write-time rules | denial `connection_invalid` |
@@ -81,6 +97,8 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The credential cannot be decrypted (the key may recover), or the trust settings it is bound to cannot be checked | hold `credential_unavailable` |
 | OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
 | OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
+| The connection names a client certificate, and the key file cannot be used on this server (missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, not matching the certificate, not read within 5 seconds, or a pair that the TLS library will not use) | hold `client_key_unavailable` |
+| The connection names a client certificate, and the time of the attempt is outside the validity of our own certificate (expired, or not yet valid) | hold `client_certificate_expired` |
 | The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
 | The request cannot be prepared, or the credential does not fit its header | denial `prepare_failed`, `inject_failed` |
 | The claim has no room left for a whole send (checked before the intent) | hold `claim_too_short` |
@@ -124,15 +142,26 @@ of a class C request"); it never sends the mutation again. The table below is fo
 | Result | New state | Reason | Next attempt |
 |---|---|---|---|
 | Delivered | `delivered` | `delivered` | none. The vendor's reference, when the definition extracts one, is stored (at most 256 bytes; a longer one is not stored). |
-| A success whose effect is assumed: a 2xx or a redirect that no rule of the definition matched, a 2xx whose body could not be read for a rule that has a `pointer`, when no rule for that status has conditions, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
+| A success whose effect is assumed (a definition with a `job` never has one: see the next row): a 2xx or a redirect that no rule of the definition matched, a 2xx whose body could not be read for a rule that has a `pointer`, when no rule for that status has conditions, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
 | Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
 | The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. The one exception, an OAuth token the vendor stopped accepting, is described in "A rejected token". |
 | The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the quota group is held for that time. See "Backoff and Retry-After" and "Quota groups". |
 | A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
 | Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
 | A read that failed | `retry_wait` | `read_failed` | backoff |
-| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous, an answer the conditions of a rule cannot be read from, a 2xx included, or a 2xx whose body cannot be read when a rule for that status has conditions) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
+| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous, an answer the conditions of a rule cannot be read from, a 2xx included, or a 2xx whose body cannot be read when a rule for that status has conditions; for a definition with a `job`, also an answer a `job_started` rule decided, a success that would be assumed and a 2xx the transport did not see complete) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
 | The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send; a class C mutation gets its open check as above) |
+
+**A started job.** The server does not poll. When a `job_started` rule of the pack decides the answer to a
+mutation (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)), the sender
+settles it as the ambiguous send of the row above: `needs_resolution`, reason `ambiguous_send`, never
+`delivered`. The request keeps its queue slot and its ordering key until an operator resolves it. The
+sender stores no job reference and sends no read that asks about the job. The attempt record
+(result `ambiguous`) and the outcome audit row (reason `ambiguous_send`, `has_ref=false`) are those of any
+unclear send. A read that holds a job
+reference cannot be submitted: the enqueue service refuses it as `definition_not_allowed`, and the sender
+refuses a stored request that names one the same way (the request ends `dead`), before it opens the
+credential.
 
 **TLS trust settings.** Every request the sender prepares for a connection (a send, the automatic check of a
 class C request and the duplicate look) carries the connection's TLS settings, and so does every call to
@@ -140,7 +169,15 @@ its token endpoint (the token endpoint gets them by the table in [TLS trust
 settings](outbound-connections.md#tls-trust-settings)). A certificate that fails the connection's CA bundle,
 the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
 each end the attempt as not sent: no request byte reaches the vendor. A send goes to `retry_wait` with
-the reason `not_sent` and the backoff below, with no cap on attempts. The automatic check of an unclear class C
+the reason `not_sent` and the backoff below, with no cap on attempts. A vendor's refusal of our client
+certificate depends on the TLS version and on whether the request only reads. Under TLS 1.2 a vendor that
+asks for the certificate during the first handshake refuses before any request byte is written, so a mutation
+is not sent: `retry_wait` with `not_sent`; a vendor that asks later, by renegotiating, can refuse after the
+request was written, and that send is ambiguous. Under TLS 1.3 the refusal
+arrives after our side of the handshake has finished, when the request may have been written, so a mutation is
+ambiguous: `needs_resolution` with `ambiguous_send`, a check for a class C request and an operator for any
+other, and no send again by the sender. A request that only reads goes to `retry_wait` with `read_failed` under
+both versions and is tried again. The automatic check of an unclear class C
 request is a read refused the same way: it is a failed read, so the request stays in `needs_resolution`, the
 check asks again (`probe_retry`) and, when its deadline passes, the request shows `probe_timed_out` and waits for an
 operator, as for any check that never gets an answer. The refusal sends nothing, but it settles nothing about
@@ -207,7 +244,7 @@ the request before a check and resolves it afterwards, naming the earlier attemp
 - A check ignores the request's own expiry (a request in `needs_resolution` does not expire); its
   limit is the deadline, which is also the horizon handed to the answer reader.
 - **A check request is never sent as a request of its own.** A queued request whose definition is a
-  check request is refused at send time as `definition_not_allowed`.
+  check request or the poll of a job is refused at send time as `definition_not_allowed`.
 
 ### What each exit before the send does
 
@@ -216,7 +253,7 @@ the same deadline, or leaves it to expire and be reclaimed there, never to `retr
 
 | Exit | What happens to a check |
 |---|---|
-| A hold of "What is checked at send time" (paused connection, authority unavailable, credential or token unavailable, quota or circuit wait, spacing, `claim_too_short`, `audit_unavailable`, `internal_error`) | back to `needs_resolution`, due again after the hold (60 seconds for a send-time hold, the wait for spacing, quota and circuit); the check stays open and the reason and any owed audit row are unchanged |
+| A hold of "What is checked at send time" (paused connection, authority unavailable, credential, token or client key unavailable, a client certificate out of date, quota or circuit wait, spacing, `claim_too_short`, `audit_unavailable`, `internal_error`) | back to `needs_resolution`, due again after the hold (60 seconds for a send-time hold, the wait for spacing, quota and circuit); the check stays open and the reason and any owed audit row are unchanged |
 | A denial of "What is checked at send time" (the submitter or the definition not allowed, the connection gone, the pack changed, a render, prepare or inject fault, a mismatched credential) | the check **ends**: the request stays in `needs_resolution` for an operator with the reason `probe_` plus the refusal's name (for example `probe_connection_removed`), `audit_owed` set, and a ` disposition=denied` row with ` probe=true` |
 | An exception before the intent | back to `needs_resolution`, check open |
 | An exception after the intent | the check asks again after 60 seconds (`probe_retry`) |
@@ -281,8 +318,9 @@ logged as a warning and tried again at the next pass. One pass ends at most 20 o
 check timed out: the owed row is the one for the unclear send, and the only trace of the timeout is the
 cleared check and a count in the server log. A check that was never sent can also reach its deadline:
 while an outcome audit row is owed, a check is not claimed, and a paused connection, an open circuit,
-a held quota group or a missing leader hold it as well, so `probe_timed_out` does not prove that a check
-ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
+a held quota group, a client key that cannot be used, a client certificate that is out of date or a
+missing leader hold it as well. A check whose destination is refused, or that finds this server's own
+addresses unreadable, is not sent either. So `probe_timed_out` does not prove that a check ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
 gauges (its age taken from the deadline) and not as open in `yuzu_server_outbound_probes_open`.
 With no leader nothing sweeps; `delivered` and
 `abandon` do not need the sweep and still work.
@@ -389,7 +427,7 @@ the in-flight gauge, or in the refusal, release, throttled or outcome metrics of
 
 | Exit | What the look does |
 |---|---|
-| A hold of "What is checked at send time" (spacing, quota or circuit wait, a paused connection, a token endpoint that is down, an authority that cannot be decided, a credential that is unavailable) | nothing is read; the step is deferred, and the look is tried again after at least 15 minutes (the store waits a quarter of the time since the delivery once that is longer, and never past the seven days). A wait shorter than 15 minutes, such as the spacing, also costs 15 minutes |
+| A hold of "What is checked at send time" (spacing, quota or circuit wait, a paused connection, a token endpoint that is down, an authority that cannot be decided, a credential that is unavailable, a client key that cannot be used or a client certificate that is out of date) | nothing is read; the step is deferred, and the look is tried again after at least 15 minutes (the store waits a quarter of the time since the delivery once that is longer, and never past the seven days). A wait shorter than 15 minutes, such as the spacing, also costs 15 minutes |
 | An exception | before the read, the quota ticket and the permit are returned; in the read, the unit stays spent and the breaker counts a failure. Deferred as a hold |
 | A denial of "What is checked at send time" (the submitter refused, the connection or the definition gone, the pack changed, a key that cannot be derived) | an `outbound.request.duplicate_check` row (result `recorded`, detail ` result=not_checked` and ` reason=` the refusal's name), then the look ends as `not_checked` |
 | The look is past its end | the same row with ` reason=timed_out`, then it ends as `not_checked`, with no read |
@@ -468,7 +506,7 @@ rules). In step 5:
 - **A hit** needs a token that is still fresh (its life less a margin of 2 minutes, or a quarter of
   its life when that is shorter) and a fingerprint of the connection row that equals the one taken
   when the token was fetched: the connection's id, revision, host, port, path prefix, token host,
-  token port, token path, scheme and TLS settings (CA bundle, pins and version floor). A hit skips the credential open. Any update moves the revision,
+  token port, token path, scheme and TLS settings (CA bundle, pins, version floor, client certificate and key name). A hit skips the credential open. Any update moves the revision,
   and a row edited directly in the database moves a covered field, so either drops the token, wipes
   it and sends the next attempt through the credential open and its destination check.
 - **A miss** makes the token call outside any lock. Another request for the same connection that
@@ -488,7 +526,9 @@ destination, no `attempt` row is written, and the claim is released unsent after
 as for any hold. The connection is also held in the spacing table for the token's own wait, so the
 requests queued behind it are given back by the spacer without a read, and the token endpoint is not
 called once per request. The cache keeps the failure and its next allowed time: a later request
-inside that time gets the stored answer and makes no call.
+inside that time gets the stored answer and makes no call. This describes a first send or a send tried
+again. The check of an already unclear send is held the same way, but its request stays `needs_resolution`
+and its earlier send may have taken effect; the look of a delivered request is put off by at least 15 minutes.
 
 | Token endpoint answer | Hold | Wait |
 |---|---|---|
@@ -496,6 +536,7 @@ inside that time gets the stored answer and makes no call.
 | `200` with a body that is not a usable token, a `3xx` or a `1xx` | `token_unavailable` | the same backoff |
 | a complete `401`, `403` or any other `4xx` | `token_refused` | 15 minutes |
 | the credential cannot be opened | the existing hold or denial for it (`credential_unavailable`, `credential_mismatch` and so on) | as for those |
+| the connection names a client certificate, its token endpoint is at the connection's own host and port, and the key cannot be used or the certificate is out of date | `client_key_unavailable` or `client_certificate_expired` | 60 seconds as for any send-time hold: no `outbound.request.token_fetch` row is written and the connection is not held in the spacing table |
 
 The status of a complete answer decides; the `error` and `error_description` of the endpoint are never read for a
 decision, and they, the answer's body and its headers are never put in a log line, a metric label,
@@ -792,7 +833,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 |---|---|
 | `outbound.request.send_intent` | before the intent insert, once per send or check that gets that far (not for a `claim_too_short` hold). The row of a check ends ` probe=true`. |
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. The row of a check carries ` probe=true` and, when its reason records a finding, ` finding=none`, ` finding=one` or ` finding=many` (derived from the stored reason, so the sender's row and the reconciler's agree); a delivery by a check whose reference could not be read (`probe_found_reference_unknown`) is `recorded`, not `success`. |
-| `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
+| `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes, the holds `client_key_unavailable` and `client_certificate_expired` included; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination, CA bundle or set of pins (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test (a request, or the read of a look) succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
@@ -885,7 +926,7 @@ state the settle gave it (an ambiguous send is never repeated; a request that se
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
   not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
-  retention, a stored pack that differs from the server's copy); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
+  requests held for a client key or certificate, retention, a stored pack that differs from the server's copy); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
@@ -927,11 +968,14 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 - **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
   host and port; an OAuth connection also calls its token endpoint (its token host and port, which
   may differ) once per token life. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
-  other non-public ranges are refused. Only `https` is used.
+  other non-public ranges are refused, and so is every address of this server itself. When the
+  server cannot read its own addresses, nothing is sent and the request waits for its next try
+  ([operator runbook](outbound-runbook.md#this-servers-own-addresses-cannot-be-read)). Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
   `ca_cert_path` is empty), unless the connection holds a CA bundle, which is then the only trust for it
-  ([TLS trust settings](outbound-connections.md#tls-trust-settings)).
+  ([TLS trust settings](outbound-connections.md#tls-trust-settings)). A connection can also present a client
+  certificate, whose key is a file in the CA folder's `outbound-client-keys` folder.
 - **Headers**: the transport sets no `User-Agent`.
 - **Shutdown**: stopping the server can wait for the sends in flight, designed to be about 31 seconds (the 30
   second deadline plus the transport's drain wait; all workers send at the same time, so the wait is
@@ -961,6 +1005,10 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   that no longer matches its connection (tamper) ends the request `dead`.
 - **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or
   `token_refused`; see [the operator runbook](outbound-runbook.md#the-token-endpoint-refuses-or-is-down).
+- **Client key trouble**: requests of a connection that names a client certificate wait with the holds
+  `client_key_unavailable` or `client_certificate_expired`; see [the operator
+  runbook](outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused). The key files are put in
+  `outbound-client-keys` in the CA folder by the operator, on every server that can send.
 - **Metrics**: [metrics](user-manual/metrics.md) lists the `yuzu_server_outbound_*` series this adds,
   including the three quota series, `yuzu_server_outbound_probes_total{finding}` (what each check
   came to: `none`, `one`, `many` or `undecided`, counted once its settle took effect) and the gauge

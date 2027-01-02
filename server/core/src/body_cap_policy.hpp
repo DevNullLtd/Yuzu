@@ -708,8 +708,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // /api/v1/inventory/software/collection-settings — the per-group collection settings REST
     // v1 routes (software_collection_settings_routes.cpp). The only body-bearing route is PUT
     // .../{group_id}: one small JSON object (an interval, a window, a zone name, six boolean
-    // switches, a priority and a version), well under 16 KiB. ANY method: the GET siblings
-    // share the prefix.
+    // switches, a priority, a version and up to 16 service names of at most 96 bytes), well
+    // under 16 KiB. ANY method: the GET siblings share the prefix.
     {kBodyCapAnyMethod, "/api/v1/inventory/software/collection-settings", 16u * 1024, false,
      "software_collection_settings", kJsonValuesOff},
     // /api/v1/inventory/software/lifecycle/rules -- the lifecycle rule import

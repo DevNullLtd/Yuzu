@@ -191,6 +191,8 @@ the paged shape and the export mode is recorded here rather than as a separate r
 
 **On-demand sync status (SAM-20, SAM-21).** `GET /api/v1/hardware/sync/{execution_id}` (how an on-demand software sync run is going: the frames accepted, the agents that armed it or failed, the spread and an estimated completion) has the MCP twin `get_software_sync_status`, and `sync_hardware_software` advertises `confirm`, `last_synced_before` and the five result fields of `POST /api/v1/hardware/sync`. The ledger keys no row on the route: only legacy and fragment routes carry rows, and a REST v1 route is tracked by the OpenAPI check (it is in `paths`). The status tool and the route call one function (`software_sync::sync_status`) for the visibility rule and the body. Two differences are by design. The status tool's security row is `Execution:Read` and its handler enforces `Execution:Execute` through the permission gate, so a supervised-tier MCP token reads a run's status without an approval ticket where the REST route refuses that token. A whole-fleet run launched over MCP writes its pre-dispatch audit row under `software_estate.sync.fleet_wide`, as REST does, so one audit query finds a run from either surface.
 
+**OS declared support-end sync (AM-48).** `os_support` is a source of the single-device sync `POST /api/v1/hardware/{id}/sync`; the MCP tool `sync_hardware_software` accepts `installed_software` and `protection` only. ADR-1005 exception: the source has no MCP sync twin while nothing reads what it reports on any plane; that read surface is #8357.
+
 **Find software panel (SAM-18).** `GET /fragments/inventory/software/find` (the Find software panel on `/software`) runs the model of `GET /api/v1/inventory/software` call for call, so the row is `twinned` on that route and `query_installed_software` like the devices fragment. Its Java, Python and Node chips answer from `GET /api/v1/inventory/software/components` (`query_software_components`, above). The panel adds no REST or MCP route.
 
 **Installed-software read model and collection settings (SAM-35).** `GET /api/v1/inventory/software/hosts`, `GET /api/v1/inventory/software/hosts/{agent_id}`, `GET /api/v1/inventory/software/changes`, `GET /api/v1/inventory/software/summary` and `GET /api/v1/inventory/software/plugin-health` have the MCP twins `list_software_hosts`, `get_software_host`, `list_software_changes`, `get_software_summary` and `get_software_plugin_health`; the four collection-settings routes (`GET /api/v1/inventory/software/collection-settings`, `GET`/`PUT .../collection-settings/{group_id}` and `GET .../hosts/{agent_id}/collection-settings`) have `list_software_collection_settings`, `get_software_collection_settings`, `set_software_collection_settings` and `get_software_host_collection_settings`. Each pair calls one shared function, so the MCP result is the REST `data` object. The ledger keys no row on them: only legacy and fragment routes carry rows, and a REST v1 route is tracked by the OpenAPI check (each is in `paths`). The MCP tools are strict where the REST routes clamp: an unknown argument or an out-of-range value is refused.
@@ -228,6 +230,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **Execution target list route and its MCP twin.** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is twinned by the MCP tool `get_execution_targets`, which reads through `ExecutionTracker::get_targets_checked`, admits through `execution_targets_visible` and builds its body with the route's builder. A twinned v1 route carries no ledger row. The 2026-12-15 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes its exception row and records where the tool differs from the route.
 
+**Stored outbound pack routes and their MCP twins.** `GET /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` are read by the MCP tools `list_outbound_packs` and `get_outbound_pack`; both surfaces use the securable `OutboundPack:Read` and the same view functions, and MCP leaves out each definition's request path, `source_ref` and `recorded_by` and names them in `omitted_fields`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes, as an attachment) has no MCP twin: it is one v1-keyed `exception:#10490 revisit:2027-03-31` row (ADR-1005, 2026-12-31 entry; ADR-owner acceptance pending), and the untwinned baseline counts it (193).
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->
@@ -257,12 +261,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 91 | 38 | 53 |
-| **Total** | **365** | **173** | **192** |
+| other | 92 | 38 | 54 |
+| **Total** | **366** | **173** | **193** |
 
-Registered `/api/vN/*` routes: 348. OpenAPI `paths` entries: 347. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 280.
+Registered `/api/vN/*` routes: 351. OpenAPI `paths` entries: 350. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 282.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 57.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 193. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 57.
 
 <!-- END GENERATED -->
 

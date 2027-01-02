@@ -25,7 +25,7 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit, try_persist_audit
 #include "body_cap_policy.hpp"        // resolve_body_cap (the pre-routing twin of kBodyMaxBytes)
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -527,13 +527,14 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             source = (it != body.end()) ? it->get<std::string>() : "all";
         }
         static constexpr std::string_view kSources[] = {"installed_software", "app_perf", "device_ci",
-                                                        "software_licensing", "protection", "all"};
+                                                        "software_licensing", "protection",
+                                                        "os_support",         "all"};
         if (std::find(std::begin(kSources), std::end(kSources), source) == std::end(kSources)) {
             (void)detail::try_persist_audit(deps_.audit_fn, req, "inventory.sync.request", "denied",
                                             "Agent", id, "bad source=" + source);
             res.status = 400;
             res.set_content(detail::a4_error(res, "source must be one of installed_software, app_perf, "
-                                                  "device_ci, software_licensing, protection, all"),
+                                                  "device_ci, software_licensing, protection, os_support, all"),
                             "application/json");
             return;
         }

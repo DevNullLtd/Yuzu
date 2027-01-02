@@ -260,6 +260,13 @@ was given, never its value.
   [how to decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
+- **A started job waits for you.** A pack can say that a call only starts a job at the vendor. When the
+  vendor's answer says so, the request waits in `needs_resolution` as for any unclear send, and Yuzu never
+  marks it `delivered` itself. The server does not poll and does not follow a link the vendor returns, and it
+  keeps no reference to the job. Look at the job at the vendor before you choose. If it is running,
+  wait. `send_again` can start a second job, so choose it only when the vendor has no job or its job failed
+  and changed nothing. See [how to
+  decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
 - **A class C request checks first.** A request of a pack that declares guarantee class C
   (`probe_reconcile`) whose send was unclear waits in `needs_resolution` while the server asks the
   vendor for the record itself with the pack's check request (a read sent after the pack's settle
@@ -350,10 +357,10 @@ metrics, and the reference is not written to the audit row.
   what the next send would be: method, URL, headers and body, the generation, and a `preview_token`. A
   replay must carry that token and the attempt number you read (`expected_attempt_no`). A change to the request or its connection's revision since the preview makes the replay `preview_stale`; read the preview again. Pausing or resuming the connection does not. A pack that changed makes the preview itself `not_replayable`.
   Over MCP the preview needs its own approval ticket (supervised tier), so one replay costs two approvals.
-  `send_again` accepts the token too, optionally. The preview runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held.
+  `send_again` accepts the token too, optionally. The preview runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential, the client key or the transport checks, so a send of a request that passes can still be refused or held.
 - **What a preview hides.** Personal values are replaced by a stand-in and listed by name in `masked`;
   there is no way to show them. The header that would carry the credential is listed by name with the
-  value `[credential]`. A preview opens no credential, sends nothing and writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row
+  value `[credential]`. A preview opens no credential and reads no client key, sends nothing and writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row
   that an engine principal's refused call writes. Over MCP the generic `mcp.preview_outbound_request`
   row is written as for any MCP call, and over REST a refused permission writes the standard
   `auth.permission_required` row (`auth.approval_required` for a supervised MCP-tier token). It needs
@@ -412,8 +419,35 @@ given back by a hold or a budget (see [metrics](metrics.md)). The holds are kept
 leader and are dropped by a restart or a change of leader. The
 [runbook](../outbound-runbook.md) has the detail.
 
+## When a connection's client key or certificate cannot be used
+
+A connection can present a client certificate ([TLS trust
+settings](outbound-connections.md#client-certificate-and-key-file)). Only the server that leads sends. When
+the key file cannot be used on the leader, or reading it takes longer than 5 seconds (the leader reads one key at a time, so while a read is stalled every connection with a client certificate is held), or our certificate is out
+of date, the request is held with the reason `client_key_unavailable` or `client_certificate_expired`. If the
+leader lacks the file, everything of that connection holds; a server that lacks it shows that when it takes over.
+
+A first send that is held sent nothing, so there is nothing to resolve and no duplicate risk: the request stays
+in `retry_wait` and is tried again every 60 seconds until it is delivered or expires, and `cancel` works. A
+request that was already unclear is different. Its read-only check is held instead: the request stays
+`needs_resolution`, its earlier send may have taken effect, and when the check's deadline passes it ends
+`probe_timed_out` and an operator decides. Read the attempts and search the vendor before you send again. A look
+at a delivered request is put off by at least 15 minutes, not 60 seconds. An operator puts the key file right
+on the leader, or replaces the connection with a valid certificate; the
+[runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused) has the steps. The alert
+`YuzuOutboundClientKeyHeld` fires while either hold reason rises.
+
+If the vendor refuses our certificate, the result depends on the TLS version and on whether the request only
+reads. A vendor that asks for the certificate during the first handshake refuses before any request byte
+under TLS 1.2, and a mutation is tried again as "not sent"; a vendor that asks later (renegotiation) can refuse
+after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
+handshake has finished, when the request may have been written: a mutation is `needs_resolution` with
+`ambiguous_send`, a class C request has its check, and any other waits for you. A request that only reads is
+`retry_wait` with `read_failed` under both versions and is tried again.
+
 ## Limits
 
+- A read that asks about a started job (a job poll) cannot be submitted, whatever the connection allows.
 - Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
 - A batch is not one transaction, and an approval of a batch over MCP is spent even when the batch stops part

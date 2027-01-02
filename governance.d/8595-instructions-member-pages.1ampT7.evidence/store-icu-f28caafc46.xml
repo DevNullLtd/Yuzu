@@ -1,0 +1,242 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Catch2TestRun name="store-tests" rng-seed="3542486377" xml-format-version="3" catch2-version="3.16.0" filters="[result_set]">
+  <TestCase name="ResultSetStore: lineage walks parent chain root-first" tags="[lineage][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="334">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: members paginate past the page size" tags="[pagination][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1455">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: lineage_checked matches the plain wrapper on the healthy path, and fails closed (DbError) on a FIRST-hop query failure rather than returning the partial chain the pre-#4306 plain lineage() used to (#4306 finding 3) -- gov-4306-S2: renamed from a prior title that claimed 'mid-walk' coverage; a table-wide lock (the fault-injection technique below) necessarily faults every hop including the first, so old and new lineage_checked() code behave IDENTICALLY here (both return empty on a first-hop failure) and this test cannot by itself distinguish them. The actual shipped semantic shift -- a failure AFTER >=1 successful hop now discards the whole accumulated chain instead of returning it partial -- has no test coverage; a genuine 2nd-hop fault would need a per-row injection (e.g. Postgres row-level security), which was attempted and dropped: the shared test DSN's role is a superuser with rolbypassrls=true, so RLS policies are unconditionally bypassed on every connection these tests can construct from it, and provisioning a dedicated non-superuser role with its own credentials/pool is materially more than a contained fix-round diff" tags="[4306][lineage][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="368">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: device_count reflects distinct members" tags="[dedup][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="992">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: count_for_owner_checked's predicate matches insert_row_impl's authoritative in-txn recheck exactly -- an expired-but-unswept, unpinned row does NOT count against the quota (#4306 fold-in A, Gate 4 UP-6 parity)" tags="[4306][pg][quota][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="863">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep deletes expired unpinned rows and returns the count" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="946">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: synchronous create, get, members" tags="[crud][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="125">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)" tags="[owner][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1027">
+    <Section name="absent id -> NotFound" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1034">
+      <OverallResults successes="2" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="owned, EMPTY membership -> a REAL SUCCESS (the case the pre-#4981 contract could not express)" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1040">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="owned, non-empty membership -> the correct set" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1047">
+      <OverallResults successes="5" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="exists but not owned -> NotOwner, indistinguishable from NotFound by design (the caller-facing collapse is at ScopeEvalError::Kind::OwnerCheckFailed, not here — but this method itself must still be the correct SOURCE distinction)" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1058">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: heal_poisoned_payload reports failure (not success) when the row is deleted out from under its own UPDATE" tags="[heal_poisoned_payload][heal_race_4540][pg][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1984">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: pin/unpin and pinned-delete rejection" tags="[pg][pin][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="448">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: alias resolution is owner-scoped" tags="[alias][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="431">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure" tags="[dberror][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1515">
+    <Section name="get reports DbError, not an empty optional" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1528">
+      <OverallResults successes="2" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="contains reports DbError, not false" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1533">
+      <OverallResults successes="2" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="resolve_alias reports DbError, not nullopt" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1538">
+      <OverallResults successes="2" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="member_set_owned reports DbError, not an empty set" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1543">
+      <OverallResults successes="2" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: heal_poisoned_payload is a no-op on a healthy payload" tags="[heal_poisoned_payload][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1915">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: heal_poisoned_payload also heals an already-failed row" tags="[depth][heal_poisoned_payload][pg][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1941">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPerPass" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1561">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: inventory parent intersection spans keyset pages" tags="[pagination][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1355">
+    <Section name="read every page using repeatable read" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1373">
+      <OverallResults successes="6" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a recorded collation mismatch or unreadable version refuses the intersection" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1384">
+      <OverallResults successes="6" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="an invalid result-set index holds a database whose collation versions agree" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1394">
+      <OverallResults successes="9" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a catalog query error is a store fault and yields no matches" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1424">
+      <OverallResults successes="6" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a database fault after the first page discards the accumulated matches" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1444">
+      <OverallResults successes="5" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: migration v5 applies on a v4 database and old rows read complete" tags="[agents_unanswered][migration][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="725">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: lineage terminates on a parent_id cycle" tags="[lineage][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1335">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: per-owner quota enforced" tags="[pg][quota][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="798">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: mark_failed is a no-op on a materialized row" tags="[mark_failed][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1848">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="parent_may_seed admits only a materialized parent" tags="[parent_seed][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1248">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: per-set member cap is enforced" tags="[cap][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="976">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: pin enforces kMaxPinsPerOwner, per owner" tags="[pg][pin][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1741">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: list_by_owner_checked matches the plain wrapper on the healthy path, and fails closed (DbError) rather than reading a degraded backend as an empty list (#4306 finding 3 / #4307 finding 2)" tags="[4306][crud][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="899">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: count_for_owner_checked fails closed (DbError) rather than reading a degraded backend as a genuinely-empty owner (#4306 finding 1)" tags="[4306][pg][quota][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="815">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: lineage stops at a cross-owner ancestor" tags="[lineage][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1312">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep skips quietly when a sibling holds the advisory lock" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1705">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: members_checked matches the plain wrapper on the healthy path, and fails closed (DbError) rather than silently truncating on a degraded read (#4306 finding 3)" tags="[4306][crud][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="156">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: materialize dedups members and drops empty ids" tags="[async][dedup][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="622">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: a failed second insert batch rolls back and can be retried" tags="[bulk_insert][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="508">
+    <Section name="ordinary creation rolls back its header and every member" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="538">
+      <OverallResults successes="11" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="asynchronous fill leaves the original set pending and empty" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="551">
+      <OverallResults successes="20" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep declines once on an all-expired (would_wipe) table" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1604">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep declines once on a clock reading ahead of now" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1659">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: async create -> materialize" tags="[async][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="477">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: concurrent bulk fills publish just the winning producer's membership" tags="[async][bulk_insert][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="584">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: migration v4 applies on a v3 database and is a no-op on re-run" tags="[agents_failed][migration][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="685">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: mark_failed heals a source_payload nested past the depth limit instead of re-dumping it" tags="[depth][mark_failed][pg][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1808">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one" tags="[incomplete][owner][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1069">
+    <Section name="pending -> NotReady, not an empty success" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1083">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="failed -> Failed and distinct from pending" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1090">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a non-owner of a pending set still sees NotOwner" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1098">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="materialized and complete" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1105">
+      <OverallResults successes="5" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a synchronous set is complete" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1114">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="materialized with a failed agent is incomplete" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1121">
+      <OverallResults successes="5" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="materialized with an unanswered agent is incomplete and the count is stored" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1130">
+      <OverallResults successes="7" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a child created from an incomplete parent reads incomplete" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1141">
+      <OverallResults successes="12" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a child created from a complete parent reads complete" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1163">
+      <OverallResults successes="4" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="an async child of an incomplete parent is incomplete from birth and stays so" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1175">
+      <OverallResults successes="24" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a parentless async set's counters are exactly the fill's own" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1216">
+      <OverallResults successes="8" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a failed set reads zero counters even when it inherited some" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1228">
+      <OverallResults successes="10" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: touch extends TTL" tags="[pg][result_set][ttl]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="763">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: mark_failed merges a failure reason into a healthy pending row" tags="[mark_failed][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1780">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: member_set_owned is owner-scoped" tags="[owner][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1005">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: member_set_owned reports DbError on a genuine store failure, not a silent empty set (#4981 PR-1 A1 rewrite)" tags="[dberror][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1272">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: materialize persists agents_failed and every read returns it" tags="[agents_failed][async][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="649">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: GC sweep removes expired unpinned sets" tags="[gc][pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="780">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="build_members_page_sql: the visibility predicate precedes the keyset predicate, ORDER BY and LIMIT, and an engaged-empty scope matches nothing" tags="[members][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="221">
+    <Section name="no scope: the statement is the unrestricted keyset page" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="222">
+      <OverallResults successes="4" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a scope is bound as one array and sits before the cursor, ORDER BY and LIMIT" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="233">
+      <OverallResults successes="10" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="an engaged but empty scope is 1=0, never the unrestricted read" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="253">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: heal_poisoned_payload heals a materialized row's poisoned source_payload without touching status or members" tags="[depth][heal_poisoned_payload][pg][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1875">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore reports !is_open on a migration failure" tags="[pg][result_set]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="1491">
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <TestCase name="ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids neither appear nor consume page slots, at 1/9/10/11 visible members and page size 10 (mutation: drop the predicate and hidden ids lead the first page)" tags="[members][pg][result_set][security]" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="264">
+    <Section name="an engaged-empty scope is an empty page with no cursor, not the unrestricted read" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="311">
+      <OverallResults successes="6" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <Section name="a scope naming ids that are not members changes nothing about the members" filename="/Users/nathan/Yuzu/.cache/instructions-ladder/1.3/tests/unit/server/test_result_set_store.cpp" line="323">
+      <OverallResults successes="3" failures="0" expectedFailures="0" skipped="false"/>
+    </Section>
+    <OverallResult success="true" skips="0"/>
+  </TestCase>
+  <OverallResults successes="993" failures="0" expectedFailures="0" skips="0"/>
+  <OverallResultsCases successes="47" failures="0" expectedFailures="0" skips="0"/>
+</Catch2TestRun>

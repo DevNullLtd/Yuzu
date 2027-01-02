@@ -16,7 +16,8 @@
 /// (ConnectionSpec::tls) and none for any other. The store writes it in the transaction that writes
 /// the connection and reads it in the same statement as the connection. A row that is not in the
 /// canonical form the store writes (outbound_tls.hpp) is a database error, never a connection
-/// without settings. The settings are public data: nothing in the row is a secret.
+/// without settings. The settings are public data: nothing in the row is a secret. A client
+/// certificate and the NAME of its key file are in the row; the key itself never is.
 ///
 /// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
 /// database error as an error, never as "not found" or an empty list (ADR-0036).

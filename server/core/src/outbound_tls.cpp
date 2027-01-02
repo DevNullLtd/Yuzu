@@ -1,13 +1,15 @@
 /// @file outbound_tls.cpp
-/// The TLS trust settings of an outbound connection (outbound_tls.hpp): the strict reader of a
-/// custom CA bundle, the pin rules, the trust digest and the check of a connected peer's key.
+/// The TLS settings of an outbound connection (outbound_tls.hpp): the strict reader of a custom CA
+/// bundle and of a client certificate chain, the pin rules, the trust digest and the check of a
+/// connected peer's key.
 ///
 /// WHAT THE BUNDLE READER ACCEPTS. Only blocks that start with the exact `BEGIN CERTIFICATE` line,
 /// separated by white space. Each block is read by itself, so text between blocks, a second marker
 /// inside a block, a header line, another PEM label (a private key, for one) and trailing bytes
 /// after the certificate's DER all end the read. A private key block is never decoded: the reader
 /// stops at its label. What it returns is built from the DER it verified, one block per
-/// certificate, so the same bundle always has the same text.
+/// certificate, so the same bundle always has the same text. The client chain is read the same
+/// way, under its own limits and without the authority rule for its first certificate.
 ///
 /// PASSWORDS. A block is read with `PEM_bytes_read_bio` and a callback that returns -1. OpenSSL
 /// reads a return of 0 as an empty password and decrypts with it, so only a negative value is a
@@ -24,6 +26,7 @@
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -126,13 +129,47 @@ inline constexpr std::int64_t kSecondsPerDay = 86400;
 
 /// What one certificate of a bundle is, once read.
 struct Entry {
-    std::string pem;            ///< its canonical block
-    std::string sha256;         ///< lower-case hex SHA-256 of its DER
-    std::int64_t not_after = 0; ///< seconds since the epoch
+    std::string pem;             ///< its canonical block
+    std::string sha256;          ///< lower-case hex SHA-256 of its DER
+    std::int64_t not_before = 0; ///< seconds since the epoch
+    std::int64_t not_after = 0;  ///< seconds since the epoch
+    X509Ptr cert;                ///< the certificate, read from the DER it was written from
 };
 
+/// Seconds since the epoch of a certificate time; false when it cannot be read.
+[[nodiscard]] bool epoch_seconds(const ASN1_TIME* t, std::int64_t& out) {
+    const Asn1TimePtr epoch{ASN1_TIME_set(nullptr, 0)};
+    int days = 0;
+    int seconds = 0;
+    if (!epoch || !t || ASN1_TIME_diff(&days, &seconds, epoch.get(), t) != 1)
+        return false;
+    out = static_cast<std::int64_t>(days) * kSecondsPerDay + seconds;
+    return true;
+}
+
+/// The limits and fault codes of one kind of bundle.
+struct BundleRules {
+    std::size_t max_bytes;
+    std::size_t max_certificates;
+    bool require_authority; ///< every certificate must be a certificate authority
+    TlsFault too_large;
+    TlsFault not_certificates;
+    TlsFault too_many;
+};
+inline constexpr BundleRules kCaRules{
+    kMaxCaBundleBytes,   kMaxCaCertificates,           true,
+    TlsFault::CaTooLarge, TlsFault::CaNotCertificates, TlsFault::CaTooMany};
+inline constexpr BundleRules kClientRules{
+    kMaxClientChainBytes,
+    kMaxClientChainCertificates,
+    false,
+    TlsFault::ClientChainTooLarge,
+    TlsFault::ClientChainNotCertificates,
+    TlsFault::ClientChainTooMany};
+
 /// One block: the text from its BEGIN line to its END line.
-[[nodiscard]] std::expected<Entry, TlsFault> read_block(std::string_view block) {
+[[nodiscard]] std::expected<Entry, TlsFault> read_block(std::string_view block,
+                                                        bool require_authority) {
     // The reader wants a final line end after the END line; the copy carries it. The block is
     // sized for it first, so the text is never moved to a larger block that is freed unwiped.
     std::string text;
@@ -152,10 +189,10 @@ struct Entry {
 
     // The whole DER must be one certificate: nothing is left after it.
     const unsigned char* cursor = pem.data;
-    const X509Ptr cert{d2i_X509(nullptr, &cursor, pem.len)};
+    X509Ptr cert{d2i_X509(nullptr, &cursor, pem.len)};
     if (!cert || cursor != pem.data + pem.len)
         return std::unexpected(TlsFault::CaNotCertificates);
-    if (X509_check_ca(cert.get()) == 0)
+    if (require_authority && X509_check_ca(cert.get()) == 0)
         return std::unexpected(TlsFault::CaNotAuthority);
 
     Entry entry;
@@ -176,13 +213,9 @@ struct Entry {
         return std::unexpected(TlsFault::CaNotCertificates);
     entry.sha256 = hex_lower(*digest);
 
-    const Asn1TimePtr epoch{ASN1_TIME_set(nullptr, 0)};
-    int days = 0;
-    int seconds = 0;
-    const ASN1_TIME* not_after = X509_get0_notAfter(cert.get());
-    if (!epoch || !not_after || ASN1_TIME_diff(&days, &seconds, epoch.get(), not_after) != 1)
+    if (!epoch_seconds(X509_get0_notAfter(cert.get()), entry.not_after) ||
+        !epoch_seconds(X509_get0_notBefore(cert.get()), entry.not_before))
         return std::unexpected(TlsFault::CaNotCertificates);
-    entry.not_after = static_cast<std::int64_t>(days) * kSecondsPerDay + seconds;
 
     // Written again from the verified DER, so the text is canonical.
     const BioPtr out{BIO_new(BIO_s_mem())};
@@ -193,14 +226,16 @@ struct Entry {
     if (written_size <= 0 || written == nullptr)
         return std::unexpected(TlsFault::CaNotCertificates);
     entry.pem.assign(written, static_cast<std::size_t>(written_size));
+    entry.cert = std::move(cert);
     return entry;
 }
 
 /// Every certificate of a bundle in order, or the first fault. The size is bounded before any
 /// parsing.
-[[nodiscard]] std::expected<std::vector<Entry>, TlsFault> read_bundle(std::string_view pem) {
-    if (pem.size() > kMaxCaBundleBytes)
-        return std::unexpected(TlsFault::CaTooLarge);
+[[nodiscard]] std::expected<std::vector<Entry>, TlsFault> read_bundle(std::string_view pem,
+                                                                      const BundleRules& rules) {
+    if (pem.size() > rules.max_bytes)
+        return std::unexpected(rules.too_large);
     std::vector<Entry> entries;
     std::size_t pos = 0;
     for (;;) {
@@ -209,25 +244,91 @@ struct Entry {
         if (pos == pem.size())
             break;
         if (!pem.substr(pos).starts_with(kBegin))
-            return std::unexpected(TlsFault::CaNotCertificates);
+            return std::unexpected(rules.not_certificates);
         const auto end = pem.find(kEnd, pos + kBegin.size());
         if (end == std::string_view::npos)
-            return std::unexpected(TlsFault::CaNotCertificates);
+            return std::unexpected(rules.not_certificates);
         const auto stop = end + kEnd.size();
         const auto block = pem.substr(pos, stop - pos);
         if (block.find(kBeginPrefix, kBegin.size()) != std::string_view::npos)
-            return std::unexpected(TlsFault::CaNotCertificates);
-        auto entry = read_block(block);
+            return std::unexpected(rules.not_certificates);
+        auto entry = read_block(block, rules.require_authority);
         if (!entry)
-            return std::unexpected(entry.error());
-        if (entries.size() == kMaxCaCertificates)
-            return std::unexpected(TlsFault::CaTooMany);
+            return std::unexpected(entry.error() == TlsFault::CaNotCertificates
+                                       ? rules.not_certificates
+                                       : entry.error());
+        if (entries.size() == rules.max_certificates)
+            return std::unexpected(rules.too_many);
         entries.push_back(std::move(*entry));
         pos = stop;
     }
     if (entries.empty())
-        return std::unexpected(TlsFault::CaNotCertificates);
+        return std::unexpected(rules.not_certificates);
     return entries;
+}
+
+/// The canonical text of a bundle read under `rules`. The canonical text has 64-column lines, so
+/// it can be longer than a bundle within the limit. `read` receives the certificates when asked.
+[[nodiscard]] std::expected<std::string, TlsFault>
+canonical_bundle(std::string_view pem, const BundleRules& rules, std::vector<Entry>* read = nullptr) {
+    auto entries = read_bundle(pem, rules);
+    if (!entries)
+        return std::unexpected(entries.error());
+    std::string out;
+    for (const auto& e : *entries)
+        out += e.pem;
+    if (out.size() > rules.max_bytes)
+        return std::unexpected(rules.too_large);
+    if (read != nullptr)
+        *read = std::move(*entries);
+    return out;
+}
+
+/// An RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 key.
+[[nodiscard]] bool is_supported_key(const EVP_PKEY* key) {
+    switch (EVP_PKEY_get_base_id(key)) {
+    case EVP_PKEY_RSA:
+        return EVP_PKEY_get_bits(key) >= 2048;
+    case EVP_PKEY_ED25519:
+        return true;
+    case EVP_PKEY_EC: {
+        std::array<char, 32> group{};
+        std::size_t length = 0;
+        if (EVP_PKEY_get_utf8_string_param(key, OSSL_PKEY_PARAM_GROUP_NAME, group.data(),
+                                           group.size(), &length) != 1)
+            return false;
+        const std::string_view curve(group.data(), length);
+        return curve == "prime256v1" || curve == "secp384r1" || curve == "secp521r1";
+    }
+    default:
+        return false;
+    }
+}
+
+/// The first fault of a client chain read in order: our certificate must be allowed for client use
+/// with a supported key, each later one must be an authority that signed the one before, and every
+/// certificate that is not self-signed must carry a signature of at least 112 security bits (a
+/// SHA-1 or MD5 signature has fewer; a failed read of the signature refuses).
+[[nodiscard]] std::optional<TlsFault> judge_client_chain(const std::vector<Entry>& chain) {
+    X509* leaf = chain.front().cert.get();
+    const EVP_PKEY* key = X509_get0_pubkey(leaf);
+    if (key == nullptr || !is_supported_key(key) ||
+        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)
+        return TlsFault::ClientCertificateUnusable;
+    for (std::size_t i = 1; i < chain.size(); ++i) {
+        X509* issuer = chain[i].cert.get();
+        X509* subject = chain[i - 1].cert.get();
+        EVP_PKEY* issuer_key = X509_get0_pubkey(issuer);
+        if (X509_check_ca(issuer) == 0 || X509_check_issued(issuer, subject) != X509_V_OK ||
+            issuer_key == nullptr || X509_verify(subject, issuer_key) != 1)
+            return TlsFault::ClientChainOrder;
+    }
+    int bits = 0;
+    for (const auto& [pem, sha256, not_before, not_after, x] : chain)
+        if (X509_self_signed(x.get(), 1) != 1 &&
+            (X509_get_signature_info(x.get(), nullptr, nullptr, &bits, nullptr) != 1 || bits < 112))
+            return TlsFault::ClientCertificateUnusable;
+    return std::nullopt;
 }
 
 // ── Pins ─────────────────────────────────────────────────────────────────────
@@ -283,20 +384,40 @@ void append_field(std::string& out, std::string_view field) {
     out.append(field);
 }
 
+/// The canonical text of a client chain. `judge_policy` also applies judge_client_chain: key type
+/// and size, client purpose, chain order and signatures. Off, the chain is read by its form only.
+[[nodiscard]] std::expected<std::string, TlsFault> client_chain_text(std::string_view pem,
+                                                                     bool judge_policy) {
+    const ErrorQueueGuard errors;
+    std::vector<Entry> chain;
+    auto text = canonical_bundle(pem, kClientRules, &chain);
+    if (!text)
+        return text;
+    if (judge_policy) {
+        if (const auto fault = judge_client_chain(chain))
+            return std::unexpected(*fault);
+    }
+    return text;
+}
+
 } // namespace
 
 std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem) {
     const ErrorQueueGuard errors;
-    auto entries = read_bundle(pem);
-    if (!entries)
-        return std::unexpected(entries.error());
-    std::string out;
-    for (const auto& e : *entries)
-        out += e.pem;
-    // The canonical text has 64-column lines, so it can be longer than a bundle within the limit.
-    if (out.size() > kMaxCaBundleBytes)
-        return std::unexpected(TlsFault::CaTooLarge);
-    return out;
+    return canonical_bundle(pem, kCaRules);
+}
+
+std::expected<std::string, TlsFault> canonical_client_chain(std::string_view pem) {
+    return client_chain_text(pem, true);
+}
+
+bool is_client_key_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > kMaxClientKeyNameChars || name.front() == '_' ||
+        name.front() == '-')
+        return false;
+    return std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
 }
 
 std::expected<std::vector<std::string>, TlsFault> canonical_pins(std::vector<std::string> pins) {
@@ -312,10 +433,15 @@ std::expected<std::vector<std::string>, TlsFault> canonical_pins(std::vector<std
     return pins;
 }
 
-std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
+namespace {
+
+/// The one set of rules behind validate_tls and validate_stored_tls. `judge_policy` is the policy of
+/// the client chain's certificates, the only rule that differs.
+[[nodiscard]] std::optional<TlsFault> check_tls(const TlsSettings& settings, bool judge_policy) {
     if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)
         return TlsFault::NotCanonical;
-    if (!settings.narrows_trust() && settings.min_version == TlsFloor::Tls12)
+    if (!settings.narrows_trust() && !settings.has_client_certificate() &&
+        settings.min_version == TlsFloor::Tls12)
         return TlsFault::Empty;
     if (!settings.ca_pem.empty()) {
         const auto bundle = canonical_ca_bundle(settings.ca_pem);
@@ -331,7 +457,28 @@ std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
         if (*pins != settings.spki_pins)
             return TlsFault::NotCanonical;
     }
+    if (settings.has_client_certificate()) {
+        if (settings.client_cert_pem.empty() || settings.client_key.empty())
+            return TlsFault::ClientPairIncomplete;
+        const auto chain = client_chain_text(settings.client_cert_pem, judge_policy);
+        if (!chain)
+            return chain.error();
+        if (*chain != settings.client_cert_pem)
+            return TlsFault::NotCanonical;
+        if (!is_client_key_name(settings.client_key))
+            return TlsFault::ClientKeyName;
+    }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
+    return check_tls(settings, true);
+}
+
+std::optional<TlsFault> validate_stored_tls(const TlsSettings& settings) {
+    return check_tls(settings, false);
 }
 
 std::optional<std::string> tls_trust_digest(const TlsSettings& settings) {
@@ -349,7 +496,7 @@ std::optional<std::string> tls_trust_digest(const TlsSettings& settings) {
 
 std::vector<CaCertificateInfo> describe_ca_bundle(std::string_view pem) {
     const ErrorQueueGuard errors;
-    const auto entries = read_bundle(pem);
+    const auto entries = read_bundle(pem, kCaRules);
     if (!entries)
         return {};
     std::vector<CaCertificateInfo> out;
@@ -357,6 +504,15 @@ std::vector<CaCertificateInfo> describe_ca_bundle(std::string_view pem) {
     for (const auto& e : *entries)
         out.push_back(CaCertificateInfo{e.sha256, e.not_after});
     return out;
+}
+
+std::optional<ClientCertificateInfo> describe_client_certificate(std::string_view pem) {
+    const ErrorQueueGuard errors;
+    const auto entries = read_bundle(pem, kClientRules);
+    if (!entries)
+        return std::nullopt;
+    const auto& leaf = entries->front();
+    return ClientCertificateInfo{leaf.sha256, leaf.not_before, leaf.not_after};
 }
 
 bool peer_key_is_pinned(const ssl_st* session, const std::vector<std::string>& pins) noexcept {

@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated) · leg-hash dcc94fce5269
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-31 · interactive user (elevated) · leg-hash 3f729fd29101
 == action=os_name
 os_name|Windows 11 Pro
 [result_status] UNDECLARED / UNKNOWN / 
@@ -16,23 +16,27 @@ os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|747487
-uptime_display|8d 15h 38m
+uptime_seconds|1726805
+uptime_display|19d 23h 40m
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_display_version
 os_display_version|26H2
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
 
 == action=timezone
 timezone|GMT Standard Time
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
 
 == action=last_boot
-last_boot_epoch|1796954448
-[result_status] OK / FULL /
+last_boot_epoch|1796954443
+[result_status] OK / FULL / 
 
 == action=install_date
 install_date_epoch|1777276105
-[result_status] OK / FULL /
+[result_status] OK / FULL / 
+
+== action=support_end
+status|support_end|unsupported|windows:os_info:support_end:unsupported
+[result_status] UNAVAILABLE / PARTIAL / windows:os_info:support_end:unsupported
 

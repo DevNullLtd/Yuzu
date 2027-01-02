@@ -11,6 +11,7 @@
 #include "outbound_connection_pg_support.hpp"
 #include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
 #include "outbound_credential_trial.hpp"
+#include "outbound_request_support.hpp" // the client key fixture
 #include "fake_vendor/fake_vendor.hpp"
 #include "outbound_transport.hpp"
 #include "test_route_sink.hpp"
@@ -19,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/server.hpp> // Config
+#include <yuzu/server/auth.hpp>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
@@ -41,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace yuzu::server;
@@ -69,8 +72,9 @@ const bool kSigpipeIgnored = [] {
 }();
 
 /// The transport config of the credential test: short plain-http calls to the loopback listener.
-TransportConfig trial_transport_config() {
+TransportConfig trial_transport_config(std::shared_ptr<const AddressRules> rules = {}) {
     TransportConfig c;
+    c.address_rules = std::move(rules);
     c.connect_timeout = std::chrono::seconds(1);
     c.read_timeout = std::chrono::seconds(5);
     c.write_timeout = std::chrono::seconds(5);
@@ -157,6 +161,29 @@ std::string token_body(std::string_view token) {
            R"(","token_type":"Bearer","expires_in":1799})";
 }
 
+/// This server's own addresses as a test sets them. `rules()` borrows this object, so it must
+/// outlive every call that reads them. `unknown` makes every read answer "could not be
+/// determined"; `fail_on_read` (1 up) makes that one read do so.
+struct OwnSet {
+    std::vector<std::string> addresses;
+    bool unknown{false};
+    int fail_on_read{0};
+    std::atomic<int> reads{0};
+    [[nodiscard]] std::shared_ptr<const AddressRules> rules() {
+        AddressRules r;
+        r.own_addresses = [this]() -> std::optional<std::set<net::IpAddr>> {
+            const int n = ++reads;
+            if (unknown || n == fail_on_read)
+                return std::nullopt;
+            std::set<net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*net::parse_ip_addr(text));
+            return out;
+        };
+        return std::make_shared<const AddressRules>(std::move(r));
+    }
+};
+
 struct Harness {
     yuzu::test::AdminStoreFixture pg;
 
@@ -199,10 +226,14 @@ struct Harness {
 
     bool wire_auth{true};
     bool wire_store{true};
+    /// Where a write that names a client certificate loads its key. Null = not wired.
+    const ClientIdentitySource* identities{nullptr};
     /// When set, the routes' auth, permission and same-site session come from these real gates
     /// instead of the fakes.
     AuthRoutes* real_gates{nullptr};
     int pool_size{kHostLookupPoolSize};
+    /// The address rules of the host check and of the credential test's transport. Null = none.
+    std::shared_ptr<const AddressRules> rules;
 
     OutboundConnectionRoutes routes;
     TestRouteSink sink; // after the route owner
@@ -226,7 +257,7 @@ struct Harness {
             std::unique_ptr<OutboundTransport> transport = std::move(next_transport);
             if (!transport)
                 transport = std::make_unique<HttplibOutboundTransport>(
-                    trial_transport_config(), loopback_lookup(),
+                    trial_transport_config(rules), loopback_lookup(),
                     std::make_shared<net::ResolverPool>());
             if (vendor_options) {
                 vendor = std::make_unique<fv::Listener>(std::move(*vendor_options));
@@ -255,6 +286,7 @@ struct Harness {
             config.url_scheme = "http";
             config.policy = DestinationPolicy::legacy_delivery();
             config.deadline = trial_deadline;
+            config.client_identities = identities;
             trial = std::make_unique<CredentialTrial>(std::move(config));
             deps.trial = trial.get();
         }
@@ -330,6 +362,8 @@ struct Harness {
                                       it == answers_by_name.end() ? answers : it->second};
         };
         deps.resolver_pool = std::make_shared<net::ResolverPool>(pool_size);
+        deps.client_identities = identities;
+        deps.address_rules = rules;
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -1161,6 +1195,220 @@ TEST_CASE("outbound connection routes[pg]: a full lookup pool is a retryable 503
     CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
     CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"failure"});
     CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: this server's own address is refused on create and on "
+          "a host change",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+
+    // The name resolves to an address this server holds: refused, nothing stored, no address shown.
+    own.addresses = {"93.184.216.34"};
+    const auto mine = h.call("POST", kBase, create_body().dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the host must be a public address that is "
+                               "not one of this server's own");
+    CHECK(mine->body.find("93.184.216.34") == std::string::npos);
+    CHECK(h.count() == 0);
+    CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"denied"});
+    CHECK(own.reads == 1);
+
+    // A literal is judged by the same rules.
+    own.addresses = {"93.184.216.40"};
+    auto literal = create_body("literal");
+    literal["host"] = "93.184.216.40";
+    CHECK(h.call("POST", kBase, literal.dump())->status == 400);
+    CHECK(h.count() == 0);
+
+    // Another address: stored. A replace that keeps the host reads nothing.
+    own.addresses = {"93.184.216.99"};
+    const auto id = h.create(create_body());
+    const int reads_after_create = own.reads;
+    auto same = replace_body(h.stored(id));
+    same["allowed_definitions"] = json::array();
+    CHECK(h.call("PUT", path_of(id), same.dump())->status == 200);
+    CHECK(own.reads == reads_after_create);
+
+    // A replace with a new host that resolves to an own address is refused and changes nothing.
+    h.answers_by_name["other.example.com"] = {"93.184.216.99"};
+    auto moved = replace_body(h.stored(id));
+    moved["host"] = "other.example.com";
+    moved["credential"] = {{"secret", "tok-new"}};
+    const auto refused = h.call("PUT", path_of(id), moved.dump());
+    CHECK(refused->status == 400);
+    CHECK(h.stored(id).spec.host == "records.example.com");
+    CHECK(own.reads == reads_after_create + 1);
+
+    // A private address is refused by its class, before the own set is read.
+    h.answers_by_name["other.example.com"] = {"10.0.0.5"};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 400);
+    CHECK(own.reads == reads_after_create + 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: an unreadable own-address set is a retryable 503 on "
+          "create and on a host change",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    const auto id = h.create(create_body());
+    own.unknown = true;
+
+    const auto refused = h.call("POST", kBase, create_body("second").dump());
+    INFO(refused->body);
+    CHECK(refused->status == 503);
+    CHECK(reason_of(*refused) == "own_addresses_unavailable");
+    CHECK(message_of(*refused) == "this server's own addresses could not be determined");
+    CHECK(json::parse(refused->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.count() == 1);
+    CHECK(h.results("outbound.connection.create").back() == "failure");
+    CHECK(h.audit.back().detail.find("reason=own_addresses_unavailable") != std::string::npos);
+
+    auto moved = replace_body(h.stored(id));
+    moved["host"] = "other.example.com";
+    moved["credential"] = {{"secret", "tok-new"}};
+    const auto replace = h.call("PUT", path_of(id), moved.dump());
+    CHECK(replace->status == 503);
+    CHECK(reason_of(*replace) == "own_addresses_unavailable");
+    CHECK(h.stored(id).spec.host == "records.example.com");
+
+    // A replace that keeps the host reads nothing, so it still succeeds.
+    auto kept = replace_body(h.stored(id));
+    kept["allowed_definitions"] = json::array();
+    const int reads_before = own.reads;
+    CHECK(h.call("PUT", path_of(id), kept.dump())->status == 200);
+    CHECK(own.reads == reads_before);
+}
+
+TEST_CASE("outbound connection routes[pg]: a write answered own_addresses_unavailable logs one "
+          "warning with no address and no secret",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    // The warning is throttled per process by slug: this slug is used by this case only.
+    const std::string slug = "own_write_warning";
+    OwnSet own;
+    own.addresses = {"93.184.216.34"};
+    own.unknown = true;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    LogCapture logs;
+    const auto first = h.call("POST", kBase, create_body(slug).dump());
+    const auto second = h.call("POST", kBase, create_body(slug).dump());
+    const std::string text = logs.text();
+    CHECK(first->status == 503);
+    CHECK(second->status == 503);
+    const auto count = [&text](std::string_view needle) {
+        std::size_t n = 0;
+        for (auto at = text.find(needle); at != std::string::npos;
+             at = text.find(needle, at + needle.size()))
+            ++n;
+        return n;
+    };
+    CHECK(count("this server's network interfaces could not be read") == 1);
+    CHECK(count(slug) == 1);
+    CHECK(text.find("93.184.216.34") == std::string::npos);
+    CHECK(text.find("tok-123456") == std::string::npos);
+}
+
+TEST_CASE("outbound connection routes[pg]: rules with no own-address reader refuse a create",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    Harness h;
+    h.rules = std::make_shared<const AddressRules>();
+    h.start();
+    const auto none = h.call("POST", kBase, create_body().dump());
+    CHECK(none->status == 503);
+    CHECK(reason_of(*none) == "own_addresses_unavailable");
+    CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: no rules leave the host check to the address class",
+          "[pg][outbound_connection_routes][outbound_address_rules]") {
+    Harness h;
+    h.start();
+    CHECK(h.call("POST", kBase, create_body().dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: the token host is judged against this server's own "
+          "addresses too",
+          "[pg][outbound_connection_routes][outbound_oauth][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+
+    // The connection host passes; the token host resolves to an own address.
+    h.answers_by_name["auth.example.com"] = {"93.184.216.35"};
+    own.addresses = {"93.184.216.35"};
+    const auto mine = h.call("POST", kBase, oauth_create_body().dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the token host must be a public address that "
+                               "is not one of this server's own");
+    CHECK(mine->body.find("93.184.216.35") == std::string::npos);
+    CHECK(h.count() == 0);
+    CHECK(own.reads == 2); // one read for each judgement
+    CHECK(h.audit.back().detail.find("reason=token_destination_refused") != std::string::npos);
+
+    // The set is readable for the connection host and not for the token host.
+    own.reads = 0;
+    own.fail_on_read = 2;
+    const auto blind = h.call("POST", kBase, oauth_create_body().dump());
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(h.count() == 0);
+
+    // Not an own address: stored.
+    own.fail_on_read = 0;
+    own.addresses = {"93.184.216.77"};
+    CHECK(h.call("POST", kBase, oauth_create_body().dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace that moves only the token host judges it "
+          "against this server's own addresses",
+          "[pg][outbound_connection_routes][outbound_oauth][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    h.start();
+    own.addresses = {"93.184.216.77"};
+    const auto id = h.create(oauth_create_body());
+    own.reads = 0;
+
+    auto moved = oauth_replace_body(h.stored(id));
+    moved["oauth"]["token_host"] = "auth2.example.com";
+    moved["credential"] = {{"user", "client-id-1"}, {"secret", "client-secret-value"}};
+
+    // The new token host is the server's own: refused, nothing changes, one read.
+    h.answers_by_name["auth2.example.com"] = {"93.184.216.77"};
+    const auto mine = h.call("PUT", path_of(id), moved.dump());
+    CHECK(mine->status == 400);
+    CHECK(message_of(*mine) == "destination refused: the token host must be a public address that "
+                               "is not one of this server's own");
+    CHECK(mine->body.find("93.184.216.77") == std::string::npos);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth.example.com");
+    CHECK(h.stored(id).revision == 1);
+    CHECK(own.reads == 1);
+    CHECK(h.audit.back().detail.find("reason=token_destination_refused") != std::string::npos);
+
+    // The set cannot be determined: 503, retryable, nothing changes.
+    own.unknown = true;
+    const auto blind = h.call("PUT", path_of(id), moved.dump());
+    INFO(blind->body);
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(json::parse(blind->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth.example.com");
+    CHECK(h.stored(id).revision == 1);
+    CHECK(h.audit.back().detail.find("reason=own_addresses_unavailable") != std::string::npos);
+
+    // Another address, and the set readable again: stored.
+    own.unknown = false;
+    own.addresses = {"93.184.216.78"};
+    CHECK(h.call("PUT", path_of(id), moved.dump())->status == 200);
+    CHECK(h.stored(id).spec.oauth.token_host == "auth2.example.com");
 }
 
 TEST_CASE("outbound connection routes[pg]: a refused body writes one denied row",
@@ -2395,7 +2643,8 @@ TEST_CASE("outbound connection routes[pg]: the token host is judged like the hos
     const auto private_name = h.call("POST", kBase, oauth_create_body().dump());
     CHECK(private_name->status == 400);
     CHECK(message_of(*private_name) ==
-          "destination refused: the token host must be a public address");
+          "destination refused: the token host must be a public address that is not one of this "
+          "server's own");
     CHECK(private_name->body.find("10.0.0.5") == std::string::npos);
     CHECK(h.count() == 0);
     CHECK(h.results("outbound.connection.create") == std::vector<std::string>{"denied"});
@@ -2799,6 +3048,44 @@ TEST_CASE("outbound connection routes[pg]: a credential test answers 200 with on
     CHECK(first->request_head.find(base64_of(std::string{kLiveUser} + ":" + kLiveSecret)) ==
           std::string::npos);
     CHECK(first->request_body.starts_with("grant_type=client_credentials"));
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test sends nothing to this server's own "
+          "address or when its own addresses are unreadable",
+          "[pg][outbound_connection_routes][outbound_trial][outbound_address_rules]") {
+    OwnSet own;
+    Harness h;
+    h.rules = own.rules();
+    fv::ListenerOptions options;
+    options.scripts.push_back(fv::Script::token_response("vendor-token-1", 1799));
+    h.use_vendor(std::move(options));
+    h.start();
+    const auto control = trial_connection(h, "own_control");
+    const auto mine = trial_connection(h, "own_mine");
+    const auto blind = trial_connection(h, "own_blind");
+    const auto unreadable = [&](const httplib::Response& res) {
+        INFO(res.body);
+        REQUIRE(res.status == 200);
+        CHECK(data_of(res).at("result") == "unavailable");
+        CHECK(data_of(res).at("status_class") == "none");
+    };
+
+    // Not an own address: the call is made.
+    own.addresses = {"192.0.2.1"};
+    const auto ok = run_test(h, control);
+    REQUIRE(ok->status == 200);
+    CHECK(data_of(*ok).at("result") == "ok");
+    CHECK(h.vendor->accepted() == 1);
+
+    // The vendor's address is the server's own: nothing is sent.
+    own.addresses = {"127.0.0.1"};
+    unreadable(*run_test(h, mine));
+    // The set cannot be read: nothing is sent.
+    own.addresses = {"192.0.2.1"};
+    own.unknown = true;
+    unreadable(*run_test(h, blind));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(h.vendor->accepted() == 1);
 }
 
 TEST_CASE("outbound connection routes[pg]: a credential test refused before the call sends "
@@ -3485,6 +3772,10 @@ json tls_of(const Connection& c) {
     tls["ca_pem"] = c.spec.tls->ca_pem;
     tls["spki_pins"] = c.spec.tls->spki_pins;
     tls["min_version"] = std::string{name(c.spec.tls->min_version)};
+    if (c.spec.tls->has_client_certificate()) {
+        tls["client_cert_pem"] = c.spec.tls->client_cert_pem;
+        tls["client_key"] = c.spec.tls->client_key;
+    }
     return tls;
 }
 
@@ -3677,8 +3968,8 @@ TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of th
     CHECK(bare_put->status == 200);
 }
 
-TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until ca_certificates "
-          "is left out",
+TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until its read-only "
+          "members are left out",
           "[pg][outbound_connection_routes][outbound_tls]") {
     Harness h;
     h.start();
@@ -3687,25 +3978,32 @@ TEST_CASE("outbound connection routes[pg]: the tls object as read is refused unt
     const auto read = json::parse(h.get("/" + std::to_string(id))->body)["data"]["tls"];
     REQUIRE(read.is_object());
     REQUIRE(read.contains("ca_certificates"));
+    REQUIRE(read.contains("client_certificate"));
 
-    // Sent back exactly as read: the read-only member is refused as an unknown key, one denied row,
-    // nothing written.
+    // Sent back exactly as read, and with one of the two read-only members left out: each of them
+    // is refused as an unknown key, one denied row, nothing written.
     auto echoed = replace_body(before);
     echoed["tls"] = read;
-    h.audit.clear();
-    const auto refused = h.call("PUT", path_of(id), echoed.dump());
-    INFO(refused->body);
-    CHECK(refused->status == 400);
-    CHECK(reason_of(*refused) == "bad_body");
-    CHECK(message_of(*refused).find("optional ca_pem, spki_pins and min_version") !=
-          std::string::npos);
-    REQUIRE(h.audit.size() == 1);
-    CHECK(h.audit[0].result == "denied");
-    CHECK(h.stored(id).revision == before.revision);
+    for (const char* left_out : {"", "ca_certificates", "client_certificate"}) {
+        CAPTURE(left_out);
+        auto body = echoed;
+        body["tls"].erase(left_out);
+        h.audit.clear();
+        const auto refused = h.call("PUT", path_of(id), body.dump());
+        INFO(refused->body);
+        CHECK(refused->status == 400);
+        CHECK(reason_of(*refused) == "bad_body");
+        CHECK(message_of(*refused).find("min_version, client_cert_pem and client_key") !=
+              std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.stored(id).revision == before.revision);
+    }
 
-    // The same object without it is accepted and keeps the settings.
+    // The same object without either is accepted and keeps the settings.
     auto accepted = echoed;
     accepted["tls"].erase("ca_certificates");
+    accepted["tls"].erase("client_certificate");
     const auto done = h.call("PUT", path_of(id), accepted.dump());
     INFO(done->body);
     REQUIRE(done->status == 200);
@@ -3822,12 +4120,25 @@ TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without ech
          "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)"},
         {json{{"min_version", "1.1"}}, "bad_body", "tls.min_version must be 1.2 or 1.3"},
         {json{{marker, 1}}, "bad_body",
-         "tls must be null or an object with optional ca_pem, spki_pins and min_version"},
+         "tls must be null or an object with optional ca_pem, spki_pins, min_version, "
+         "client_cert_pem and client_key"},
+        {json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem must hold only PEM certificates"},
+        // The certificate is judged first, so a usable one is needed for the key name to be.
+        {json{{"client_cert_pem", yuzu::test::make_client_material().cert_pem},
+              {"client_key", key_block}},
+         "bad_body",
+         "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, starting "
+         "with a letter or a digit"},
+        {json{{"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem and tls.client_key must be sent together"},
         // Every member at its default: well formed, but no settings at all.
         {json::object(), "bad_tls",
-         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
         {json{{"min_version", "1.2"}}, "bad_tls",
-         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
     };
     for (std::size_t i = 0; i < cases.size(); ++i) {
         INFO("case " << i);
@@ -3883,4 +4194,553 @@ TEST_CASE("outbound connection routes[pg]: an oauth connection takes tls setting
     INFO(put->body);
     REQUIRE(put->status == 200);
     CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}
+
+// ---- client certificate and key name ----
+namespace {
+
+/// The `tls` object that names the fixture's certificate and key.
+json client_tls_object(const yuzu::test::ClientIdentityFixture& fixture) {
+    const auto settings = fixture.settings();
+    return json{{"client_cert_pem", settings.client_cert_pem}, {"client_key", settings.client_key}};
+}
+
+/// Does any text of `texts` hold one of the fixture's secrets (the key's first Base64 line, the
+/// key folder) or a private key block?
+bool shows_secret(const yuzu::test::ClientIdentityFixture& fixture,
+                  const std::vector<std::string>& texts) {
+    for (const auto& text : texts) {
+        if (text.find("PRIVATE KEY") != std::string::npos)
+            return true;
+        for (const auto& secret : fixture.secrets())
+            if (text.find(secret) != std::string::npos)
+                return true;
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate is loaded once, before the host "
+          "lookup and the store write, then stored, shown and audited",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    std::atomic<int> lookups_at_load{-1};
+    std::atomic<std::size_t> stored_at_load{99};
+    source.on_load = [&] {
+        lookups_at_load = h.lookups->load();
+        const auto rows = h.pg.store->list();
+        stored_at_load = rows ? rows->size() : 98;
+    };
+
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto made = h.call("POST", kBase, body.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    CHECK(source.loads() == 1);
+    CHECK(lookups_at_load == 0);
+    CHECK(stored_at_load == 0);
+    CHECK(h.lookups->load() >= 1);
+    REQUIRE(source.asked().size() == 1);
+    CHECK(source.asked()[0].client_key == fixture.key_name());
+    CHECK(source.asked()[0].client_cert_pem == fixture.settings().client_cert_pem);
+
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+    const auto stored = h.stored(id).spec.tls;
+    REQUIRE(stored.has_value());
+    CHECK(stored->client_cert_pem == fixture.settings().client_cert_pem);
+    CHECK(stored->client_key == fixture.key_name());
+    const auto info = describe_client_certificate(stored->client_cert_pem);
+    REQUIRE(info.has_value());
+    const auto& view = data.at("tls");
+    CHECK(view.at("client_cert_pem") == stored->client_cert_pem);
+    CHECK(view.at("client_key") == fixture.key_name());
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_before") == info->not_before);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == data);
+
+    // Both rows name the digest start, the key's name and the end; none holds the text.
+    REQUIRE(h.audit.size() == 2);
+    const std::string words = ",client_cert:" + info->sha256.substr(0, 16) + ",client_key:" +
+                              fixture.key_name() +
+                              ",client_cert_not_after:" + std::to_string(info->not_after) + " ";
+    std::vector<std::string> rows;
+    for (const auto& row : h.audit) {
+        CHECK(row.detail.find(words) != std::string::npos);
+        CHECK(row.detail.find("BEGIN") == std::string::npos);
+        rows.push_back(row.line());
+    }
+    CHECK_FALSE(shows_secret(fixture, rows));
+    CHECK_FALSE(shows_secret(fixture, {made->body, logs.text()}));
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate whose key cannot be used is refused "
+          "before anything is looked up or stored",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        ClientIdentityFault fault;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         ClientIdentityFault::KeyUnavailable},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, ClientIdentityFault::KeyUnavailable},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         ClientIdentityFault::CertificateExpired},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        auto create = create_body("mtls");
+        create["tls"] = client_tls_object(fixture);
+        auto replace = replace_body(before);
+        replace["tls"] = client_tls_object(fixture);
+        struct Request {
+            std::string method;
+            std::string path;
+            json body;
+        };
+        const std::vector<Request> requests{{"POST", kBase, create}, {"PUT", path_of(id), replace}};
+        for (const auto& request : requests) {
+            INFO(request.method);
+            h.audit.clear();
+            const int loads = source.loads();
+            const int lookups = h.lookups->load();
+            const auto res = h.call(request.method, request.path, request.body.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_client_key");
+            CHECK(message_of(*res) == client_identity_fault_text(c.fault));
+            CHECK(source.loads() == loads + 1);
+            CHECK(h.lookups->load() == lookups);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].result == "denied");
+            CHECK(h.audit[0].detail.find("reason=bad_client_key") != std::string::npos);
+            CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line(), logs.text()}));
+        }
+        c.mend_it();
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+    // Mended, the same write goes through.
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    CHECK(h.call("POST", kBase, create.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: with a client certificate and an unreadable own-address "
+          "set, the key is judged first and each refusal writes one row",
+          "[pg][outbound_connection_routes][outbound_client_cert][outbound_address_rules]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    OwnSet own;
+    own.unknown = true;
+    Harness h;
+    h.identities = &source;
+    h.rules = own.rules();
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+
+    // Both faults: the key answers, before any lookup or read of the own set.
+    fixture.remove_key();
+    const auto both = h.call("POST", kBase, body.dump());
+    INFO(both->body);
+    CHECK(both->status == 400);
+    CHECK(reason_of(*both) == "bad_client_key");
+    CHECK(h.lookups->load() == 0);
+    CHECK(own.reads == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+
+    // The key mended: the own set answers.
+    fixture.write_key();
+    h.audit.clear();
+    const auto blind = h.call("POST", kBase, body.dump());
+    INFO(blind->body);
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(own.reads == 1);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.count() == 0);
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate with no key source is a 503 and "
+          "stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    Harness h; // identities stays null
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto res = h.call("POST", kBase, body.dump());
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "client_key_source_unavailable");
+    CHECK(h.count() == 0);
+    CHECK(h.lookups->load() == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.audit[0].detail.find("reason=client_key_source_unavailable") != std::string::npos);
+    CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line()}));
+
+    // A write that names no client certificate needs no source.
+    CHECK(h.call("POST", kBase, create_body("plain").dump())->status == 201);
+    auto pins_only = create_body("pinned");
+    pins_only["tls"] = json{{"spki_pins", json::array({kTlsPinA})}};
+    CHECK(h.call("POST", kBase, pins_only.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test whose client key or certificate "
+          "cannot be used answers 409 and calls nobody",
+          "[pg][outbound_connection_routes][outbound_trial][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    auto& transport = h.use_scripted();
+    h.start();
+
+    // The token endpoint is at the connection's own host and port, so the test carries the client
+    // certificate and reads its key.
+    auto body = oauth_create_body("mtls_trial");
+    body["port"] = 443;
+    body["oauth"]["token_host"] = "records.example.com";
+    body["oauth"]["token_port"] = 443;
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                   stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                ->status == 200);
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        const char* reason;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         "client_key_unavailable"},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, "client_key_unavailable"},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         "client_certificate_expired"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        h.audit.clear();
+        const int loads = source.loads();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == c.reason);
+        CHECK(source.loads() == loads + 1);
+        CHECK(transport.calls == 0);
+        // The attempted row, then an outcome row that is a failure and not a caller's denial.
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail.find("reason=" + std::string{c.reason}) != std::string::npos);
+        CHECK_FALSE(shows_secret(
+            fixture, {res->body, h.audit[0].line(), h.audit[1].line(), logs.text()}));
+        const auto now = h.stored(id);
+        CHECK(now.revision == before.revision);
+        CHECK(now.next_revision == before.next_revision);
+        CHECK(now.next_staged_at == before.next_staged_at);
+        c.mend_it();
+    }
+    // No call was made, so the minute is not used: mended, the same test runs at once.
+    h.audit.clear();
+    const auto mended = run_test(h, id);
+    INFO(mended->body);
+    CHECK(mended->status == 200);
+    CHECK(transport.calls == 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a client certificate, "
+          "and null removes both parts",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    const auto before = h.stored(id);
+    const auto info = describe_client_certificate(before.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+    int loads = source.loads();
+    h.audit.clear();
+
+    // Left out: 409 tls_required, the key is not read, nothing changes.
+    const auto left_out = h.call("PUT", path_of(id), replace_body(before).dump());
+    CHECK(left_out->status == 409);
+    CHECK(reason_of(*left_out) == "tls_required");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+
+    // Stated as it is: the key is read once and the credential is kept.
+    h.audit.clear();
+    const auto kept = h.call("PUT", path_of(id), tls_replace_body(before).dump());
+    INFO(kept->body);
+    REQUIRE(kept->status == 200);
+    CHECK(source.loads() == loads + 1);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+    REQUIRE_FALSE(h.audit.empty());
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+    CHECK(h.audit.back().detail.find("tls_before") == std::string::npos);
+    loads = source.loads();
+
+    // Null removes the certificate and the key name together; no key is read, and the credential
+    // is not asked for again because a client certificate decides who we are, not who gets it.
+    auto remove = replace_body(h.stored(id));
+    remove["tls"] = nullptr;
+    h.audit.clear();
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK(source.loads() == loads);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+    CHECK(json::parse(put->body)["data"]["tls"].is_null());
+    REQUIRE_FALSE(h.audit.empty());
+    for (const auto& row : h.audit) {
+        CHECK(words_after(row.detail, " tls=") == "none");
+        CHECK(words_after(row.detail, " tls_before=").find("client_cert:" + info->sha256.substr(0, 16)) !=
+              std::string::npos);
+    }
+}
+
+namespace {
+
+/// An EC P-256 certificate issued by another name and signed with SHA-1: its chain, written as it
+/// is, holds a certificate that is not self-signed and has a weak signature.
+std::string sha1_issued_certificate() {
+    using namespace yuzu::test::client_fixture_detail;
+    const Owned<EVP_PKEY> key{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<EVP_PKEY> signer{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<X509> x{X509_new()};
+    REQUIRE((key && signer && x));
+    constexpr long kDay = 86400;
+    X509_set_version(x.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 3);
+    X509_gmtime_adj(X509_getm_notBefore(x.get()), -kDay);
+    X509_gmtime_adj(X509_getm_notAfter(x.get()), 365 * kDay);
+    X509_set_pubkey(x.get(), key.get());
+    const auto name_of = [](X509_NAME* name, const char* cn) {
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+    };
+    name_of(X509_get_subject_name(x.get()), "yuzu-test-client");
+    name_of(X509_get_issuer_name(x.get()), "yuzu-test-authority");
+    const auto add = [&x](int nid, const char* value) {
+        const Owned<X509_EXTENSION> ext{X509V3_EXT_conf_nid(nullptr, nullptr, nid, value)};
+        REQUIRE(ext);
+        REQUIRE(X509_add_ext(x.get(), ext.get(), -1) == 1);
+    };
+    add(NID_basic_constraints, "critical,CA:FALSE");
+    add(NID_key_usage, "critical,digitalSignature");
+    add(NID_ext_key_usage, "clientAuth");
+    REQUIRE(X509_sign(x.get(), signer.get(), EVP_sha1()) > 0);
+    const Owned<BIO> bio{BIO_new(BIO_s_mem())};
+    REQUIRE((bio && PEM_write_bio_X509(bio.get(), x.get()) == 1));
+    return bio_text(bio.get());
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate signed with SHA-1 is 400 bad_body at "
+          "create and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const json tls{{"client_cert_pem", sha1_issued_certificate()}, {"client_key", "vendor-a"}};
+    auto create = create_body("mtls");
+    create["tls"] = tls;
+    auto replace = replace_body(before);
+    replace["tls"] = tls;
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_body");
+        CHECK(message_of(*res) ==
+              "tls.client_cert_pem: the first certificate must be allowed for client use and hold an "
+              "RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 key; "
+              "no certificate that is not self-signed may be signed with SHA-1 or MD5");
+        CHECK(res->body.find("BEGIN") == std::string::npos);
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+}
+
+TEST_CASE("outbound connection routes[pg]: a pair that load refuses is 400 bad_client_key at create "
+          "and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    // The key file is sound; the source refuses the pair, as it does one the TLS library will not use.
+    source.fail_with(ClientIdentityFault::KeyUnavailable);
+
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    auto replace = replace_body(before);
+    replace["tls"] = client_tls_object(fixture);
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_client_key");
+        CHECK(message_of(*res) == client_identity_fault_text(ClientIdentityFault::KeyUnavailable));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+}
+
+TEST_CASE("outbound connection routes[pg]: a stored client chain that the write policy refuses is "
+          "listed and shown, and a replace that sends it back is a bad certificate",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto plain = h.create(create_body("plain"));
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+
+    // Our certificate twice: in canonical form, but the second is no authority that signed the first.
+    {
+        pg::PgConn conn{PQconnectdb(h.pg.db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult changed{PQexec(
+            conn.get(), ("UPDATE outbound_connection_store.connection_tls SET client_cert_pem = "
+                         "client_cert_pem || client_cert_pem WHERE connection_id = " +
+                         std::to_string(id))
+                            .c_str())};
+        REQUIRE(changed.ok());
+    }
+    const auto stored = h.stored(id);
+    REQUIRE(stored.spec.tls.has_value());
+    REQUIRE(validate_tls(*stored.spec.tls) == TlsFault::ClientChainOrder);
+    const auto info = describe_client_certificate(stored.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+
+    h.audit.clear();
+    const auto got = h.get("/" + std::to_string(id));
+    INFO(got->body);
+    REQUIRE(got->status == 200);
+    const auto view = json::parse(got->body)["data"]["tls"];
+    CHECK(view.at("client_cert_pem") == stored.spec.tls->client_cert_pem);
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+
+    const auto listed = h.get();
+    INFO(listed->body);
+    REQUIRE(listed->status == 200);
+    const auto rows = json::parse(listed->body)["data"];
+    CHECK(rows.at("total") == 2);
+    CHECK(h.get("/" + std::to_string(plain))->status == 200);
+
+    // Sending the chain back is a write: the policy applies and the text names the certificate.
+    const int loads = source.loads();
+    const auto put = h.call("PUT", path_of(id), tls_replace_body(stored).dump());
+    CHECK(put->status == 400);
+    CHECK(reason_of(*put) == "bad_body");
+    CHECK(message_of(*put) ==
+          "tls.client_cert_pem must hold the certificate first, then each certificate authority "
+          "that issued the one before it");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == stored.spec);
+}
+
+TEST_CASE("outbound connection routes[pg]: a private key pasted into the client fields is refused "
+          "and never repeated",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert][security]") {
+    LogCapture logs;
+    const std::string marker = "zzz-client-key-marker";
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----\n";
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const std::vector<json> tls_objects{
+        json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}},
+        json{{"client_cert_pem", key_block + "\n"}, {"client_key", key_block}},
+        json{{"client_cert_pem", "x"}, {"client_key", key_block}},
+    };
+    for (const auto& tls : tls_objects) {
+        auto create = create_body("pasted");
+        create["tls"] = tls;
+        auto replace = replace_body(before);
+        replace["tls"] = tls;
+        for (const auto& [method, path, request] :
+             {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+              std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+            h.audit.clear();
+            const auto res = h.call(method, path, request.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_body");
+            CHECK(res->body.find(marker) == std::string::npos);
+            CHECK(res->body.find("BEGIN") == std::string::npos);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].line().find(marker) == std::string::npos);
+            CHECK(h.audit[0].line().find("BEGIN") == std::string::npos);
+        }
+    }
+    CHECK(logs.text().find(marker) == std::string::npos);
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
 }

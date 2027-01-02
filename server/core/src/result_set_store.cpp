@@ -4,6 +4,7 @@
 
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "pg/pg_array.hpp"
+#include "pg/pg_collation_check.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
@@ -23,6 +24,7 @@
 #include <limits>
 #include <random>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace yuzu::server {
@@ -66,6 +68,21 @@ ResultSetStatus result_set_status_from(std::string_view s) {
     return ResultSetStatus::Materialized;
 }
 
+std::string_view parent_ordering_cause(ResultSetError error) noexcept {
+    switch (error) {
+    case ResultSetError::CollationMismatch:
+        return "version_mismatch";
+    case ResultSetError::CollationVersionUnknown:
+        return "version_unavailable";
+    case ResultSetError::InvalidParentIndex:
+        return "invalid_index";
+    case ResultSetError::ParentCoverageMismatch:
+        return "coverage_mismatch";
+    default:
+        return {};
+    }
+}
+
 const char* to_string(ResultSetError e) {
     switch (e) {
     case ResultSetError::NotFound:
@@ -80,6 +97,13 @@ const char* to_string(ResultSetError e) {
         return "RESULT_SET_PINNED";
     case ResultSetError::TooManyMembers:
         return "RESULT_SET_TOO_MANY_MEMBERS";
+    case ResultSetError::CatalogPermissionDenied:
+        return "RESULT_SET_CATALOG_PERMISSION_DENIED";
+    case ResultSetError::CollationMismatch:
+    case ResultSetError::CollationVersionUnknown:
+    case ResultSetError::InvalidParentIndex:
+    case ResultSetError::ParentCoverageMismatch:
+        return "RESULT_SET_ORDERING_UNAVAILABLE";
     case ResultSetError::DbError:
         return "RESULT_SET_DB_ERROR";
     case ResultSetError::NotReady:
@@ -363,7 +387,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
     row.agents_failed = req.agents_failed;
     row.agents_unanswered = req.agents_unanswered;
 
-    bool quota_exceeded = false;
+    auto failure = ResultSetError::DbError;
 
     bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         // Hard per-operator quota (design §3.3). A small race against a
@@ -384,7 +408,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
             return false;
         }
         if (to_int(PQgetvalue(qc.get(), 0, 0)) >= kMaxPerOwner) {
-            quota_exceeded = true;
+            failure = ResultSetError::QuotaExceeded;
             return false;
         }
 
@@ -404,6 +428,19 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
                 row.matcher, std::to_string(row.device_count), std::to_string(row.agents_failed),
                 std::to_string(row.agents_unanswered)});
         if (r1.status() != PGRES_TUPLES_OK || PQntuples(r1.get()) == 0) {
+            // The parent can be deleted after the read snapshot closes. Only this
+            // foreign key denotes a lost parent. Leave other write faults as DbError.
+            // Direct creation accepts caller-supplied source kinds. Classify the
+            // failure by the actual write and constraint, independent of that label.
+            if (r1 && row.parent_id && row.status == ResultSetStatus::Materialized) {
+                const char* state = PQresultErrorField(r1.get(), PG_DIAG_SQLSTATE);
+                const char* constraint = PQresultErrorField(r1.get(), PG_DIAG_CONSTRAINT_NAME);
+                if (state && std::string_view{state} == "23503" && constraint &&
+                    std::string_view{constraint} == "result_sets_parent_id_fkey") {
+                    failure = ResultSetError::NotFound;
+                    return false;
+                }
+            }
             spdlog::error("ResultSetStore::insert_row_impl: row insert failed: {}",
                           PQerrorMessage(conn));
             return false;
@@ -413,8 +450,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
     });
 
     if (!ok)
-        return std::unexpected(quota_exceeded ? ResultSetError::QuotaExceeded
-                                              : ResultSetError::DbError);
+        return std::unexpected(failure);
     return row;
 }
 
@@ -542,30 +578,29 @@ MembersPageSql build_members_page_sql(const std::string& id, const std::string& 
     return out;
 }
 
-std::expected<ResultSetStore::MembersPage, ResultSetError> ResultSetStore::members_checked(
-    const std::string& id, const std::string& cursor, int limit,
-    const authz::VisibleSet& visible) {
-    if (!open_)
-        return std::unexpected(ResultSetError::DbError);
-    if (limit <= 0)
-        limit = 1000;
-    if (visible && visible->empty())
-        return MembersPage{}; // deny-all: nothing to read, nothing to disclose
-    auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease) {
-        spdlog::error("ResultSetStore::members_checked: no connection ({})", pool_.last_error());
-        return std::unexpected(ResultSetError::DbError);
+static std::expected<ResultSetStore::MembersPage, ResultSetError> read_members_page(
+    PGconn* conn, const std::string& id, const std::string& cursor, int limit,
+    const authz::VisibleSet& visible, bool check_existence) {
+    auto built = build_members_page_sql(id, cursor, limit, visible);
+    if (check_existence) {
+        // A display read can race deletion after authorization. Use one statement
+        // snapshot. A present set with no visible rows yields one SQL NULL because
+        // device_id is NOT NULL. A missing set yields no rows at all.
+        built.sql = "SELECT page.device_id FROM result_set_store.result_sets AS s "
+                    "LEFT JOIN (" + built.sql + ") AS page ON TRUE "
+                    "WHERE s.id = $1 ORDER BY page.device_id ASC";
     }
-
-    const auto built = build_members_page_sql(id, cursor, limit, visible);
-    pg::PgResult res = pg::exec_params(lease.get(), built.sql.c_str(), built.params);
+    pg::PgResult res = pg::exec_params(conn, built.sql.c_str(), built.params);
     if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::error("ResultSetStore::members_checked: query failed: {}",
-                      PQerrorMessage(lease.get()));
+        spdlog::error("ResultSetStore: member page query failed: {}", PQerrorMessage(conn));
         return std::unexpected(ResultSetError::DbError);
     }
-    MembersPage page;
+    ResultSetStore::MembersPage page;
     const int rows = PQntuples(res.get());
+    if (check_existence && rows == 0)
+        return std::unexpected(ResultSetError::NotFound);
+    if (check_existence && PQgetisnull(res.get(), 0, 0))
+        return page;
     page.device_ids.reserve(static_cast<std::size_t>(rows));
     for (int i = 0; i < rows; ++i)
         page.device_ids.emplace_back(PQgetvalue(res.get(), i, 0));
@@ -575,6 +610,171 @@ std::expected<ResultSetStore::MembersPage, ResultSetError> ResultSetStore::membe
         page.next_cursor = page.device_ids.back();
     }
     return page;
+}
+
+std::expected<ResultSetStore::MembersPage, ResultSetError> ResultSetStore::members_checked(
+    const std::string& id, const std::string& cursor, int limit,
+    const authz::VisibleSet& visible) {
+    if (!open_)
+        return std::unexpected(ResultSetError::DbError);
+    if (limit <= 0)
+        limit = 1000;
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::error("ResultSetStore::members_checked: no connection ({})", pool_.last_error());
+        return std::unexpected(ResultSetError::DbError);
+    }
+    return read_members_page(lease.get(), id, cursor, limit, visible, /*check_existence=*/true);
+}
+
+std::expected<std::vector<std::string>, ResultSetError>
+ResultSetStore::matching_parent_members(const std::string& id, const std::string& owner,
+                                        std::unordered_set<std::string> candidates) {
+    if (!open_)
+        return std::unexpected(ResultSetError::DbError);
+    const authz::VisibleSet filter{std::move(candidates)};
+    std::vector<std::string> matches;
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::error("ResultSetStore::matching_parent_members: no connection ({})",
+                      pool_.last_error());
+        return std::unexpected(ResultSetError::DbError);
+    }
+    auto failure = ResultSetError::DbError;
+    const bool ok = pool_.with_txn_on(std::move(lease), [&](PGconn* conn) {
+        pg::PgResult iso{PQexec(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")};
+        if (iso.status() != PGRES_COMMAND_OK) {
+            spdlog::error(
+                "ResultSetStore::matching_parent_members: could not establish read snapshot: {}",
+                PQerrorMessage(conn));
+            return false;
+        }
+        // Bytewise verification can scan the entire membership table. Cap each statement
+        // in this snapshot at 30 s, retaining tighter session limits. PostgreSQL treats
+        // zero as unlimited and LEAST ignores NULL. Local scope ends on commit or rollback.
+        const auto bound = pg::exec_params(
+            conn,
+            "SELECT pg_catalog.set_config('statement_timeout', LEAST(NULLIF(EXTRACT(EPOCH FROM "
+            "pg_catalog.current_setting('statement_timeout')::interval) * 1000, 0), "
+            "30000)::integer::text, true)",
+            std::vector<std::string>{});
+        if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 1 ||
+            PQgetisnull(bound.get(), 0, 0)) {
+            spdlog::error("ResultSetStore: could not bound parent intersection statements: {}",
+                          PQerrorMessage(conn));
+            return false;
+        }
+        // Check the same database and B-tree schema that will produce these durable members.
+        // A separate lease could check another host after failover.
+        const auto facts = pg::read_collation_facts(conn, kStoreName);
+        if (!facts) {
+            spdlog::error("ResultSetStore: parent intersection collation query failed: {}",
+                          facts.error().message);
+            if (facts.error().permission_denied)
+                failure = ResultSetError::CatalogPermissionDenied;
+            return false;
+        }
+        const auto ordering = pg::decide_collation_verdict(*facts);
+        if (ordering == pg::CollationVerdict::Mismatch ||
+            ordering == pg::CollationVerdict::Unreadable) {
+            if (facts->invalid_index) {
+                failure = ResultSetError::InvalidParentIndex;
+                spdlog::warn("ResultSetStore: parent intersection refused: invalid result-set index");
+            } else if (!facts->actual) {
+                failure = ResultSetError::CollationVersionUnknown;
+                spdlog::warn("ResultSetStore: parent intersection refused: actual version unavailable");
+            } else {
+                failure = ResultSetError::CollationMismatch;
+                spdlog::warn("ResultSetStore: parent intersection refused: version mismatch");
+            }
+            return false;
+        }
+        // The producer's earlier ownership check predates the inventory read. Bind
+        // the header to these pages, including when there are no candidate IDs.
+        const auto parent = pg::exec_params(
+            conn,
+            "SELECT status FROM result_set_store.result_sets WHERE id = $1 "
+            "AND owner_principal COLLATE pg_catalog.\"C\" = $2 "
+            "AND (pinned OR ttl_at >= floor(extract(epoch FROM transaction_timestamp()))::bigint)",
+            std::vector<std::string>{id, owner});
+        if (parent.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(parent.get()) == 0) {
+            failure = ResultSetError::NotFound;
+            return false;
+        }
+        const std::string_view status{PQgetvalue(parent.get(), 0, 0)};
+        if (status != "materialized") {
+            if (status == "pending")
+                failure = ResultSetError::NotReady;
+            else if (status == "failed")
+                failure = ResultSetError::Failed;
+            return false; // unknown status stays DbError
+        }
+
+        const auto inconsistent = [&failure]() {
+            spdlog::warn("ResultSetStore: parent intersection refused: inconsistent membership coverage");
+            failure = ResultSetError::ParentCoverageMismatch;
+            return false;
+        };
+        // pg::to_text_array drops embedded NULs. Reject them before either read so
+        // the two queries cannot agree on a different set of candidate IDs.
+        for (const auto& candidate : *filter) {
+            if (candidate.empty() || candidate.contains('\0'))
+                return inconsistent();
+        }
+
+        // Views refer only to the immutable filter, which outlives both reads. No
+        // duplicate page can keep the loop running past the candidate population.
+        std::unordered_set<std::string_view> indexed;
+        indexed.reserve(filter->size());
+        std::string cursor;
+        do {
+            // Even with zero matches, verify the membership table is readable (#4306).
+            auto page = read_members_page(conn, id, cursor, 1000, filter,
+                                          /*check_existence=*/false);
+            if (!page)
+                return false;
+            for (auto& device : page->device_ids) {
+                const auto it = filter->find(device);
+                if (it == filter->end() || !indexed.insert(*it).second)
+                    return inconsistent();
+                matches.push_back(std::move(device));
+            }
+            cursor = std::move(page->next_cursor);
+        } while (!cursor.empty());
+        if (filter->empty())
+            return true;
+
+        // Equal catalogue versions cannot rule out a stale locale index. Prove
+        // the exact intersection once in this snapshot, independently of both
+        // locale-ordered keys. Joining the bounded candidates permits a hash join
+        // without an array search per member. One surplus row proves a mismatch.
+        const std::vector<std::string_view> ids(filter->begin(), filter->end());
+        const auto verified = pg::exec_params(
+            conn,
+            "SELECT m.device_id FROM result_set_store.result_set_members AS m "
+            "JOIN pg_catalog.unnest($2::text[]) AS candidate(id) "
+            "ON m.device_id COLLATE pg_catalog.\"C\" = candidate.id "
+            "WHERE m.result_set_id COLLATE pg_catalog.\"C\" = $1 LIMIT $3::bigint",
+            std::vector<std::string>{id, pg::to_text_array(ids), std::to_string(matches.size() + 1)});
+        if (verified.status() != PGRES_TUPLES_OK) {
+            spdlog::error("ResultSetStore: parent membership verification failed: {}",
+                          PQerrorMessage(conn));
+            return false;
+        }
+        for (int i = 0; i < PQntuples(verified.get()); ++i) {
+            if (PQgetisnull(verified.get(), i, 0) ||
+                indexed.erase(PQgetvalue(verified.get(), i, 0)) != 1)
+                return inconsistent();
+        }
+        if (!indexed.empty())
+            return inconsistent();
+        return true;
+    });
+    if (!ok)
+        return std::unexpected(failure);
+    return matches;
 }
 
 std::vector<std::string> ResultSetStore::members(const std::string& id, const std::string& cursor,
@@ -699,7 +899,7 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "SELECT (r.owner_principal = $2) AS owned, m.device_id, r.status, r.agents_failed, "
-        "r.agents_unanswered "
+        "r.agents_unanswered, r.device_count "
         "FROM result_set_store.result_sets r "
         "LEFT JOIN result_set_store.result_set_members m "
         "ON m.result_set_id = r.id AND r.owner_principal = $2 "
@@ -742,6 +942,13 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
         if (PQgetisnull(res.get(), i, 1))
             continue; // owned, zero members: every row's device_id is NULL
         out.insert(PQgetvalue(res.get(), i, 1));
+    }
+    // A stale membership index can return the header but omit some or all
+    // members. Under NOT, each omission becomes an unintended scope match.
+    // Compare distinct IDs against the header from this same statement.
+    if (to_i64(PQgetvalue(res.get(), 0, 5)) != static_cast<int64_t>(out.size())) {
+        spdlog::error("ResultSetStore::member_set_owned: membership count mismatch");
+        return std::unexpected(ResultSetError::DbError);
     }
     return out;
 }

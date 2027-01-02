@@ -197,15 +197,17 @@ constexpr FloorPair kExpectedFloorPairs[] = {
     {"OutboundRequest", "Read"},
     // Outbound requests of every submitter: a caller holding this reads all rows.
     {"OutboundRequestAll", "Read"},
+    // Stored outbound request packs: the versions and bytes the server recorded.
+    {"OutboundPack", "Read"},
 };
 
 } // namespace
 
 // ── 1. Lock the set ──────────────────────────────────────────────────────
 
-TEST_CASE("topology_floor_applies: exactly the fifteen documented pairs are floored",
+TEST_CASE("topology_floor_applies: exactly the sixteen documented pairs are floored",
           "[authz][floor]") {
-    // Positive: the fifteen floored pairs (a change to kTopologyFloor's
+    // Positive: the sixteen floored pairs (a change to kTopologyFloor's
     // MEMBERSHIP must break these). #4028 (api-parity programme #2146)
     // added the four Settings read-twin securables to the original three;
     // #4031 added Enrollment/OidcConfig; Wave 7 PR7.2 added Forensics; #5771
@@ -235,6 +237,9 @@ TEST_CASE("topology_floor_applies: exactly the fifteen documented pairs are floo
     CHECK(topology_floor_applies("OutboundRequestAll", "Read"));
     CHECK_FALSE(topology_floor_applies("OutboundRequestAll", "Write"));
     CHECK_FALSE(topology_floor_applies("OutboundRequestAll", "Execute"));
+    CHECK(topology_floor_applies("OutboundPack", "Read"));
+    CHECK_FALSE(topology_floor_applies("OutboundPack", "Write"));
+    CHECK_FALSE(topology_floor_applies("OutboundPack", "Delete"));
 
     // Negative: a representative spread of pairs that must NOT be floored —
     // proves the set is narrow, not "every Read" or "every op on these
@@ -253,7 +258,7 @@ TEST_CASE("topology_floor_applies: exactly the fifteen documented pairs are floo
     // Cardinality lock: a further pair silently added to kTopologyFloor
     // without updating this file's positive/negative lists must still break
     // this test even though every entry it DOES check still round-trips.
-    CHECK(std::size(kTopologyFloor) == 15);
+    CHECK(std::size(kTopologyFloor) == 16);
 }
 
 // ── 1b. Every floored securable must actually EXIST in the catalogue ─────

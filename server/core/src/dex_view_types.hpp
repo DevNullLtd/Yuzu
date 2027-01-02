@@ -9,7 +9,7 @@
 /// to drag in the whole DEX surface — `dex_routes.hpp` itself transitively pulls
 /// store headers (`app_perf_daily_store.hpp`/`app_perf_fleet_store.hpp` via
 /// `dex_app_perf_ui.hpp` -> `dex_app_perf_model.hpp`). This header's own include
-/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` + `auth.hpp` only).
+/// closure MUST stay store-free (std + `dispatch_confined_arms.hpp` + `auth_types.hpp` only).
 ///
 /// `dex_routes.hpp` includes this header and its own `DexRoutes::DispatchFn` /
 /// `::ResponsesFn` / `::AuditFn` nested aliases now just re-point at the
@@ -23,7 +23,7 @@
 
 #include <httplib.h>
 
-#include <yuzu/server/auth.hpp> // auth::Session: DexDispatchFn's owner-stamping parameter (#9703)
+#include <yuzu/server/auth_types.hpp> // auth::Session: DexDispatchFn's owner-stamping parameter (#9703)
 
 namespace yuzu::server {
 

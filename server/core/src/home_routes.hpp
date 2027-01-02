@@ -21,7 +21,7 @@
 /// `dashboard.fragment.access_denied`). The fragment never polls and writes no audit
 /// row on success.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "app_shell.hpp"
 #include "authz_gates.hpp"

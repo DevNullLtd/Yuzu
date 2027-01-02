@@ -16,7 +16,7 @@
 /// Every operator- or agent-supplied string reaches the output through `html_escape`,
 /// attribute values included.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 
 #include <chrono>

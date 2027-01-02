@@ -20,7 +20,7 @@
 #include "../test_helpers.hpp"
 #include "test_forensics_tier_fixture.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>

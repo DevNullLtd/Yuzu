@@ -360,6 +360,8 @@ TEST_CASE("outbound tools: tls is a summary, null without settings, never a cert
         s["custom_ca"] = custom_ca;
         s["spki_pins"] = pins;
         s["min_version"] = floor;
+        s["client_certificate"] = false;
+        s["client_certificate_not_after"] = nullptr;
         return s;
     };
     // Without settings: null, so a caller can tell none from the defaults written out.
@@ -372,7 +374,7 @@ TEST_CASE("outbound tools: tls is a summary, null without settings, never a cert
     const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
     CHECK(got.at("tls") == summary(true, 2, "1.3"));
     CHECK(got == ob::connection_projection(h.connections[2]));
-    CHECK(got.at("tls").size() == 3);
+    CHECK(got.at("tls").size() == 5);
 
     // Both answers satisfy the served schemas, and none holds the certificate text or a pin.
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
@@ -395,6 +397,12 @@ TEST_CASE("outbound tools: tls is a summary, null without settings, never a cert
     CHECK(tls.at("properties").at("custom_ca").at("type") == "boolean");
     CHECK(tls.at("properties").at("spki_pins").at("type") == "integer");
     CHECK(tls.at("properties").at("min_version").at("enum") == json::array({"1.2", "1.3"}));
+    CHECK(tls.at("properties").at("client_certificate").at("type") == "boolean");
+    CHECK(tls.at("properties").at("client_certificate_not_after").at("type") ==
+          json::array({"integer", "null"}));
+    CHECK(tls.at("required").get<std::vector<std::string>>() ==
+          std::vector<std::string>{"custom_ca", "spki_pins", "min_version", "client_certificate",
+                                   "client_certificate_not_after"});
     CHECK(tls.at("additionalProperties") == false);
     // A summary with a certificate member would not pass.
     auto leaked = got;
@@ -2031,8 +2039,9 @@ TEST_CASE("outbound submit ticket[pg]: a check request is refused by the real se
     CHECK(e["data"]["reason"] == "definition_not_allowed");
     CHECK(e["data"]["retry_after_ms"].is_null());
     const auto remediation = e["data"]["remediation"].get<std::string>();
-    CHECK(remediation.find("a check request (a read with `matches`) cannot be submitted") !=
-          std::string::npos);
+    CHECK(remediation.find(
+              "a check request (a read with `matches`) or a job poll (a read that holds a job "
+              "reference) cannot be submitted") != std::string::npos);
 
     // The dry run before the mint refused it: no ticket, no submit, no read of the connection, no
     // stored request and no audit row of the service.
@@ -3721,6 +3730,10 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
           "caller_key", "cannot verify", "OutboundRequest:Write", "outcome_unknown",
           "preview_stale", "not_replayable"})
         CHECK(description.find(needle) != std::string::npos);
+    // A vendor that is running a job for the request is waited for: sending again can start a
+    // second job.
+    CHECK(description.find("running a job for the request, wait: send_again can start a second "
+                           "job") != std::string::npos);
     const auto& schema = resolve["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
     CHECK(schema["properties"]["action"]["enum"] ==
@@ -4325,6 +4338,18 @@ TEST_CASE("outbound resolution routes: the OpenAPI replay and cancel description
     };
     check_replay_text(description_of("/outbound/requests/{id}/replay"));
     check_cancel_text(description_of("/outbound/requests/{id}/cancel"));
+}
+
+TEST_CASE("outbound resolution routes: the OpenAPI resolve description says to wait for a job",
+          "[rest][outbound_resolution]") {
+    const auto spec = json::parse(yuzu::server::openapi_spec_json());
+    const auto text = spec.at("paths")
+                          .at("/outbound/requests/{id}/resolve")
+                          .at("post")
+                          .at("description")
+                          .get<std::string>();
+    CHECK(text.find("running a job for the request, wait: send_again can start a second job") !=
+          std::string::npos);
 }
 
 TEST_CASE("outbound replay tools: the schemas and descriptions answer the agentic questions",
@@ -4999,3 +5024,39 @@ TEST_CASE("outbound preview[pg]: another submitter's id is refused as an unknown
 }
 
 } // namespace outbound_resolution_tools
+
+TEST_CASE("outbound tools: a client certificate is a flag and an end time, never its text or key name",
+          "[mcp][outbound_connection][outbound_tls][outbound_client_cert]") {
+    const auto material = yuzu::test::make_client_material();
+    const auto chain = ob::canonical_client_chain(material.cert_pem);
+    REQUIRE(chain.has_value());
+    const auto info = ob::describe_client_certificate(*chain);
+    REQUIRE(info.has_value());
+    Harness h;
+    h.connections.push_back(make_connection(3, "mtls"));
+    ob::TlsSettings tls;
+    tls.client_cert_pem = *chain;
+    tls.client_key = "key-name-marker";
+    h.connections.back().spec.tls = tls;
+
+    const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
+    json expected = json::object();
+    expected["custom_ca"] = false;
+    expected["spki_pins"] = 0;
+    expected["min_version"] = "1.2";
+    expected["client_certificate"] = true;
+    expected["client_certificate_not_after"] = info->not_after;
+    CHECK(got.at("tls") == expected);
+    CHECK(got == ob::connection_projection(h.connections[2]));
+
+    const auto listed = structured_of(*h.call(kList, json::object()));
+    CHECK(listed.at("connections").at(2).at("tls") == expected);
+    CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+    const auto text = listed.dump() + got.dump();
+    for (const std::string& needle :
+         {std::string{"BEGIN"}, std::string{"key-name-marker"}, info->sha256})
+        CHECK(text.find(needle) == std::string::npos);
+    for (const auto& row : h.audit_log)
+        CHECK(row.find("key-name-marker") == std::string::npos);
+}

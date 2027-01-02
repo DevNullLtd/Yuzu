@@ -2898,7 +2898,7 @@ code_change(_OldVsn, State, _Extra) ->
     %% A cell put by an older version has fewer slots than this one writes:
     %% replace it with one that keeps the old slots.
     ok = grow_cell(),
-    {ok, add_trailing_fields(State)}.
+    {ok, upgrade_gsig(add_trailing_fields(State))}.
 
 %% A state from before OWNER-RESTART and NOTIFY-ACK (#5695) lacks the fields
 %% they appended to the record, in this order: settle_waiters, then the retry
@@ -2940,6 +2940,12 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
         false -> State
     end;
 add_trailing_fields(State) ->
+    State.
+
+%% code_change: add any ack fields the signal state inside `gsig' lacks.
+upgrade_gsig(#state{gsig = Sig} = State) ->
+    State#state{gsig = yuzu_gw_guardian_signal:upgrade(Sig)};
+upgrade_gsig(State) ->
     State.
 
 settle_upgraded(#state{eps = Eps} = State) when map_size(Eps) =:= 0 ->
@@ -4716,7 +4722,9 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
-            State1 = guardian_leave(AgentId, Seq, delivered, State),
+            %% The ref is read from the entry before guardian_leave/4 deletes it.
+            State1 = guardian_leave(AgentId, Seq, delivered,
+                                    guardian_note_ack(AgentId, Seq, Result, State)),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
@@ -4733,6 +4741,24 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
             guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
                            guardian_endpoint_local(Reason, Info, State), State)
     end.
+
+%% A delivered report whose agent marked it for acknowledgement (yuzu_gw_guardian_signal).
+%% Only on the server's explicit `acknowledged = true': a `delivered' result with no such
+%% field (a test double) says nothing about the report, so nothing is told the agent.
+guardian_note_ack(AgentId, Seq, {ok, #{acknowledged := true}}, #state{gsig = Sig} = State) ->
+    case yuzu_gw_guardian_store:frame(Seq) of
+        {ok, Frame} ->
+            case yuzu_gw_guardian_signal:ack_ref(Frame) of
+                {ok, Ref} ->
+                    State#state{gsig = yuzu_gw_guardian_signal:add_ack(AgentId, Ref, Sig)};
+                none ->
+                    State
+            end;
+        gone ->
+            State
+    end;
+guardian_note_ack(_AgentId, _Seq, _Result, State) ->
+    State.
 
 %% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
 %% a timeout that went to a known endpoint while another endpoint's breaker is closed
@@ -4945,7 +4971,7 @@ entry_origin(Seq) ->
 %%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
 %%%     minutes ago (backoff memory; no other state is swept);
 %%%   - every second, the signal tick (yuzu_gw_guardian_signal) deletes an `owed' or `no_custody'
-%%%     row, acknowledged or not, whose agent has had no session on this node for 120 s, unbroken
+%%%     row, acknowledged or not, whose agent has had no session on this node for 600 s (`owed') or 120 s (`no_custody'), unbroken
 %%%     (the clock is the tick's own, the registry's answer `unavailable' is no evidence and clears
 %%%     it); an `asked' row reaches this by its own timeout first, 60 to 180 s after its replay;
 %%%   - the ask timeout (60 s with no reply and no admitted report of the agent, 180 s at most) and
@@ -5159,7 +5185,9 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
 %% breaker, the last success and the failing heads are this process's; the module decides
 %% the rest. A fault in it is logged (at most once a second) and costs this tick's signals,
 %% never this process: it also drives the notify path.
-guardian_signal_tick(#state{gsig = Sig} = State) ->
+guardian_signal_tick(State0) ->
+    %% The acks go first and their state is kept whatever the rest of the tick does.
+    #state{gsig = Sig} = State = guardian_flush_acks(State0),
     Now = erlang:monotonic_time(millisecond),
     try
         {Gate, Why} = guardian_signal_gate(State, Now),
@@ -5171,6 +5199,17 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
         Class:Reason ->
             yuzu_gw_safe_call:warn_limited(guardian_signal_tick_failed,
                                            "The guardian signal tick failed: ~p:~p", [Class, Reason]),
+            State
+    end.
+
+guardian_flush_acks(#state{gsig = Sig} = State) ->
+    try yuzu_gw_guardian_signal:flush_acks(Sig) of
+        Sig1 -> State#state{gsig = Sig1}
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_ack_flush_failed,
+                                           "Sending the guardian acks failed: ~p:~p",
+                                           [Class, Reason]),
             State
     end.
 

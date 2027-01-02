@@ -44,6 +44,7 @@
  */
 
 #include "../../../server/core/src/step_up_gate.hpp"
+#include <yuzu/server/auth.hpp>
 #include "../../../server/core/src/step_up_policy.hpp"
 #include "route_inventory_scan.hpp"
 #include "route_registration_scan.hpp"

@@ -700,6 +700,71 @@ TEST_CASE("InventoryStore query: the truncated out-param signals a capped read (
     }
 }
 
+TEST_CASE("InventoryStore query: a missing bounded payload degrades the entire page",
+          "[pg][inventory][inventory_keyset][inventory_bulk_limit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, inventory_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    yuzu::MetricsRegistry metrics;
+    InventoryStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    seed_blob(pool, "agent", "stable", 0, 2);
+    seed_blob(pool, "agent", "lost", 8, 1);
+    // Give just one plugin a different key on every scan. Whichever side runs
+    // first, the bounded key cannot find its payload in the second scan.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult setup{PQexec(lease.get(), R"sql(
+            ALTER TABLE inventory_store.inventory_data RENAME TO source_data;
+            CREATE SEQUENCE inventory_store.key_version;
+            CREATE VIEW inventory_store.inventory_data AS
+            SELECT agent_id, CASE WHEN plugin = 'lost'
+                       THEN plugin || nextval('inventory_store.key_version')
+                       ELSE plugin END AS plugin, data_json, collected_at
+              FROM inventory_store.source_data
+        )sql")};
+        INFO(PQresultErrorMessage(setup.get()));
+        REQUIRE(setup.ok());
+    }
+
+    const auto scope = scope_of({"agent"});
+    const auto errors = [&] {
+        return metrics.counter("yuzu_inventory_read_degrade_total",
+                               {{"reason", "query_error"}, {"source", "generic"}}).value();
+    };
+    for (bool paged : {false, true}) {
+        CAPTURE(paged);
+        InventoryQuery q;
+        q.exclude_oversize_agents = !paged;
+        if (paged)
+            q.walk.emplace();
+        q.agent_id = "agent";
+        q.plugin = "stable";
+        InventoryPageInfo page;
+        bool truncated = false;
+        const auto stable = store.query(q, scope, &truncated, &page);
+        REQUIRE(stable);
+        REQUIRE(stable->size() == 1);
+        CHECK(stable->front().data_json.empty());
+        CHECK_FALSE(truncated);
+        CHECK(page.returned_rows == 1);
+
+        // Both tiny keys fit. Returning just the stable row would let a
+        // producer persist an incomplete result set as a complete one.
+        const auto before = errors();
+        q.plugin.clear();
+        const auto incomplete = store.query(q, scope, &truncated, &page);
+        CHECK_FALSE(incomplete);
+        CHECK_FALSE(truncated);
+        CHECK_FALSE(page.byte_capped);
+        CHECK_FALSE(page.first_candidate);
+        CHECK(page.returned_rows == 0);
+        CHECK(errors() == before + 1);
+        CHECK(pool.in_use() == 0);
+    }
+}
+
 TEST_CASE("InventoryStore query: aggregate blob bytes are bounded before libpq materialises them",
           "[pg][inventory]") {
     INVENTORY_SHARED(store, pool);

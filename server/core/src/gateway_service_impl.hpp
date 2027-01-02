@@ -18,7 +18,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 #include "agent.grpc.pb.h"
 #include "gateway.grpc.pb.h"
@@ -28,6 +28,10 @@
 #include "cert_issuance_source.hpp"
 #include "event_bus.hpp"
 #include "gateway_route_store.hpp"
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 // Forward declarations
 namespace yuzu::server {
@@ -40,6 +44,7 @@ class SoftwareLicensingStore;
 class AppUsageStore;
 class CertificateInventoryStore;
 class ProtectionStore;
+class SoftwareLifecycleStore;
 class FleetTopologyStore;
 class HeartbeatIngestion;
 class AnalyticsEventStore;
@@ -191,6 +196,10 @@ public:
     /// Typed endpoint protection and disk encryption state (AM-12) — receives the protection
     /// daily-sync source via ProxyInventory.
     void set_protection_store(ProtectionStore* store) { protection_store_ = store; }
+    /// The `os_support` daily-sync source records the OS's declared support-end date here (AM-48).
+    void set_software_lifecycle_store(SoftwareLifecycleStore* store) {
+        software_lifecycle_store_ = store;
+    }
     // PR 10 / UAT 2026-05-12: gateway-proxied heartbeats carry the
     // same fleet_snapshot_json field as direct heartbeats. Wire the
     // topology store so BatchHeartbeat ingests pushes from agents that
@@ -302,6 +311,7 @@ private:
     AppUsageStore* app_usage_store_{nullptr};
     CertificateInventoryStore* certificate_inventory_store_{nullptr};
     ProtectionStore* protection_store_{nullptr};
+    SoftwareLifecycleStore* software_lifecycle_store_{nullptr};
     FleetTopologyStore* fleet_topology_store_{nullptr};
     HeartbeatIngestion* heartbeat_ingestion_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;

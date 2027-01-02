@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <cstdint>
 

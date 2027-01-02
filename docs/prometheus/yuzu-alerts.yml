@@ -5650,6 +5650,19 @@ groups:
         annotations:
           summary: "Yuzu PostgreSQL pool acquire p99 > 200ms"
 
+      - alert: YuzuResultSetOrderingRefused
+        expr: |
+          sum by (job) (increase(yuzu_server_result_set_ordering_refused_total[15m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Yuzu server job {{ $labels.job }} repeatedly refused inventory parent verification"
+          description: >-
+            Check result_set.create failures with reason=ordering_unavailable and the server
+            log for the cause. Verify the parent membership and PostgreSQL collation.
+            Rebuild affected indexes before refreshing the version and retry only after
+            repair. See PostgreSQL collation version in docs/user-manual/server-admin.md.
+
       - alert: YuzuPgCollationVersionMismatch
         # Checked at server start and then repeated (pg_collation_recheck.hpp): hourly once a
         # readable Ok or NotApplicable stands, every minute while a Mismatch stands, no check
@@ -7477,6 +7490,8 @@ groups:
         # skew, or a non-conforming agent). Deliberately a SEPARATE alert — folding
         # it into YuzuInventorySustainedIngestErrors would mislabel a permanent
         # condition as the self-healing transient-PG-outage case (gov sre).
+        # source="os_support" counts a record that breaks its grammar: acknowledged, refused
+        # again each daily cycle until the host's os-release values change.
         expr: |
           sum(rate(yuzu_inventory_ingest_total{outcome="dropped"}[15m])) > 0
         for: 5m
@@ -7490,7 +7505,10 @@ groups:
             blob the server cannot split into sections (the warn-level "unusable v3 ...
             blob" line names the reason) (the label source says which; source="certificate_inventory" also counts an unknown
             major version or an unparseable header, which are NOT resent - see
-            YuzuCertInventoryReportsRejected for those), which
+            YuzuCertInventoryReportsRejected for those; source="os_support" counts a record that
+            breaks its grammar, which is acknowledged and refused again each daily cycle until
+            the host's os-release values change, log line "os_support: report from agent=...
+            refused"), which
             is dropped + nacked and will NOT self-heal (the agent resends the same
             payload). Likely an agent/server cap-constant drift after a version skew,
             or a non-conforming agent — check the agent version and the warn-level
@@ -10541,13 +10559,18 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/authentication.md#oidc-sign-in-fails"
 
   - name: yuzu-crl-source
-    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host,
-    # and each listen-host name of this server, through a resolver pool that holds at most 16
-    # lookups. When the pool is at its cap, or a lookup worker could not be started, a lookup is
-    # refused and not started; the request is answered with a retryable 503 and
-    # yuzu_server_revocation_source_degrade_total{reason="dns_busy"} is incremented once. All six reasons (own_addresses_unavailable, dns_unavailable, dns_timeout,
-    # dns_busy, dns_budget_exhausted, validation_busy) are zero-seeded at boot. Only dns_busy is
-    # alerted: the others are outcomes of a single request that the caller sees in its own 503.
+    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host
+    # through a resolver pool that holds at most 16 lookups. When the pool is at its cap, or a
+    # lookup worker could not be started, a lookup is refused and not started. The request is
+    # answered with a retryable 503, and
+    # yuzu_server_revocation_source_degrade_total{reason="dns_busy"} is incremented once.
+    # All six reasons (own_addresses_unavailable, dns_unavailable, dns_timeout, dns_busy,
+    # dns_budget_exhausted, validation_busy) are zero-seeded at boot. Only dns_busy is alerted:
+    # the others are outcomes of a single request that the caller sees in its own 503.
+    #
+    # No shipped alert names own_addresses_unavailable. It counts a failed read of this server's
+    # network interfaces, which looks up no name and never counts as dns_busy. The same read also
+    # holds back outbound connection sends, and nothing here covers that.
     #
     # Only registration resolves names today: no CRL fetcher exists yet, so a refused fetch cannot
     # be counted here. When one lands, its lookups must reach this same counter under dns_busy
@@ -11217,6 +11240,35 @@ groups:
             An outbound connection's credential was refused by the vendor or could not be used in
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
 
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old

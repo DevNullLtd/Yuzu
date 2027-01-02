@@ -25,7 +25,7 @@
 /// EXTEND this file, never copy it into a handler. No store, no I/O, no wire types.
 
 #include <yuzu/log_token.hpp> // yuzu::utf8_sequence_length
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <cstddef>
 #include <string_view>

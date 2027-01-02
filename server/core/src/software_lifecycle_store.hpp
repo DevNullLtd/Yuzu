@@ -4,7 +4,8 @@
 /// Born-on-Postgres software lifecycle store (ADR-0006/0008/0012; schema
 /// `software_lifecycle_store`, SAM-23). Two tables: `lifecycle_rule` (shipped, external and imported
 /// date rules keyed by product key and dot-component version prefix) and `lifecycle_declared`
-/// (dates hosts report about themselves, GLOBAL: one row per distinct fact, never one per host).
+/// (dates endpoints report about themselves: one row per endpoint per event, used for that endpoint
+/// only).
 /// The lifecycle STATE is not stored: it is computed at read by the pure evaluator
 /// (`software_lifecycle_rules.hpp`) from those two tables, so a precedence change or a corrected
 /// date never leaves a materialised copy behind. This class owns the schema, the writes, the
@@ -39,9 +40,9 @@
 ///   - `error`: a `replace_rules` transaction failure. It refuses the boot (the seed load is
 ///     fail-closed), so it is the line an operator reads to learn why the server did not start.
 ///
-/// Declared facts are never deleted here, so a superseded date stays in `lifecycle_declared` (a few
-/// rows per product version). The evaluator decides which row wins; the store keeps both, each
-/// with its own `last_seen`. Retention ships with the first producer of declared facts.
+/// `lifecycle_declared` holds one fact per endpoint per event: the latest report received replaces
+/// it in one statement. There is no prune, because the evaluator uses a stale declared fact when
+/// nothing else is known; the key bounds the table (docs/clock-guarded-retention.md).
 ///
 /// Time: `loaded_at` is the database clock, authored in-SQL. Shipped rows are re-inserted at every
 /// start, so `loaded_at` (and `rule_id`) is when this server last loaded the rule, not when its
@@ -72,10 +73,11 @@ inline constexpr std::size_t kLifecycleBatchMax = 500;
 /// Most declared facts one `upsert_declared` call takes.
 inline constexpr std::size_t kLifecycleDeclaredBatchMax = 5000;
 
-/// One (product key, version) to resolve.
+/// One (product key, version) to resolve, for one endpoint.
 struct LifecycleLookup {
     std::string product_key;
     std::string version;
+    std::string agent_id{}; ///< the endpoint evaluated; empty means no endpoint: rules only
 };
 
 class SoftwareLifecycleStore {
@@ -108,10 +110,16 @@ public:
     [[nodiscard]] std::expected<std::size_t, std::string>
     replace_rules(LifecycleSource source, const std::vector<LifecycleRule>& rules);
 
-    /// Record host-declared facts: one row per distinct (product_key, version, event, date); a
-    /// repeat keeps the newest `last_seen`. At most `kLifecycleDeclaredBatchMax` facts, each
-    /// passing `validate_declared_fact`. False = nothing was written.
+    /// Record host-declared facts, one row per (agent_id, event): a call replaces the stored row
+    /// whatever its `last_seen`; among repeated keys in one call the greatest `last_seen` is kept.
+    /// At most `kLifecycleDeclaredBatchMax` facts, each passing `validate_declared_fact`. False =
+    /// nothing was written.
     [[nodiscard]] bool upsert_declared(const std::vector<DeclaredFact>& facts);
+
+    /// Decommission erasure of the endpoint's declared facts. False on an empty id, a closed store
+    /// or a delete not confirmed committed (the cascade records that as a failed erasure). True
+    /// also when the endpoint had no row.
+    [[nodiscard]] bool delete_agent(std::string_view agent_id);
 
     /// Every rule of the given product keys (at most `kLifecycleBatchMax`; more is refused).
     /// nullopt = degraded or refused; an empty vector = no rows.
@@ -125,9 +133,9 @@ public:
     /// no rows.
     [[nodiscard]] std::optional<std::vector<LifecycleRule>> rules_of(LifecycleSource source);
 
-    /// Every declared fact of the given exact (product_key, version) pairs (at most
-    /// `kLifecycleBatchMax`; more is refused). nullopt = degraded, refused, or more than 20,000
-    /// rows. An empty vector = no rows.
+    /// Every declared fact each lookup's endpoint reported for its exact (product_key, version)
+    /// (at most `kLifecycleBatchMax` lookups; more is refused). nullopt = degraded or refused; an
+    /// empty vector = no rows.
     [[nodiscard]] std::optional<std::vector<DeclaredFact>>
     declared_for(const std::vector<LifecycleLookup>& lookups);
 

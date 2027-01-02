@@ -590,8 +590,10 @@ TEST_CASE("REST webhooks[pg]: POST 400 destination_refused for a metadata / link
           "nothing stored",
           "[rest][webhook][pg][security]") {
     WebhookRouteHarness h;
-    for (const char* url : {"http://169.254.169.254/latest/meta-data", "http://2852039166/x",
-                            "http://0xa9fea9fe/x", "https://0.0.0.0/x"}) {
+    for (const char* url :
+         {"http://169.254.169.254/latest/meta-data", "http://2852039166/x", "http://0xa9fea9fe/x",
+          "https://0.0.0.0/x", "http://192.0.0.192/x", "http://[fd00:ec2::1]/x",
+          "http://[fd20:ce::254]/x", "http://[fd00:c1::a9fe:a9fe]/x"}) {
         h.audit_log.clear();
         nlohmann::json body = {{"url", url}};
         auto res = h.sink.Post("/api/webhooks", body.dump());

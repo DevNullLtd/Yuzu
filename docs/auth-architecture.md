@@ -2835,7 +2835,7 @@ store" below) — `invalidate_user_sessions` today is purely the in-memory
 sweep described at the top of this bullet, for every `auth_source`.
 
 Implementation: `Session::username`/`display_name`
-(`auth.hpp`), `AuthManager::create_oidc_session` (`auth.cpp`), the
+(`auth_types.hpp`), `AuthManager::create_oidc_session` (`auth.cpp`), the
 stable-id construction and per-audit-row `display=`/`email=` detail
 attachment in `auth_routes.cpp` `/auth/callback`, `RbacStore` legacy SQLite
 migration v3 (`rbac_store.cpp`; distinct from the PG schema's own v3,
@@ -3440,7 +3440,7 @@ richer mapping: a SCIM-provisioned user is `role=admin` **iff** they are
 currently a member of the group whose `displayName` equals
 `--scim-admin-group` (`YUZU_SCIM_ADMIN_GROUP`, default empty — no SCIM
 group grants admin). This calls the same `resolve_role_from_groups`
-(`server/core/include/yuzu/server/auth.hpp`) helper SAML (#1826) and OIDC
+(`server/core/include/yuzu/server/auth_types.hpp`) helper SAML (#1826) and OIDC
 already use for their own `--saml-admin-group`/`--oidc-admin-group`
 mapping — one role-resolution function, three callers, not three
 divergent implementations. Role is recomputed (never left stale) at every
@@ -4571,7 +4571,7 @@ counter registrations). Tests: `tests/unit/server/test_saml_scim_link.cpp`,
 
 ## Granular RBAC (Phase 3)
 
-- 8 roles (adds `ForensicsAnalyst`, the read-only delegable Forensics tier, #4990), 42 securable types, per-operation permissions, deny-override logic.
+- 8 roles (adds `ForensicsAnalyst`, the read-only delegable Forensics tier, #4990), 43 securable types, per-operation permissions, deny-override logic.
 - **OIDC SSO**: Full PKCE flow, OIDC Discovery, JWT validation, group-to-role mapping. Endpoints and `jwks_uri` are never derived from the issuer: `OidcProvider::ensure_discovered` reads them lazily from the issuer's discovery document (an explicit `OidcConfig` field is authoritative for that one field), fails closed with no fallback, and applies one validation, shared with the Settings "Test Connection" button: `issuer` byte-equal to the configured issuer (OIDC Discovery 4.3, the mix-up defense) and every endpoint an absolute URL on the issuer's scheme, at most 2048 bytes, with a well-formed `host[:port]` authority. Test Connection shares only the fetch and validation functions: it never reads or clears the provider's discovery state, so it is a connectivity check and not a guarantee of what a sign-in will hit.
   - All IdP GETs go through one bounded primitive (`http_get_bounded`): 5 s per-operation timeouts and a total bound of 2 x that timeout, 10 s by default, from the start of the request, covering name resolution on Windows and on POSIX (Linux and macOS): there `resolve_host_addresses_status` runs the lookup on a detached worker through `bounded_resolve` (`bounded_resolver.hpp`) with an OIDC-owned pool (cap 16, gauge `yuzu_server_oidc_resolver_in_flight`) and the caller stops waiting at the per-lookup bound, so the IdP GETs, the check before the token-exchange POST connects (`exchange_code` -> `vet_egress_target`) and the one-time NAT64 probe lookup, and with them sign-in and Test Connection, are held to the 10 s figure (on a glibc build the OIDC name lookups could wait about 30 s past the intended 10 s bound; they now stop waiting at the bound). A lookup still running keeps its slot until the resolver returns, and a full pool fails closed at once as "the host name lookup was not started" instead of waiting, as does a name whose lookup was refused or timed out in the last 3 s (`HostLookupAdmission`, `resolver_host_admission.hpp`: at most 8 lookups outstanding per name and 64 names tracked, the count held by the lookup until the resolver returns; a refused name remembered for 3 s, at most 32 names, the refusal never extended, no success cached, the NAT64 probe exempt from both the limit and that memory, so only the pool's cap bounds it; the pool, the limit and the memory are per process, so per replica under high availability; discovery does not remember that refusal: the next attempt looks the name up again, where any other failed discovery arms the 30 s no-retry window). On Windows `resolve_host_addresses` runs its own overlapped `GetAddrInfoExW` lookup, canceled at that timeout rounded up to whole seconds, with up to 5 s more for the canceled lookup to complete; a lookup still not complete then is not freed (the OS may still write into it) but handed to a process-wide ledger that destroys it once its event is signaled, holds at most 16 such requests plus lookups in flight, and makes a new lookup fail closed with "the host name did not resolve" while 16 are stuck: `oidc_abandoned_ledger.hpp`), connect and the response; 256 KiB body cap, redirects not followed.
   - A watchdog thread shuts the socket down at that deadline, and again every 50 ms because a pre-connect shutdown does not persist on macOS (measured), so the bound also covers the TLS handshake, which httplib's own `set_max_timeout` does not. On POSIX the watchdog holds a descriptor it reserved before the client existed (an alias of the socket, made by dup2 from httplib's socket-options callback, so exhaustion fails the request closed with `request failed: no file descriptor available` rather than leaving it unwatched). On Windows it takes a private duplicate of the socket (`WSADuplicateSocketW`, so it never touches a socket number httplib may close and Windows may reuse), and a duplicate that cannot be taken fails the request closed with the same text; from the deadline it calls `CancelIoEx` on the duplicate and shuts the connection down every 50 ms, and after 10 such cuts (500 ms) closes the duplicate with `SO_LINGER` zero, an abortive close that resets the connection (the count restarts for each socket httplib hands it). httplib (0.37.1 and 0.59.0) waits with `WSAPoll` on Windows; the evidence for the cut is the end-to-end Windows drip test. Per-OS test provenance is in `docs/test-coverage.md`.
@@ -4782,6 +4782,10 @@ ADR-0041, currently at v3).
 ### Outbound connections
 
 `OutboundConnection` (`/api/v1/outbound/connections*`, the MCP reads `list_outbound_connections` and `get_outbound_connection`) is seeded to `Administrator` only and may be granted to a custom role; there is no second administrator check. `OutboundConnection:Read` is in the authorization topology floor (the list names egress targets). The nine REST calls (create, replace, delete, pause, resume, and stage, promote, discard and test of a next credential) are `kRequired` step-up rows; an MCP-tier token is refused `403` on them by the route, and MCP has no write tool. API tokens are step-up exempt, as on every step-up route.
+
+### Outbound packs
+
+`OutboundPack` (`/api/v1/outbound/packs*`, the MCP tools `list_outbound_packs` and `get_outbound_pack`) is seeded to `Administrator` only and may be granted to a custom role. Only `Read` is used, and `OutboundPack:Read` is in the authorization topology floor: with RBAC off the three reads need an administrator session. The list shows each stored version's digest as stored, the build and time with which this database first recorded it and its definition count, and the get read shows its definitions; REST adds each definition's request path, the version's source reference and the recording account, which MCP leaves out because a person outside this server may have written that text. The exact bytes of a version are served by REST only (`GET /api/v1/outbound/packs/{id}/content`, an attachment), by the same permission. A successful read writes no audit row on REST (as the connection reads) and the usual `mcp.<tool>` row on MCP; a refusal writes the usual `auth.permission_required` row. A service-scoped token is refused. The reads change nothing, and there is no write, import or removal route.
 
 ### Outbound requests
 
@@ -6793,7 +6797,7 @@ config-as-seed-only / fresh-start, role-field ignored, gate-level audit,
 MFA fail-closed on secret-read failure, cleanup cadence, snapshot-and-release
 publishing) live in `.claude/agents/authdb.md` — the AuthDB review agent
 loads them on any change to `auth_db.{hpp,cpp}` / `auth_routes.{hpp,cpp}` /
-`auth.{hpp,cpp}`.
+`auth.{hpp,cpp}` / `auth_types.hpp`.
 
 ### Availability coupling and the transient-blip ride-out (#2396)
 
@@ -7189,7 +7193,7 @@ Applies to the human API-token issuance paths: `POST /api/v1/tokens`, the dashbo
 - Lineage origin backfill: schema v5 stamps only a rotation successor that is still linked to its predecessor (`supersedes_token_id` set, so the pair is unconfirmed), taking its direct predecessor's `created_at` (a single hop). Every other row, including a successor whose link was cleared by a confirm or the sweep and one whose predecessor row has been deleted, stays unstamped and reads as its own `created_at`, so such a lineage reads as shorter than it was granted: an under-read, accepted.
 - A bearer creating a fresh token with `POST /api/v1/tokens` is not bounded in lifetime by its creator's. It is bounded in class: see "Bearer class rule" below.
 
-**Bearer class rule.** Under the principal lock, after the caller row is re-read and before the INSERT: if the new token would be `kEligible` (`token_admin_eligibility`, "SSO administrator token authority") and the calling row is not, the create is refused with `kIssuanceBearerIneligibleMsg` (classified as `IssuanceRefused`; audit detail `bearer_not_admin_eligible`; counter `yuzu_server_token_issuance_bearer_admin_ineligible_total`). It reads no grant and no group record, and adds no read under the lock. Interactive callers are not subject to it. Rotation applies the expiry half of this rule; the class half already holds on the routes.
+**Bearer class rule.** Under the principal lock, after the caller row is re-read and before the INSERT: if the new token would be `kEligible` (`token_admin_eligibility`, "SSO administrator token authority"; with the authority off, a target of any lifetime counts) and the calling row is not, the create is refused with `kIssuanceBearerIneligibleMsg` (classified as `IssuanceRefused`; audit detail `bearer_not_admin_eligible`; counter `yuzu_server_token_issuance_bearer_admin_ineligible_total`). It reads no grant and no group record, and adds no read under the lock. Interactive callers are not subject to it. Rotation applies the expiry half of this rule; the class half already holds on the routes.
 
 Counters (per replica, not fleet-aggregated): `yuzu_server_token_issuance_caller_invalid_total`, `..._gate_refused_total`, `..._gate_unavailable_total`, `..._bearer_lifetime_refused_total`, `..._store_unavailable_total` and `..._bearer_admin_ineligible_total`.
 
@@ -7205,9 +7209,9 @@ An API token of an `oidc:` principal is resolved to `admin` by `AuthRoutes::synt
 - **The record has three writers.** The OIDC sign-in upsert writes it, and `clear_sso_admin_fact` and `soft_delete_user_in_txn` clear it (`tests/test_idp_admin_fact_write_seam.py`). A sign-in that resolves `user` always clears, first in `clear_sso_admin_fact` before the refusal checks and again in the upsert. A failed early clear is counted and audited, and the upsert tries again. **Residual:** if the upsert also fails or is never reached, the earlier record stays until a later write removes it, it ages out, or an operator unassigns the grant or revokes the tokens. An asserting sign-in does not write to an inactive row, and keeps a newer record when its transaction began before the last write. The write is serialised per principal by an advisory lock.
 - **One policy, one setting.** `server.cpp` gives the token store the same Config value the synthesis reads, and `run()` refuses to serve if it is unwired. `tests/test_token_admin_authority_tripwire.py` is a best-effort lexical pin of the call sites.
 
-**Bearer creation rule.** A token that could carry administrator authority is created or rotated by a bearer only if the bearer could carry it too and the new token expires no later than the bearer, so a chain of tokens ends when its first one would have.
+**Bearer creation rule.** A token that could carry administrator authority is created or rotated by a bearer only if the bearer could carry it too and the new token expires no later than the bearer, so a chain of tokens ends when its first one would have. With the option at `-1` the next paragraph applies instead.
 
-**Off switch.** `--sso-admin-token-max-lifetime-days=-1` makes every token ineligible. The token store then applies the create and rotate rules at the 90-day default, so no token made while the authority is off can carry it when it is switched back on at that limit.
+**Off switch.** `--sso-admin-token-max-lifetime-days=-1` makes every token ineligible. The limit at switch-on is unknown, so while off the create and rotate rules count a target of any lifetime as able to carry the authority, and no bearer as able to: no bearer creates an `oidc:` token with no scope or MCP tier, and rotation by a bearer never gives one a later expiry than the bearer's. Judging the bearer at any fixed limit instead would let it create a token that gains authority if the authority is switched back on at a shorter limit. Tokens that already exist, or that a signed-in session creates, are judged at the limit in force after the restart.
 
 **One setting per replica.** The lifetime option is read at boot by each replica; replicas with different values decide differently.
 
