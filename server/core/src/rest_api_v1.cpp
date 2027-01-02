@@ -1945,7 +1945,7 @@ const std::string& openapi_spec() {
       "ExecutionResponseRow": {"type": "object", "required": ["agent_id", "execution_id", "status", "output", "timestamp"], "properties": {"agent_id": {"type": "string"}, "execution_id": {"type": "string"}, "status": {"type": "integer", "description": "Numeric CommandResponse status code as stored."}, "output": {"type": "string"}, "timestamp": {"type": "integer", "format": "int64", "description": "Agent-reported epoch seconds."}}},
 )json"
         R"json(
-      "ResultSet": {"type": "object", "required": ["id", "name", "owner_principal", "created_at", "ttl_at", "last_used_at", "pinned", "parent_id", "source_kind", "status", "source_execution_id", "device_count", "agents_failed", "agents_unanswered", "partial"], "properties": {"id": {"type": "string", "description": "rs_ followed by lowercase hex."}, "name": {"type": "string", "description": "Operator alias, unique per owner; empty when unnamed."}, "owner_principal": {"type": "string"}, "created_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "ttl_at": {"type": "integer", "format": "int64", "description": "Epoch seconds; the set is garbage-collected after this unless pinned."}, "last_used_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "pinned": {"type": "boolean"}, "parent_id": {"type": "string", "description": "Empty for a set with no lineage parent."}, "source_kind": {"type": "string", "description": "For example inventory_query, echo_query, instruction_result, manual_curate; open string."}, "status": {"type": "string", "enum": ["pending", "materialized", "failed"], "description": "pending until an asynchronous producer's fill completes, then materialized. failed when the fill was abandoned: the execution stored more than 100000 response rows (the bound of the members read). A failed set reads device_count 0, agents_failed 0 and partial false; the reason is in the server log, not in this document."}, "source_execution_id": {"type": "string", "description": "Set for asynchronous producers; empty otherwise."}, "device_count": {"type": "integer", "format": "int64"}, "agents_failed": {"type": "integer", "format": "int64", "description": "Agents that answered with a failure (a non-success status, output starting error|, an answer whose schema lacks the matcher's column, or an answer the plugin reported as constrained, unavailable or permission_denied, that is not completed in full, when the instruction definition sets partialWhenConstrained and the matcher's column is one the definition declares) and never matched. They are absent from the set because their query failed or was incomplete, not because they do not match. Agents that never answered are counted in agents_unanswered instead. 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "agents_unanswered": {"type": "integer", "format": "int64", "description": "Targeted agents absent from the set because they never answered before it was filled (a set is filled at the five-minute timeout at the latest), or because their answer was not fully stored. They are absent because no complete answer was seen, not because they do not match. 1 can mean not known complete rather than an exact count. A set made from an inventory query also counts here the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "partial": {"type": "boolean", "description": "True when agents_failed or agents_unanswered is above zero: the set may be missing devices. False for a failed set; only partial is a reliable signal along a lineage."}}},
+      "ResultSet": {"type": "object", "required": ["id", "name", "owner_principal", "created_at", "ttl_at", "last_used_at", "pinned", "parent_id", "source_kind", "status", "source_execution_id", "device_count", "agents_failed", "agents_unanswered", "partial"], "properties": {"id": {"type": "string", "description": "rs_ followed by lowercase hex."}, "name": {"type": "string", "description": "Owner-scoped alias. Names can repeat. Use the ID to select a specific set. Empty when unnamed."}, "owner_principal": {"type": "string"}, "created_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "ttl_at": {"type": "integer", "format": "int64", "description": "Epoch seconds; the set is garbage-collected after this unless pinned."}, "last_used_at": {"type": "integer", "format": "int64", "description": "Epoch seconds."}, "pinned": {"type": "boolean"}, "parent_id": {"type": "string", "description": "Empty for a set with no lineage parent."}, "source_kind": {"type": "string", "description": "For example inventory_query, echo_query, instruction_result, manual_curate; open string."}, "status": {"type": "string", "enum": ["pending", "materialized", "failed"], "description": "pending until an asynchronous producer's fill completes, then materialized. failed when the fill was abandoned: the execution stored more than 100000 response rows (the bound of the members read). A failed set reads device_count 0, agents_failed 0 and partial false; the reason is in the server log, not in this document."}, "source_execution_id": {"type": "string", "description": "Set for asynchronous producers; empty otherwise."}, "device_count": {"type": "integer", "format": "int64"}, "agents_failed": {"type": "integer", "format": "int64", "description": "Agents that answered with a failure (a non-success status, output starting error|, an answer whose schema lacks the matcher's column, or an answer the plugin reported as constrained, unavailable or permission_denied, that is not completed in full, when the instruction definition sets partialWhenConstrained and the matcher's column is one the definition declares) and never matched. They are absent from the set because their query failed or was incomplete, not because they do not match. Agents that never answered are counted in agents_unanswered instead. 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "agents_unanswered": {"type": "integer", "format": "int64", "description": "Targeted agents absent from the set because they never answered before it was filled (a set is filled at the five-minute timeout at the latest), or because their answer was not fully stored. They are absent because no complete answer was seen, not because they do not match. 1 can mean not known complete rather than an exact count. A set made from an inventory query also counts here the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out). 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's count, summed along a lineage."}, "partial": {"type": "boolean", "description": "True when agents_failed or agents_unanswered is above zero: the set may be missing devices. False for a failed set; only partial is a reliable signal along a lineage."}}},
       "ResultSetLineageNode": {"type": "object", "required": ["id", "name", "source_kind", "device_count"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "source_kind": {"type": "string"}, "device_count": {"type": "integer", "format": "int64"}}},
       "ScopeValidateResult": {"type": "object", "required": ["valid"], "properties": {"valid": {"type": "boolean"}, "expression": {"type": "string", "description": "The input expression echoed verbatim; present only when valid is true."}, "error": {"type": "string", "description": "Parse error message; present only when valid is false."}}},
       "ScopePreviewResult": {"type": "object", "required": ["expression", "matched_count", "matched_agents"], "properties": {"expression": {"type": "string"}, "matched_count": {"type": "integer", "description": "Number of matched agents after confinement to the caller's visible devices."}, "matched_agents": {"type": "array", "items": {"type": "string"}, "description": "Agent ids; narrowed to the caller's visible devices."}, "warning": {"type": "string", "description": "Present only when more than 50 agents match."}}},
@@ -3870,7 +3870,7 @@ const std::string& openapi_spec() {
     },
     "/result-sets": {
       "get": {"operationId": "getResultSets", "summary": "List the caller's own result sets", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Owner-scoped: every result set is visible only to its owner_principal (session->username). Service-scoped API tokens are denied outright (403): owner-scoping keys on the minting principal's username, which a sibling service token of the same minter would otherwise share.", "parameters": [{"name": "cursor", "in": "query", "required": false, "schema": {"type": "string"}, "description": "Opaque pagination cursor from a prior response's next_cursor"}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}, "description": "Max rows, 1-500 (default 50); an integer outside the range uses the default"}], "responses": {"200": {"description": "{result_sets: [<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>], next_cursor}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["result_sets", "next_cursor"], "properties": {"result_sets": {"type": "array", "items": {"$ref": "#/components/schemas/ResultSet"}}, "next_cursor": {"type": "string", "description": "Empty string on the last page."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "limit is not one base-10 integer"}, "403": {"description": "Fleet-wide result-set list denied to a service-scoped token"}, "503": {"description": "RESULT_SET_STORE_UNAVAILABLE — a genuine database read failure (Retry-After present)"}}},
-      "post": {"operationId": "postResultSets", "summary": "Create a result set directly from pre-computed device ids", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires an authenticated session; service-scoped API tokens are denied outright (403, same cross-service-reach reason as the GET list). Synchronous: lands materialized immediately (e.g. dashboard \"I have a CSV\" import), unlike the from-* async producers below. An optional parent_id parents the new set onto an owned existing set (the parent is owner-checked before the lineage edge is persisted). When device_ids is non-empty, the route additionally checks that field against the caller's Infrastructure:Read scope (each id must exist and be visible to the caller); a request that omits device_ids (or supplies an empty array) is unaffected and pays no extra cost.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "source_kind": {"type": "string", "default": "manual_curate"}, "source_payload": {"description": "Arbitrary JSON object, stored as supplied -- except that when parent_id is also supplied AND source_payload is itself a JSON object, a scope_input_id key recording the raw parent_id is merged in (overwriting any caller-supplied key of that name), so a later re-eval can detect the row was narrowed at creation if this parent is deleted; a non-object source_payload skips this marker (re-eval independently refuses such a row before dispatch regardless)"}, "parent_id": {"type": "string", "maxLength": 64, "description": "An existing set owned by the caller to parent this one onto"}, "device_ids": {"type": "array", "items": {"type": "string", "maxLength": 256}, "description": "The initial member set. Each entry is capped at 256 bytes (400 \"a device_ids entry exceeds 256 bytes\", checked before the existence/scope lookup below). Every entry must name a device that exists and is visible to the caller's own Infrastructure:Read scope -- a nonexistent or out-of-scope id rejects the WHOLE request (400 RESULT_SET_UNKNOWN_DEVICE_ID), never a silent drop or a partial create"}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultSetEnvelope"}}}}, "400": {"description": "Invalid JSON, a device_ids entry exceeding 256 bytes, device_ids exceeds the per-set member cap (100000, RESULT_SET_TOO_MANY_MEMBERS), device_ids contains an id that does not exist or is not visible to the caller (RESULT_SET_UNKNOWN_DEVICE_ID -- rejects the whole request, checked only when device_ids is non-empty), parent_id supplied but empty/non-string (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or name, source_kind or parent_id contains a NUL byte (RESULT_SET_BAD_REQUEST: name, source_kind and parent_id must not contain a NUL byte)"}, "403": {"description": "Result-set create denied to a service-scoped token"}, "404": {"description": "parent_id supplied but not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (10000, RESULT_SET_QUOTA)"}, "503": {"description": "RESULT_SET_STORE_UNAVAILABLE -- the device_ids existence/scope check itself is unwired or its backing agent registry is unavailable; only reachable when device_ids is non-empty, a request without it is unaffected"}}}
+      "post": {"operationId": "postResultSets", "summary": "Create a result set directly from pre-computed device ids", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires an authenticated session; service-scoped API tokens are denied outright (403, same cross-service-reach reason as the GET list). Synchronous: lands materialized immediately (e.g. dashboard \"I have a CSV\" import), unlike the from-* async producers below. An optional parent_id parents the new set onto an owned existing set (the parent is owner-checked before the lineage edge is persisted). When device_ids is non-empty, the route additionally checks that field against the caller's Infrastructure:Read scope (each id must exist and be visible to the caller); a request that omits device_ids (or supplies an empty array) is unaffected and pays no extra cost.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "source_kind": {"type": "string", "default": "manual_curate"}, "source_payload": {"description": "Arbitrary JSON object, stored as supplied -- except that when parent_id is also supplied AND source_payload is itself a JSON object, a scope_input_id key recording the raw parent_id is merged in (overwriting any caller-supplied key of that name), so a later re-eval can detect the row was narrowed at creation if this parent is deleted; a non-object source_payload skips this marker (re-eval independently refuses such a row before dispatch regardless)"}, "parent_id": {"type": "string", "maxLength": 64, "description": "An existing set owned by the caller to parent this one onto"}, "device_ids": {"type": "array", "items": {"type": "string", "maxLength": 256}, "description": "The initial member set. Each entry is capped at 256 bytes (400 \"a device_ids entry exceeds 256 bytes\", checked before the existence/scope lookup below). Every entry must name a device that exists and is visible to the caller's own Infrastructure:Read scope -- a nonexistent or out-of-scope id rejects the WHOLE request (400 RESULT_SET_UNKNOWN_DEVICE_ID), never a silent drop or a partial create"}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultSetEnvelope"}}}}, "400": {"description": "Invalid JSON, a device_ids entry exceeding 256 bytes, device_ids exceeds the per-set member cap (100000, RESULT_SET_TOO_MANY_MEMBERS), device_ids contains an id that does not exist or is not visible to the caller (RESULT_SET_UNKNOWN_DEVICE_ID -- rejects the whole request, checked only when device_ids is non-empty), parent_id supplied but empty/non-string (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or name, source_kind or parent_id contains a NUL byte (RESULT_SET_BAD_REQUEST: name, source_kind and parent_id must not contain a NUL byte)"}, "403": {"description": "Result-set create denied to a service-scoped token"}, "404": {"description": "RESULT_SET_NOT_FOUND: parent missing, not owned or deleted before child insertion"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (10000, RESULT_SET_QUOTA)"}, "503": {"description": "RESULT_SET_STORE_UNAVAILABLE -- the device_ids existence/scope check itself is unwired or its backing agent registry is unavailable; only reachable when device_ids is non-empty, a request without it is unaffected"}}}
     },)json"
         // Fresh literal split (MSVC C2026 16,380-byte cap) — #4980 fix: the
         // #4980 service-scope 403 description addition below pushed this
@@ -3878,7 +3878,7 @@ const std::string& openapi_spec() {
         // idiom as the #3992 F2 / #4540 splits elsewhere in this file.
         R"json(
     "/result-sets/from-inventory-query": {
-      "post": {"operationId": "postResultSetsFromInventoryQuery", "summary": "Create an owner-scoped result set from a synchronous inventory query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Inventory:Read (a synchronous read of the inventory store, not a dispatch; same securable as GET /api/v1/inventory/software). A token with an MCP tier is also held to that tier's rule for Inventory:Write: readonly and operator tokens get 403, and a supervised token needs a ticket (use the MCP tool). Service-scoped API tokens are denied outright (403), for the same cross-service-reach reason as the other result-set routes that do not dispatch: management-group confinement, which this route also applies, does not by itself close that gap, since the created set is owned by the minting principal's identity, not the token's own service tag. Membership is every agent matching the supplied conditions, optionally narrowed to an owned parent set's current members. When the underlying inventory read hits the server row (5000) or 8 MiB aggregate payload cap, the route returns 503 rather than persisting a silently-incomplete set (a fleet-targeting set is never silently narrowed). The message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap, carries no retry_after_ms, and a retry will not change it. The read covers every generic inventory record the caller may see, before the conditions and parent_id apply, so changing them does not shorten it; a set can instead be created from explicit device ids with POST /result-sets. A read of exactly 5000 records is whole and is materialised. A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole, before those caps, and is not judged; data always carries excluded_agents and excluded_agent_count. The new set counts them in agents_unanswered and is partial: with no parent_id every one, with a parent_id only members of the parent (every one when more than 100 were left out). excluded_agents and excluded_agent_count in the response are those of the read, made before conditions and parent_id apply.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"name": {"type": "string"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all"}, "conditions": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string"}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}, "parent_id": {"type": "string", "maxLength": 64}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/ResultSetEnvelope"}, {"type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}}}}}]}}}}, "400": {"description": "Invalid JSON, parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type"}, "403": {"description": "Result-set create denied to a service-scoped token (checked before any other gate); unlike the other result-set routes that do not dispatch, this route also has a real Inventory:Read RBAC gate underneath that check, so a caller past the service-scope check can still be denied here by that gate: no management-group grant for Inventory:Read, an MCP-tier restriction, or, for an engine principal, RBAC disabled or no grant for Inventory:Read"}, "404": {"description": "parent_id not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (RESULT_SET_QUOTA)"}, "503": {"description": "Inventory store unavailable/degraded, or the query was truncated at the row/byte cap (refuses to materialise a partial set; the message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap and there is no retry_after_ms); or, when parent_id is supplied, RESULT_SET_STORE_UNAVAILABLE reading the parent set's own members page mid-pagination (a distinct cause from the inventory store read degrading; a degraded inventory store read carries retry_after_ms 5000 and nothing was created, so the retry is safe)"}}}
+      "post": {"operationId": "postResultSetsFromInventoryQuery", "summary": "Create an owner-scoped result set from a synchronous inventory query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Inventory:Read (a synchronous read of the inventory store, not a dispatch; same securable as GET /api/v1/inventory/software). A token with an MCP tier is also held to that tier's rule for Inventory:Write: readonly and operator tokens get 403, and a supervised token needs a ticket (use the MCP tool). Service-scoped API tokens are denied outright (403), for the same cross-service-reach reason as the other result-set routes that do not dispatch: management-group confinement, which this route also applies, does not by itself close that gap, since the created set is owned by the minting principal's identity, not the token's own service tag. Membership is every agent matching the supplied conditions, optionally narrowed to an owned parent set's current members. When the underlying inventory read hits the server row (5000) or 8 MiB aggregate payload cap, the route returns 503 rather than persisting a silently-incomplete set (a fleet-targeting set is never silently narrowed). The message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap, carries no retry_after_ms, and a retry will not change it. The read covers every generic inventory record the caller may see, before the conditions and parent_id apply, so changing them does not shorten it; a set can instead be created from explicit device ids with POST /result-sets. A read of exactly 5000 records is whole and is materialised. A device whose generic records visible to this read are more than 32, or more than 1 MiB (data, both ids and 8 bytes per record), is left out whole, before those caps, and is not judged; data always carries excluded_agents and excluded_agent_count. The new set counts them in agents_unanswered and is partial: with no parent_id every one, with a parent_id only members of the parent (every one when more than 100 were left out). excluded_agents and excluded_agent_count in the response are those of the read, made before conditions and parent_id apply.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["conditions"], "properties": {"name": {"type": "string"}, "combine": {"type": "string", "enum": ["all", "any"], "default": "all"}, "conditions": {"type": "array", "maxItems": 500, "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "field": {"type": "string"}, "op": {"type": "string"}, "value": {"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "description": "A string, or a JSON number for ==, !=, >, >=, <, <= (== and != then compare numerically and exactly, and a stored numeric string counts as a number; JSON integers are exact and every JSON float (a decimal point or exponent: 5.0, 1e3, 5.5) is refused, so send an integer, or the decimal as a string under >, >=, <, <= (at most 15 significant digits, below 2^53, not subnormal); write a whole number as an integer up to 18446744073709551615, or as digits or an exponent form such as \"1e16\" (read exactly)), or a boolean for == and != only. Null, an array, an object, or a number/boolean under any other op is refused (400)."}}}}, "parent_id": {"type": "string", "maxLength": 64}}}}}}, "responses": {"201": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}>", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/ResultSetEnvelope"}, {"type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["excluded_agents", "excluded_agent_count"], "properties": {"excluded_agents": {"type": "array", "maxItems": 100, "items": {"type": "string"}, "description": "Devices left out of the read for being over the per-device record or byte limit, in byte order, at most 100, only devices the caller may read."}, "excluded_agent_count": {"type": "integer", "minimum": 0, "description": "Exact number of devices left out for that reason."}}}}}]}}}}, "400": {"description": "Invalid JSON, parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or a condition that is not an object, has a non-string plugin/field/op, or has a value of a refused type"}, "403": {"description": "Result-set create denied to a service-scoped token (checked before any other gate); unlike the other result-set routes that do not dispatch, this route also has a real Inventory:Read RBAC gate underneath that check, so a caller past the service-scope check can still be denied here by that gate: no management-group grant for Inventory:Read, an MCP-tier restriction, or, for an engine principal, RBAC disabled or no grant for Inventory:Read"}, "404": {"description": "RESULT_SET_NOT_FOUND: parent missing, not owned, expired and unpinned at the read snapshot, or deleted before child insertion"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap (RESULT_SET_QUOTA)"}, "503": {"description": "Inventory store unavailable/degraded, or the query was truncated at the row/byte cap (refuses to materialise a partial set; the message starts with INVENTORY_QUERY_TRUNCATED: row_cap or INVENTORY_QUERY_TRUNCATED: byte_cap and there is no retry_after_ms); or, when parent_id is supplied, RESULT_SET_STORE_UNAVAILABLE reading the parent set's members or catalog facts (5000 ms retry hint), RESULT_SET_CATALOG_PERMISSION_DENIED when the database role needs catalog privileges (no retry hint), or RESULT_SET_ORDERING_UNAVAILABLE when the collation check fails or the indexed and bytewise parent memberships disagree (no retry hint; check index maintenance)"}}}
     },
     "/result-sets/from-echo-query": {
       "post": {"operationId": "postResultSetsFromEchoQuery", "summary": "Create a result set from an async dispatched Echo SQL query", "tags": ["Result Sets"], "description": "Always available in a running server. If the result-set store cannot be constructed (for example Postgres is unreachable at boot) the server refuses to start; it never runs in a degraded mode without it. Requires Execution:Execute, confined per-device via the caller's derived visible set (the ONLY per-device authorization on this dispatch surface). Dispatches sql to the echo plugin in parent_id's scope (or __all__ when parent_id is omitted); the SQL runs agent-side in a read-only sandbox, and the server only length-checks it (max 100 KiB). Membership is every agent that returned >= 1 row, or every responder when include_empty=true. Async: lands a pending row that the maintenance thread materialises once the dispatched execution reaches a terminal state; poll GET /result-sets/{id} or subscribe to /api/v1/events on the execution. An agent whose query failed is not a member: the filled set reports how many in agents_failed and sets partial.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["sql"], "properties": {"sql": {"type": "string", "maxLength": 100000}, "include_empty": {"type": "boolean", "default": false, "description": "Include responders with zero matching rows in membership"}, "parent_id": {"type": "string", "maxLength": 64}, "name": {"type": "string"}}}}}}, "responses": {"202": {"description": "<ResultSet {id, name, owner_principal, created_at, ttl_at, last_used_at, pinned, parent_id, source_kind, status, source_execution_id, device_count, agents_failed, agents_unanswered, partial}> with status=pending", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultSetEnvelope"}}}}, "400": {"description": "Invalid JSON, missing/empty sql, sql exceeds 100 KiB, sql reads a raw capture table - a $<Source>_Live name or a <source>_live table, which Echo no longer keeps (RESULT_SET_REEVAL_STALE_SOURCE; query the hourly roll-up instead, for example $Process_Hourly), parent_id supplied but names no parent set (RESULT_SET_BAD_PARENT), parent_id exceeds 64 bytes, or name, sql or parent_id contains a NUL byte (RESULT_SET_BAD_REQUEST; nothing is dispatched and a result_set.create denied row is written)"}, "404": {"description": "parent_id not owned by the caller"}, "409": {"description": "RESULT_SET_NOT_READY: parent_id names a set that is still pending (retry_after_ms 5000; remediation: wait until it is materialized) or has failed (retry_after_ms null; remediation: re-create it). A materialized but incomplete parent is accepted"}, "429": {"description": "Owner is at the per-owner set cap"}, "500": {"description": "RESULT_SET_GATE_UNCONFIGURED: the server's dispatch-visibility gate is not wired; fails closed, nothing dispatched. Or RESULT_SET_STORE_FAULT_AFTER_DISPATCH: a command was already dispatched but the store fault occurred persisting the pending row afterward; do not re-send, poll GET /api/v1/executions/{id} instead"}, "503": {"description": "RESULT_SET_NO_AGENTS (no agents reached in scope), dispatch unavailable/failed, or RESULT_SET_STORE_UNAVAILABLE (pre-dispatch): the per-owner quota could not be verified before dispatch; nothing sent, safe to retry"}}}
@@ -17675,6 +17675,15 @@ void RestApiV1::register_routes(
             res.set_content(detail::a4_error(res, msg, opts), "application/json");
         };
 
+        // Disappearance at either read has the same denial and audit contract.
+        // A failed audit must be visible without changing the existence-safe 404.
+        auto rs_not_found = [rs_err, audit_fn](const httplib::Request& req, const std::string& id,
+                                               httplib::Response& res) {
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.access", "denied",
+                                                "ResultSet", id, "not found or not owned");
+            rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+        };
+
         // Load a row and enforce the owner check. Returns nullopt and writes a
         // 404 (existence-oracle-safe: non-owner is indistinguishable from
         // missing) when the row is absent or not owned by the session — or a
@@ -17682,7 +17691,7 @@ void RestApiV1::register_routes(
         // which is TYPE-DISTINGUISHABLE from "not found" precisely so this
         // authorization gate never silently treats "could not verify
         // ownership" as "not owned, deny" mis-attributed as a clean 404.
-        auto load_owned = [result_set_store, rs_err, audit_fn](
+        auto load_owned = [result_set_store, rs_err, rs_not_found](
                               const httplib::Request& req, const std::string& id,
                               const std::string& owner,
                               httplib::Response& res) -> std::optional<ResultSet> {
@@ -17694,13 +17703,7 @@ void RestApiV1::register_routes(
             }
             const std::optional<ResultSet>& row = *row_result;
             if (!row || row->owner_principal != owner) {
-                // Audit the failed access so probing the existence oracle leaves
-                // a trail (review finding G). The 404 stays oracle-safe (a
-                // non-owner is indistinguishable from missing); the audit row is
-                // server-side only.
-                audit_fn(req, "result_set.access", "denied", "ResultSet", id,
-                         "not found or not owned");
-                rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+                rs_not_found(req, id, res);
                 return std::nullopt;
             }
             return row;
@@ -18351,7 +18354,7 @@ void RestApiV1::register_routes(
         // (e.g. dashboard "I have a CSV"). Synchronous → lands materialized.
         sink.Post("/api/v1/result-sets",
                   [auth_fn, audit_fn, result_set_store, metrics_registry, rs_to_json, rs_err,
-                   load_owned, deny_fleet_wide_service_scoped, tier_ok, fleet_read_fn,
+                   load_owned, rs_not_found, deny_fleet_wide_service_scoped, tier_ok, fleet_read_fn,
                    all_agent_ids_fn](const httplib::Request& req, httplib::Response& res) {
             // guardian-confinement-2298 PR3 §3e sweep finding — same cross-
             // service reach as the GET list above (session->username-keyed,
@@ -18662,6 +18665,10 @@ void RestApiV1::register_routes(
 
             auto created = result_set_store->create_materialized(cr, members);
             if (!created) {
+                if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                    rs_not_found(req, *cr.parent_id, res);
+                    return;
+                }
                 if (metrics_registry && created.error() == ResultSetError::QuotaExceeded)
                     metrics_registry->counter("yuzu_result_set_quota_rejected").increment();
                 int status = created.error() == ResultSetError::QuotaExceeded ? 429 : 400;
@@ -18684,7 +18691,8 @@ void RestApiV1::register_routes(
         // narrowed to that set's current members.
         sink.Post("/api/v1/result-sets/from-inventory-query",
                   [auth_fn, fleet_read_fn, audit_fn, result_set_store, inventory_store,
-                   metrics_registry, rs_err, load_owned, deny_fleet_wide_service_scoped, tier_ok](
+                   metrics_registry, rs_err, load_owned, rs_not_found, deny_fleet_wide_service_scoped,
+                   tier_ok](
                       const httplib::Request& req, httplib::Response& res) {
                       // #4980: this tool's 8 non-dispatch siblings in the
                       // result-sets family hard-deny a service-scoped token
@@ -18747,14 +18755,10 @@ void RestApiV1::register_routes(
                           return;
                       const auto audit_failure = [&](std::string_view reason,
                                                      std::string_view extra = {}) {
-                          bool ok = true;
-                          if (audit_fn)
-                              ok =
-                                  audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                           "reason=" + std::string(reason) +
-                                               " source_kind=inventory_query" + std::string(extra));
-                          if (!ok)
-                              res.set_header("Sec-Audit-Failed", "true");
+                          (void)detail::emit_behavioral_audit(
+                              audit_fn, req, res, "result_set.create", "failure", "ResultSet", "",
+                              "reason=" + std::string(reason) + " source_kind=inventory_query" +
+                                  std::string(extra));
                       };
                       // #2437-class guard: raw-text depth check before parse, same
                       // as the identical guard on POST /api/v1/result-sets above.
@@ -18812,7 +18816,7 @@ void RestApiV1::register_routes(
                       // #2500, FOURTH instance — the one the original fix missed.
                       // A supplied `parent_id` that is numeric, empty or null used
                       // to fail the `is_string() && !empty()` test below and leave
-                      // `parent_members` unset, so the query evaluated over the
+                      // the parent filter unset, so the query evaluated over the
                       // UNSCOPED inventory: a caller who believed it was narrowing
                       // to one result set searched every device instead. This is a
                       // synchronous producer, so the consequence is a read wider
@@ -18891,7 +18895,6 @@ void RestApiV1::register_routes(
                           rs_err(res, 503, "inventory store not available");
                           return;
                       }
-                      std::optional<std::unordered_set<std::string>> parent_members;
                       CreateRequest cr;
                       cr.owner_principal = session->username;
                       cr.name = body.value("name", "");
@@ -18928,39 +18931,6 @@ void RestApiV1::register_routes(
                           inherit_completeness(cr, *parent);
                           cr.parent_id = pid;
                           body["scope_input_id"] = pid;
-                          std::unordered_set<std::string> ms;
-                          std::string cur;
-                          while (true) {
-                              // Separate in/out cursor: members() clears its
-                              // out-cursor first, so aliasing one variable as
-                              // both rereads page 1 forever once the parent
-                              // exceeds the page size (review finding B3).
-                              auto page_result = result_set_store->members_checked(pid, cur, 5000);
-                              // #4306 finding 3: the plain members() silently
-                              // truncated the loop on a degraded page,
-                              // indistinguishable from a genuine last page —
-                              // this route MATERIALISES the narrowed match set
-                              // into a durable result set, so a truncated read
-                              // here silently narrows who future dispatches
-                              // against it reach. Fail CLOSED: refuse the
-                              // whole operation rather than materialise a
-                              // partial parent_members set.
-                              if (!page_result) {
-                                  audit_failure("store_degraded");
-                                  rs_err(res, 503,
-                                         "RESULT_SET_STORE_UNAVAILABLE: could not read the "
-                                         "parent set's members; refusing to materialise a "
-                                         "partial result set",
-                                         {.retry_after_ms = 5000});
-                                  return;
-                              }
-                              ms.insert(page_result->device_ids.begin(),
-                                       page_result->device_ids.end());
-                              if (page_result->next_cursor.empty())
-                                  break;
-                              cur = std::move(page_result->next_cursor);
-                          }
-                          parent_members = std::move(ms);
                       }
                       cr.source_payload = body.dump();
 
@@ -19069,15 +19039,66 @@ void RestApiV1::register_routes(
                                  "match set");
                           return;
                       }
-                      std::unordered_set<std::string> seen;
-                      std::vector<std::string> members;
+                      std::unordered_set<std::string> candidates;
                       for (const auto& r : results) {
-                          if (!r.match)
-                              continue;
-                          if (parent_members && !parent_members->count(r.agent_id))
-                              continue;
-                          if (seen.insert(r.agent_id).second)
-                              members.push_back(r.agent_id);
+                          if (r.match)
+                              candidates.insert(r.agent_id);
+                      }
+                      std::vector<std::string> members;
+                      std::optional<std::unordered_set<std::string>> parent_members;
+                      if (cr.parent_id) {
+                          // Intersect all bounded, caller-visible evidence in one snapshot.
+                          // Unjudged devices contribute to completeness only.
+                          auto evidence = candidates;
+                          evidence.insert(read_info.excluded_agents.begin(), read_info.excluded_agents.end());
+                          evidence.insert(unjudged_by_version.begin(), unjudged_by_version.end());
+                          auto matched = result_set_store->matching_parent_members(
+                              *cr.parent_id, cr.owner_principal, std::move(evidence));
+                          if (!matched) {
+                              if (matched.error() == ResultSetError::NotFound) {
+                                  rs_not_found(req, *cr.parent_id, res);
+                                  return;
+                              }
+                              if (matched.error() == ResultSetError::NotReady ||
+                                  matched.error() == ResultSetError::Failed) {
+                                  const auto advice = parent_not_ready_advice(matched.error());
+                                  rs_err(res, 409, parent_not_ready_message(matched.error()),
+                                         {.retry_after_ms = advice.retry_after_ms,
+                                          .remediation = advice.remediation});
+                                  return;
+                              }
+                              if (matched.error() == ResultSetError::CatalogPermissionDenied) {
+                                  audit_failure("store_degraded");
+                                  rs_err(res, 503, to_string(matched.error()),
+                                         {.remediation = "restore catalog privileges for the Yuzu PostgreSQL role"});
+                                  return;
+                              }
+                              if (const auto cause = parent_ordering_cause(matched.error());
+                                  !cause.empty()) {
+                                  if (metrics_registry)
+                                      metrics_registry
+                                          ->counter("yuzu_server_result_set_ordering_refused_total")
+                                          .increment();
+                                  audit_failure("ordering_unavailable", std::format(" cause={}", cause));
+                                  rs_err(res, 503, to_string(matched.error()),
+                                         {.remediation = kParentOrderingRemediation});
+                                  return;
+                              }
+                              audit_failure("store_degraded");
+                              rs_err(res, 503,
+                                     "RESULT_SET_STORE_UNAVAILABLE: could not read the "
+                                     "parent set's members; refusing to materialise a "
+                                     "partial result set",
+                                     {.retry_after_ms = 5000});
+                              return;
+                          }
+                          parent_members.emplace(matched->begin(), matched->end());
+                          for (const auto& id : *matched) {
+                              if (candidates.contains(id))
+                                  members.push_back(id);
+                          }
+                      } else {
+                          members.assign(candidates.begin(), candidates.end());
                       }
 
                       // A device left out of the read was not judged: the set may be missing it
@@ -19092,6 +19113,10 @@ void RestApiV1::register_routes(
                           unjudged_by_version, results, parent_members ? &*parent_members : nullptr);
                       auto created = result_set_store->create_materialized(cr, members);
                       if (!created) {
+                          if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                              rs_not_found(req, *cr.parent_id, res);
+                              return;
+                          }
                           if (metrics_registry &&
                               created.error() == ResultSetError::QuotaExceeded)
                               metrics_registry->counter("yuzu_result_set_quota_rejected")
@@ -19774,7 +19799,7 @@ void RestApiV1::register_routes(
 
         // GET /api/v1/result-sets/{id}/members
         sink.Get(R"(/api/v1/result-sets/(rs_[0-9a-f]+)/members)",
-                 [auth_fn, audit_fn, result_set_store, rs_err, load_owned, fleet_read_fn,
+                 [auth_fn, audit_fn, result_set_store, rs_err, rs_not_found, load_owned, fleet_read_fn,
                   deny_fleet_wide_service_scoped](const httplib::Request& req,
                                                   httplib::Response& res) {
                      // guardian-confinement-2298 PR3 §3e sweep finding: see the
@@ -19832,14 +19857,15 @@ void RestApiV1::register_routes(
                      // from a genuine last/empty page.
                      auto page = result_set_store->members_checked(id, cursor, limit, gate.scope);
                      if (!page) {
+                         if (page.error() == ResultSetError::NotFound) {
+                             rs_not_found(req, id, res);
+                             return;
+                         }
                          // #4306 gov-4306-S8: audit parity with MCP's equivalent
                          // degraded-read branch, scoped to this branch only.
-                         bool audit_ok = true;
-                         if (audit_fn)
-                             audit_ok = audit_fn(req, "result_set.members", "failure", "ResultSet",
-                                                 id, "reason=store_degraded");
-                         if (!audit_ok)
-                             res.set_header("Sec-Audit-Failed", "true");
+                         (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.members",
+                                                             "failure", "ResultSet", id,
+                                                             "reason=store_degraded");
                          rs_err(res, 503,
                                 "RESULT_SET_STORE_UNAVAILABLE: could not read result-set "
                                 "members",
@@ -20143,8 +20169,9 @@ void RestApiV1::register_routes(
                 // (mirrors command_routes.cpp's ladder callback, which fires
                 // once per ref too).
                 for (const auto& ref : outcome.failing_refs)
-                    audit_fn(req, "result_set.access", "denied", "ResultSet", ref,
-                             "not found or not owned");
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.access",
+                                                        "denied", "ResultSet", ref,
+                                                        "not found or not owned");
                 res.status = 404;
                 res.set_content(detail::a4_error(res, "RESULT_SET_NOT_FOUND: result set not found"),
                                 "application/json");
