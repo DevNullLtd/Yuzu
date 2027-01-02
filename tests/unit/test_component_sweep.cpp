@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -417,18 +418,18 @@ TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its ro
 }
 
 TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the on-demand scans "
-          "are unchanged",
+          "refuse the read too and list what the path gives",
           "[runtime][component_sweep][components]") {
     struct One {
         std::size_t kind;
         std::string path;
         std::string content;
-        std::string legacy_source; // version_source of the on-demand action's row
+        std::string demand_source; // version_source of the on-demand action's row
     };
     const std::vector<One> cases{
         {kJava, "/r/a-1.0.jar", jar(), "filename"},
-        {kPython, "/r/p-1.0.dist-info/METADATA", kPyMeta, "metadata"},
-        {kNode, "/r/node_modules/express/package.json", kPkgJson, "package_json"},
+        {kPython, "/r/p-1.0.dist-info/METADATA", kPyMeta, "filename"},
+        {kNode, "/r/node_modules/express/package.json", kPkgJson, "unreadable"},
         {kNative, "/r/libz.so.1", "x", "filename"},
     };
     for (const auto& c : cases) {
@@ -456,9 +457,8 @@ TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the 
                                                                    readers().native, readers().parse);
         CHECK(alone.stop == Stop::budget_time);
         REQUIRE(alone.rows.size() == 1);
-        CHECK(alone.rows[0].version_source == c.legacy_source);
-        // Only `native` bounds its reads on demand; the others still read after the deadline.
-        CHECK(tree.reads.empty() == (c.kind == kNative));
+        CHECK(alone.rows[0].version_source == c.demand_source);
+        CHECK(tree.reads.empty());
     }
 }
 
@@ -933,6 +933,12 @@ TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
     emit_sweep(ctx, &kv, a, wrote);
     want.insert(want.end(), {"heartbeat.cycle_entries=7", "heartbeat.cycle_ms=12"});
     CHECK(events == want);
+
+    // a refused slice walked nothing: no key is written, so the figures above stand
+    events.clear();
+    emit_sweep(ctx, &kv, refusal_sweep("linux", kBadCursor), wrote);
+    CHECK(events.size() == 2); // the sweep row and the typed result
+    CHECK(std::ranges::none_of(events, [](const std::string& e) { return e.starts_with("heartbeat."); }));
 }
 
 // ---- the request and the limits ----
@@ -961,38 +967,67 @@ TEST_CASE(
     CHECK(l.max_output_bytes == 3 * 1024 * 1024);
 }
 
+TEST_CASE("sweep: a request is read from kinds and cursor, and no other parameter, root included",
+          "[runtime][component_sweep][components]") {
+    struct Recording {
+        std::map<std::string_view, std::string_view> values{
+            {"kinds", "java"}, {"cursor", "cc1.token"}, {"root", "/elsewhere"}};
+        mutable std::set<std::string_view> asked;
+        bool has(std::string_view key) const {
+            asked.insert(key);
+            return values.contains(key);
+        }
+        std::string_view get(std::string_view key) const {
+            asked.insert(key);
+            const auto it = values.find(key);
+            return it == values.end() ? std::string_view{} : it->second;
+        }
+    } const params;
+    const SweepRequest req = read_sweep_request(params);
+    REQUIRE(req.kinds.has_value());
+    CHECK(*req.kinds == "java");
+    CHECK(req.cursor == "cc1.token");
+    CHECK(params.asked == std::set<std::string_view>{"kinds", "cursor"});
+}
+
 // ---- the sweep as slices of a pass ----
 
 namespace {
 
-/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token. `yield_first`,
-/// when set, is the first slice's yield hook.
-std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice, const std::function<bool()>& yield_first = {}) {
+/// One slice of at most `per_slice` entries over `tree`, resumed from `token` (empty = the pass's first);
+/// `token` is left holding the next one, empty when the pass is over.
+SweepAnswer one_slice(MemTree& tree, std::size_t per_slice, std::string& token,
+                      const std::function<bool()>& yield = {}) {
     CursorKey key{};
     key.fill(0x44);
     const PlanHash plan{};
-    const SweepTargets targets = targets_of(all_kinds("/r"));
+    PassContext pass;
+    pass.plan = plan;
+    pass.key = key;
+    if (!token.empty()) {
+        pass.previous = open_cursor(token, key, plan);
+        REQUIRE(pass.previous.has_value());
+        pass.state.resume = resume_of(*pass.previous);
+    }
+    pass.state.yield = yield;
+    SweepLimits lim;
+    lim.max_entries = per_slice;
+    lim.pass = &pass;
+    SweepAnswer a = answer(tree, targets_of(all_kinds("/r")), {true, true, true, true}, lim).answer;
+    token.clear();
+    for (const auto& l : a.lines)
+        if (l.starts_with("cursor|"))
+            token = l.substr(7);
+    return a;
+}
+
+/// A sweep of `tree` cut into slices of `per_slice` entries, each cursor handed on as its token. `yield_first`,
+/// when set, is the first slice's yield hook.
+std::vector<SweepAnswer> sweep_slices(MemTree& tree, std::size_t per_slice, const std::function<bool()>& yield_first = {}) {
     std::vector<SweepAnswer> out;
     std::string token;
     for (int n = 0; n < 50; ++n) {
-        PassContext pass;
-        pass.plan = plan;
-        pass.key = key;
-        if (!token.empty()) {
-            pass.previous = open_cursor(token, key, plan);
-            REQUIRE(pass.previous.has_value());
-            pass.state.resume = resume_of(*pass.previous);
-        }
-        if (n == 0)
-            pass.state.yield = yield_first;
-        SweepLimits lim;
-        lim.max_entries = per_slice;
-        lim.pass = &pass;
-        out.push_back(answer(tree, targets, {true, true, true, true}, lim).answer);
-        token.clear();
-        for (const auto& l : out.back().lines)
-            if (l.starts_with("cursor|"))
-                token = l.substr(7);
+        out.push_back(one_slice(tree, per_slice, token, n == 0 ? yield_first : std::function<bool()>{}));
         if (token.empty())
             break;
     }
@@ -1070,6 +1105,137 @@ TEST_CASE("sweep pass: a Java folder's row quota continues across the cut a slic
     }
 }
 
+// The slice's deadline passes while the second file is being opened, so its reads are refused. That slice keeps nothing
+// of it, and the next one reads it again. The two Java archives share a folder whose on-demand quota is two.
+TEST_CASE("pass: a file whose read ran past the slice's deadline is read again by the next slice",
+          "[runtime][component_sweep][components][pass_rows]") {
+    struct Late {
+        std::size_t kind; // the on-demand action of that kind; kKinds = `sweep` over the Java archives
+        std::string first, first_bytes, late, late_bytes; // paths in walk order
+        std::string late_row;                             // how the late file's row begins, read in full
+    };
+    const std::vector<Late> cases{
+        {kJava, "/r/app/a-1.0.jar", jar(), "/r/app/b.jar",
+         build_zip({stored("META-INF/MANIFEST.MF", "Implementation-Version: 2.5\n")}).bytes,
+         "comp|java|b|2.5|manifest|"},
+        {kPython, "/r/a-1.0.dist-info/METADATA", kPyMeta, "/r/b-2.0.dist-info/METADATA",
+         "Metadata-Version: 2.1\nName: late\nVersion: 2.5\n\n", "comp|python|late|2.5|metadata|"},
+        {kNode, "/r/node_modules/express/package.json", kPkgJson, "/r/node_modules/zed/package.json",
+         R"({"name":"zed","version":"2.5"})", "comp|node|zed|2.5|package_json|"},
+        {kNative, "/r/liba.so.1", "x", "/r/libz.so.1", "x", "comp|native|"},
+        {kKinds, "/r/app/a-1.0.jar", jar(), "/r/app/b.jar",
+         build_zip({stored("META-INF/MANIFEST.MF", "Implementation-Version: 2.5\n")}).bytes,
+         "comp|java|b|2.5|manifest|"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.late);
+        MemTree tree;
+        tree.add_file(c.first, c.first_bytes);
+        tree.add_file(c.late, c.late_bytes);
+        Targets t;
+        t.roots = {"/r"};
+        CursorKey key{};
+        key.fill(0x44);
+        const PlanHash plan{};
+        std::vector<std::vector<std::string>> slices; // each slice's lines
+        std::string token;
+        do {
+            PassContext pass;
+            pass.plan = plan;
+            pass.key = key;
+            if (!token.empty()) {
+                pass.previous = open_cursor(token, key, plan);
+                REQUIRE(pass.previous.has_value());
+                pass.state.resume = resume_of(*pass.previous);
+            }
+            const auto make_fs = [&tree, &c, first = slices.empty()](const Targets&) {
+                FsOps fs = tree.ops();
+                if (first)
+                    fs.open_file = [&tree, &c, open = fs.open_file](const std::string& path) {
+                        if (path == c.late)
+                            tree.clock += 100s;
+                        return open(path);
+                    };
+                return fs;
+            };
+            const auto pruned = [](std::string_view, std::size_t) {};
+            WalkLimits lim = c.kind == kPython ? python_limits() : c.kind == kNative ? native_limits() : WalkLimits{};
+            if (c.kind == kJava)
+                lim.max_rows_per_anchor = 2;
+            lim.pass = &pass;
+            if (c.kind == kKinds) {
+                SweepLimits sweep_lim;
+                sweep_lim.pass = &pass;
+                const std::vector<std::string> order;
+                slices.push_back(answer_sweep("linux", {true, false, false, false}, targets_of({{{"/r"}, {}, {}, {}}}),
+                                              order, make_fs, readers(), pruned, sweep_lim)
+                                     .lines);
+            } else {
+                slices.push_back(
+                    (c.kind == kJava     ? answer_scan("linux", t, make_fs, lim)
+                     : c.kind == kPython ? answer_python("linux", t, make_fs, pruned, lim)
+                     : c.kind == kNode   ? answer_node("linux", t, make_fs, pruned, lim)
+                                         : answer_native("linux", t, make_fs, lim, readers().native, readers().parse))
+                        .lines);
+            }
+            token.clear();
+            for (const auto& l : slices.back())
+                if (l.starts_with("cursor|"))
+                    token = l.substr(7);
+        } while (!token.empty() && slices.size() < 3);
+
+        const auto lines_with = [&slices](std::size_t n, std::string_view prefix) {
+            std::vector<std::string> v;
+            for (const auto& l : slices[n])
+                if (l.starts_with(prefix))
+                    v.push_back(l);
+            return v;
+        };
+        REQUIRE(slices.size() == 2);
+        REQUIRE(lines_with(0, "comp|").size() == 1);
+        CHECK(lines_with(0, "comp|")[0].find("|" + c.first + "|") != std::string::npos);
+        REQUIRE(lines_with(1, "comp|").size() == 1);
+        CHECK(lines_with(1, "comp|")[0].starts_with(c.late_row));
+        CHECK(lines_with(1, "comp|")[0].find("|" + c.late + "|") != std::string::npos);
+        CHECK(lines_with(1, "coverage|") ==
+              std::vector<std::string>{"coverage|complete|slices=2|prior_gaps=0|consistency=not_a_snapshot"});
+    }
+}
+
+// The cursor carries the count of the folder it lies inside, so a cut archive must leave nothing in that count. The
+// first archive holds 2,999 of the folder's 3,000 rows and the deadline passes while the second is being read.
+TEST_CASE("sweep pass: an archive cut by the deadline leaves no charge in its folder's row quota",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    tree.add_file("/r/one/a-1.0.jar", fat_jar(2998));
+    tree.add_file("/r/one/b-1.0.jar", jar());
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    const auto whole_rows = comp_lines(whole[0]);
+    REQUIRE(whole_rows.size() == 3000);
+
+    tree.fail_read = [&tree](const std::string& path, std::uint64_t, std::size_t) {
+        if (path == "/r/one/b-1.0.jar")
+            tree.clock += 100s; // this read returns, and the deadline has passed
+        return false;
+    };
+    std::string token;
+    const auto first = one_slice(tree, 1000000, token);
+    REQUIRE_FALSE(token.empty());
+    tree.fail_read = {};
+    const auto second = one_slice(tree, 1000000, token);
+    CHECK(token.empty());
+
+    auto comps = comp_lines(first);
+    CHECK(comps.size() == 2999);
+    const auto late = comp_lines(second);
+    REQUIRE(late.size() == 1);
+    CHECK(late[0].find("|/r/one/b-1.0.jar|") != std::string::npos);
+    CHECK(second.status == YUZU_RESULT_STATUS_OK); // no anchor_rows cause
+    comps.insert(comps.end(), late.begin(), late.end());
+    CHECK((sorted(comps) == sorted(whole_rows))); // parenthesised: a failure does not print 3,000 rows
+}
+
 TEST_CASE("sweep pass: a place one slice could not read keeps the pass from reading complete",
           "[runtime][component_sweep][components][pass_rows]") {
     MemTree tree;
@@ -1085,6 +1251,61 @@ TEST_CASE("sweep pass: a place one slice could not read keeps the pass from read
         for (const auto& l : a.lines)
             if (l.starts_with("coverage|"))
                 CHECK(l.starts_with("coverage|partial"));
+}
+
+TEST_CASE("sweep pass: the cycle figures of a resumed pass are the pass totals at any slice size",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree tree;
+    shared_root(tree);
+    tree.open_step = 100ms; // every candidate is opened once whatever the cut, so the time is the same too
+    const auto whole = sweep_slices(tree, 1000000);
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].entries == 10);
+    CHECK(whole[0].elapsed_ms == 400);
+    for (const std::size_t per_slice : {1u, 3u, 5u}) {
+        INFO("entries per slice " << per_slice);
+        const auto cut = sweep_slices(tree, per_slice);
+        REQUIRE(cut.size() > 1);
+        CHECK(cut.front().entries <= per_slice); // a slice with no cursor starts from zero
+        CHECK(cut.back().entries == whole[0].entries);
+        CHECK(cut.back().elapsed_ms == whole[0].elapsed_ms);
+        CHECK(std::ranges::is_sorted(cut, {}, &SweepAnswer::entries));
+        CHECK(std::ranges::is_sorted(cut, {}, &SweepAnswer::elapsed_ms));
+    }
+}
+
+TEST_CASE("sweep pass: a cursor answered twice gives the same totals, and interleaved passes keep their own",
+          "[runtime][component_sweep][components][pass_rows]") {
+    MemTree a;
+    shared_root(a);
+    MemTree b;
+    shared_root(b);
+    for (int i = 0; i < 6; ++i)
+        b.add_file("/r/more/m" + std::to_string(i) + "-1.0.jar", jar());
+
+    std::string first;
+    (void)one_slice(a, 3, first);
+    REQUIRE_FALSE(first.empty());
+    std::string once = first;
+    std::string twice = first;
+    const auto one = one_slice(a, 3, once);
+    const auto again = one_slice(a, 3, twice);
+    CHECK(again.entries == one.entries);
+    CHECK(again.elapsed_ms == one.elapsed_ms);
+    CHECK(one.entries == 6);
+
+    // A's first slice, then B's first, then A's second: A's two slices, nothing of B's
+    std::string ta;
+    std::string tb;
+    (void)one_slice(a, 3, ta);
+    CHECK(one_slice(b, 5, tb).entries == 5);
+    CHECK(one_slice(a, 3, ta).entries == 6);
+    CHECK(one_slice(b, 5, tb).entries == 10);
+
+    // a cursor that is not opened resumes nothing: the refused answer carries no figures
+    const SweepAnswer refused = refusal_sweep("linux", kBadCursor);
+    CHECK(refused.entries == 0);
+    CHECK(refused.elapsed_ms == 0);
 }
 
 // ---- the slice: one at a time, the device checked first, paced, and ended by a busy device ----

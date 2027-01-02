@@ -123,6 +123,11 @@ build_target fuzz_cert_cursor \
   "-I$SRC_DIR/agents/plugins/certificates/src" \
   "$SRC_DIR/tests/fuzz/fuzz_cert_cursor.cpp"
 
+# The sealed cursor and the operator root parsers of the components actions (agents/shared, already on the include
+# path above).
+build_target fuzz_component_cursor \
+  "$SRC_DIR/tests/fuzz/fuzz_component_cursor.cpp"
+
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
 

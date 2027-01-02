@@ -719,6 +719,26 @@ TEST_CASE("pkg scan: the budget counts from clock_start for python and node alik
     }
 }
 
+TEST_CASE("pkg scan: a read that would begin after the deadline is refused for python and node alike",
+          "[runtime][component_pkg_scan][budget][components]") {
+    // MUTATION: handing the reader the unbounded FsOps reads the metadata version 9.9 after the deadline.
+    for (const bool python : {true, false}) {
+        INFO((python ? "python" : "node"));
+        MemTree tree;
+        tree.add_file(python ? "/r/lib/python3.12/site-packages/x-1.0.dist-info/METADATA"
+                             : "/r/node_modules/x/package.json",
+                      python ? std::string("Name: x\nVersion: 9.9\n") : pkg_json("x", "9.9"));
+        tree.open_step = 11s; // the open passes the 10 s budget; the read would follow it
+        WalkLimits limits = python ? python_limits() : WalkLimits{};
+        limits.max_wall = 10s;
+        const auto r = python ? py(tree, limits) : nd(tree, limits);
+        CHECK(r.stop == Stop::budget_time);
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0].version != "9.9");
+        CHECK(r.rows[0].version_source == (python ? "filename" : "unreadable"));
+    }
+}
+
 TEST_CASE("pkg scan: the text of the rows is bounded, and the bound is its own cause",
           "[runtime][component_pkg_scan][components]") {
     MemTree tree;

@@ -3167,7 +3167,8 @@ public:
                           "gauge");
         metrics_.describe("yuzu_software_facet_devices_at_limit",
                           "Devices per installed-software collection facet whose enabled full or "
-                          "delta section carries lim=1 (a collection budget was reached), "
+                          "delta section carries lim=1 (a collection ended unfinished at a "
+                          "slice, time, entry, device-load or refusal bound), "
                           "fleet-wide, refreshed with the catalogue rollup. No agent label.",
                           "gauge");
         metrics_.describe("yuzu_software_normalization_pass_total",

@@ -283,12 +283,15 @@ struct KindCarry {
 
 /// What a pass keeps between slices besides the walker's own Position (which is one top-level root's):
 /// the top-level root in progress (its place in the start order), which of the plan's distinct roots
-/// have begun (a nested root begun in an earlier slice is never walked twice) and each kind's carry.
+/// have begun (a nested root begun in an earlier slice is never walked twice), each kind's carry and the
+/// pass's two cost totals so far.
 struct WalkCarry {
     std::uint32_t order_pos{0};
     std::vector<bool> started;
     std::array<KindCarry, kMaxWalkKinds> kinds{};
     std::uint8_t kind_count{0};
+    std::uint64_t pass_entries{0}; // directory entries counted by the slices so far
+    std::uint64_t pass_ms{0};      // and the time they took
     bool operator==(const WalkCarry&) const = default;
 };
 

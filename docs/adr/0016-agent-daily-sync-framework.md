@@ -2456,6 +2456,26 @@ Amends the 2026-11-09 row status rule.
 - **Software rows.** A row reads `current` only when its facet last reported a `full` or `delta` section AND the server received that device's installed-software report (`inventory_state.last_seen`, hash-only reports included) within the last 72 hours, on the database clock. `disabled` wins over silence. A device with no report record reads `unconfirmed`.
 - **Hardware list and record.** `status` follows the device's last heartbeat over the same 72 hours.
 
+### 2026-12-31 -- an unfinished component pass deletes the rows it did not reach
+
+**Decision.** A component pass that ends unfinished after at least one slice sends the rows it gathered, and the
+stored rows it did not reach are deleted, when it ended in one of these ways: it was still going at the slice or
+time bound, a later slice was refused (`walk_in_progress`, `device_busy`, `bad_cursor`), a slice was ended by the
+device's load, or the plugin gave the pass up. The kinds that did not finish read `=part` beside `lim=1`, and
+the device reads `unconfirmed`. The rows return when a later pass reaches them. A later slice that did not answer
+(`timeout`, `busy`, `rejected`) or whose answer is not accepted (a non-zero return, a truncated capture, a
+malformed or contradictory answer, no declared completeness, an unreadable mount table) is different: the
+collection is status-only and the stored rows are kept.
+
+- **Time.** No slice is started with less than 60 seconds, the hard stop of one slice, of the 6 minutes left.
+- **Stop.** The agent's stop flag is read before each slice. A stop ends the collection before its next slice,
+  the agent sends nothing once it is stopping, and the stored rows are kept.
+- **Counts.** `components_refused_slices_total` (slices refused before anything was walked) and
+  `components_busy_slices_total` (slices the device's load ended part-way) are persisted and published as the
+  heartbeat tags `yuzu.sync.installed_software.components_refused_slices_total` and
+  `yuzu.sync.installed_software.components_busy_slices_total`, which no server page, API or fleet gauge
+  returns.
+
 ## Update (2026-12-29): the `os_support` source
 
 A source, `os_support`, carries the support-end date the operating system itself declares (Linux

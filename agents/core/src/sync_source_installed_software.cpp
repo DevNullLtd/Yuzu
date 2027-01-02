@@ -724,10 +724,13 @@ constexpr std::string_view kComponentSwitchPrefix = "components_";
 constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};
-// One collection is the slices of one pass, at most this many and this long, so a device's walk never
-// holds the sync thread past them. A pass still going at either bound ends unfinished.
-constexpr std::size_t kComponentMaxSlices = 8;
+// One collection is the slices of one pass, at most kComponentMaxSlices and this long, so a device's
+// walk never holds the sync thread past them: a slice is not started with less than one slice limit of
+// the time bound left. A pass still going at either bound ends unfinished.
 constexpr std::chrono::minutes kComponentPassWall{6};
+// The most parsed rows one collection holds before the planner cuts them to kV3MaxComponents: a
+// slice's parse keeps at most one row past that cap.
+static_assert(kComponentMaxSlices * (kV3MaxComponents + 1) == 160'008);
 struct ComponentKind {
     std::string_view kind;
     std::string_view action;
@@ -949,12 +952,12 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     // walked), which keeps what the server holds. A slice end with no cursor row is a pass given up: a budget.
     const bool sweep_constrained = read.sweep.level == Level::constrained;
     bool limited = false;
-    bool busy = false; // a slice the device's load ended, with its rows and cursor
+    bool busy = false; // a slice the device's load ended, with its rows, whether or not the pass goes on
     if (sweep_constrained) {
         const std::string_view cause = cause_of(read.sweep.tokens);
         limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries ||
                   (cause == kComponentSliceEnd && !continues);
-        busy = cause == kComponentDeviceBusy && continues;
+        busy = cause == kComponentDeviceBusy;
         if (!limited && !busy && !(cause == kComponentSliceEnd && continues))
             return status_only(Status::constrained,
                                cause.empty() || cause == "-" ? "constrained" : std::string(cause));
@@ -970,9 +973,9 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
         any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
         kind_constrained = kind_constrained || read.kinds[i].status.level == Level::constrained;
     }
-    // A shared budget, or the end of a slice, ends the walk only while a kind still has work, and that kind is
-    // constrained.
-    if ((limited || continues) && !kind_constrained)
+    // A shared budget, the device's load or the end of a slice ends the walk only while a kind still has work, and
+    // that kind is constrained.
+    if ((limited || busy || continues) && !kind_constrained)
         return status_only(Status::constrained, "malformed");
     if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
         return status_only(Status::unsupported, "unsupported");
@@ -1123,6 +1126,7 @@ struct CollectorState {
     SyncScheduler::KvSetFn kv_set;
     std::shared_ptr<CollectorWorkers> workers;
     std::shared_ptr<CollectorEnabledSet> enabled; // null = every collector on
+    std::function<bool()> stop;                    // true once the agent is stopping
     CollectorClock clock;
     std::chrono::milliseconds time_limit_override{0};
     CollectorRunner runner;
@@ -1132,6 +1136,12 @@ struct CollectorState {
     // published as the heartbeat tag yuzu.sync.installed_software.completeness_unknown_total.
     std::string unknown_total_key;
     std::uint64_t unknown_total{0};
+    // Component sweep slices refused before anything was walked, and slices the device's load ended,
+    // counted and published the same way (emit_sync_component_slice_tags).
+    std::string refused_slices_key;
+    std::uint64_t refused_slices{0};
+    std::string busy_slices_key;
+    std::uint64_t busy_slices{0};
     bool loaded{false};
     bool emitted{false}; // the last collect() put at least one section in the blob
     bool more{false};    // ...and left a row-bearing section for the next one
@@ -1164,6 +1174,8 @@ struct CollectorState {
         if (component.token_stored.starts_with(kTokenKnownMark))
             component.token_known = component.token_stored.substr(kTokenKnownMark.size());
         unknown_total = std::strtoull(kv_get(unknown_total_key).c_str(), nullptr, 10);
+        refused_slices = std::strtoull(kv_get(refused_slices_key).c_str(), nullptr, 10);
+        busy_slices = std::strtoull(kv_get(busy_slices_key).c_str(), nullptr, 10);
     }
 
     void set_need_full(FacetState& f, bool on) {
@@ -1299,8 +1311,9 @@ struct CollectorState {
     // collection's. A cursor is held here between two calls only: never logged, cached or stored. A slice
     // that ended without an answer, or that is not an answer, ends the collection status-only, so the stored
     // rows are kept. A pass still going at the slice or time bound, whose next slice is refused (another
-    // walk, a busy device) or whose slice the device's load ended, sends the rows it gathered with every kind
-    // that has a leg partial and `lim=1`; a refusal of the first slice walked nothing and is status-only.
+    // walk, a busy device), or whose slice the device's load ended, sends the rows it gathered with every kind
+    // that has a leg partial and `lim=1`. A refusal of the first slice walked nothing and is status-only. The
+    // agent's stop ends the collection before its next slice, status-only: a stopping agent sends nothing.
     ComponentCollected dispatch_components(const ComponentKindSet& requested) {
         ComponentCollected c;
         std::string kinds;
@@ -1316,6 +1329,13 @@ struct CollectorState {
         ComponentKindSet lost{}; // the kinds a row was dropped against in any slice: the last slice's token cannot say
         std::string cursor;
         for (std::size_t slice = 1;; ++slice) {
+            if (stop()) {
+                spdlog::info("sync: components pass ended, the agent is stopping ({} slice(s) run)",
+                             slice - 1);
+                c.status = V3Status::constrained;
+                c.token = "stopped";
+                return c;
+            }
             std::vector<std::pair<std::string, std::string>> params;
             params.emplace_back("kinds", kinds);
             if (!cursor.empty())
@@ -1332,6 +1352,10 @@ struct CollectorState {
                 spdlog::warn("sync: components.sweep declared no result completeness — never "
                              "read as full");
             }
+            if (a.refused)
+                kv_set(refused_slices_key, std::to_string(++refused_slices));
+            if (a.device_busy)
+                kv_set(busy_slices_key, std::to_string(++busy_slices));
             const bool pass_refused = a.refused && slice > 1;
             if (a.status != AdaptedRows::Status::ok && !pass_refused) {
                 c.token = std::move(a.token);
@@ -1363,7 +1387,8 @@ struct CollectorState {
             cursor = std::move(a.cursor);
             if (cursor.empty())
                 break;
-            if (slice >= kComponentMaxSlices || clock() - began >= kComponentPassWall) {
+            if (slice >= kComponentMaxSlices ||
+                clock() - began > kComponentPassWall - kComponentLimit) {
                 spdlog::info("sync: components pass ended unfinished at its slice or time bound "
                              "({} slice(s))",
                              slice);
@@ -1501,7 +1526,7 @@ struct CollectorState {
 SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get,
                                           SyncScheduler::KvSetFn kv_set,
                                           std::shared_ptr<CollectorWorkers> workers,
-                                          CollectorTuning tuning,
+                                          std::function<bool()> stop, CollectorTuning tuning,
                                           std::shared_ptr<CollectorEnabledSet> enabled) {
     SyncSource src;
     src.name = "installed_software";
@@ -1522,12 +1547,17 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     st->kv_set = std::move(kv_set);
     st->workers = std::move(workers);
     st->enabled = std::move(enabled);
+    st->stop = std::move(stop);
     st->clock = tuning.clock ? std::move(tuning.clock)
                              : CollectorClock{[] { return std::chrono::steady_clock::now(); }};
     st->time_limit_override = tuning.time_limit;
     st->runner = std::move(tuning.runner);
     st->unknown_total_key =
         SyncScheduler::kv_key("installed_software", kCompletenessUnknownTotalKey);
+    st->refused_slices_key =
+        SyncScheduler::kv_key("installed_software", kComponentRefusedSlicesTotalKey);
+    st->busy_slices_key =
+        SyncScheduler::kv_key("installed_software", kComponentBusySlicesTotalKey);
     const auto make_facet = [](std::string source) {
         FacetState f;
         f.source = std::move(source);

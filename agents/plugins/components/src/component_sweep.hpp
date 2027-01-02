@@ -47,6 +47,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -210,6 +211,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         const std::size_t lines_before = k.lines.size();
         const std::size_t unreadable_before = k.res.version_unreadable;
         const Stop stop_before = k.res.stop;
+        const std::size_t held = kind == Kind::java ? quota.held(c.root, c.anchor_app) : 0;
         bool full = false;
         bool bytes_full = false;
         const auto add = [&](Row&& r) {
@@ -249,10 +251,13 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             break;
         }
         if (bounded.now() >= deadline) {
-            // The walk ends here, so the shared counters and the folder quota need no rollback.
+            // The walk ends here. The shared counters are the slice's own and are left as they are;
+            // the folder's count is carried by the cursor, so it is put back.
             k.lines.resize(lines_before);
             k.res.version_unreadable = unreadable_before;
             k.res.stop = stop_before;
+            if (kind == Kind::java)
+                quota.seed(c.root, c.anchor_app, held);
             return SinkVerdict::stop_time;
         }
         return bytes_full ? SinkVerdict::bytes_full : full ? SinkVerdict::kind_full : SinkVerdict::more;
@@ -293,8 +298,9 @@ struct SweepAnswer {
     YuzuResultStatus status{YUZU_RESULT_STATUS_CONSTRAINED};
     YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_PARTIAL};
     std::string provenance;
-    std::size_t entries{0};
-    std::uint64_t elapsed_ms{0};
+    std::uint64_t entries{0};    // of the pass so far, this slice included
+    std::uint64_t elapsed_ms{0}; // likewise
+    bool refused{false};         // the slice walked nothing: it has no figures to publish
 };
 
 /**
@@ -326,14 +332,23 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
     }
 
     SweepAnswer a;
-    a.entries = res.entries;
-    a.elapsed_ms = res.elapsed_ms;
+    PassContext* const pass = limits.pass;
+    // The two cost figures are the pass's totals: what the cursor this slice resumed from carries, plus this
+    // slice's. Nothing is added to stored state, so a cursor answered twice gives the same totals.
+    const WalkCarry* const carried = pass != nullptr && pass->previous ? &pass->previous->carry : nullptr;
+    const auto total = [](std::uint64_t before, std::uint64_t slice) {
+        return before + std::min(slice, std::numeric_limits<std::uint64_t>::max() - before);
+    };
+    a.entries = total(carried ? carried->pass_entries : 0, res.entries);
+    a.elapsed_ms = total(carried ? carried->pass_ms : 0, res.elapsed_ms);
     // A slice of a pass: a slice that goes on is no cause of the walk's own, and a pass given up with work
     // left is never complete (pass_cause).
-    PassContext* const pass = limits.pass;
     PassStep step; // finished, unless the pass goes on
     Stop shared = res.shared_stop;
     if (pass != nullptr) {
+        // sealed into the next cursor by step_pass (not read when the pass is over)
+        pass->state.next.carry.pass_entries = a.entries;
+        pass->state.next.carry.pass_ms = a.elapsed_ms;
         step = step_pass(pass->previous, pass->plan, pass->request, pass->key, pass->state,
                          res.gaps.size() + res.gaps_dropped);
         const bool work = std::ranges::any_of(pass->state.work_left, [](bool w) { return w; });
@@ -405,7 +420,8 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
 }
 
 /// Write the answer: rows, the typed result, then the two cycle cost keys (`kv` null = no plugin
-/// context). `wrote` as in emit_answer.
+/// context). A refused slice writes neither key, so the last answered slice's figures stand. `wrote` as in
+/// emit_answer.
 template <class Ctx, class Kv>
 inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
     for (const auto& l : a.lines) {
@@ -413,7 +429,7 @@ inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
         wrote = true;
     }
     ctx.set_result_status(a.status, a.completeness, a.provenance);
-    if (kv != nullptr) {
+    if (kv != nullptr && !a.refused) {
         kv->storage_set("heartbeat.cycle_entries", std::to_string(a.entries));
         kv->storage_set("heartbeat.cycle_ms", std::to_string(a.elapsed_ms));
     }

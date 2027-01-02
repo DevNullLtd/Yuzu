@@ -1524,12 +1524,15 @@ archive with no pom or manifest, take the file name's word, and a qualifier word
 know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
 
 **Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
-covering the walk, the archive reads and the parsing, checked before every listing and before each candidate
-file is opened; a file already open is read to its per-file caps, and `sweep` and `native` also check before
-each read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
+covering the walk, the archive reads and the parsing, checked before every listing, before each candidate
+file is opened and before each read of it, in every action: a read that would begin after the deadline is
+refused, and a read already in flight is not interrupted; in a pass, a slice keeps no row of a candidate whose
+read ran past the deadline and the next slice resumes at it), 32 directory levels, 50,000 names a page of a directory
 listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
 names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
-inflated. ZIP64 archives are not enumerated.
+inflated. ZIP64 archives are not enumerated. One daily collection (the 2026-12-15 update) reads at most 28 MiB
+of `sweep` text (8 slices of the 3.5 MiB capture cap) and holds at most 160,008 parsed rows (8 slices of one more
+than the 20,000-row section cap) before it cuts them to 20,000.
 
 **Completeness rule as built (Decision 4).** The answer is `supported` (typed result OK/FULL) only when
 no bound was reached and every directory and archive it opened was read in full. It is `constrained`
@@ -1794,8 +1797,9 @@ An on-demand action is a separate walk of one kind with its own 43 seconds of wa
 legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
 
 **What is not measured.** How long a cycle takes on a real host, how many entries it examines and how
-often each bound is reached are not measured, and no pilot figure or percentile is claimed. The cost of
-the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the share of devices at a limit
+often each bound is reached are not measured, and no pilot figure or percentile is claimed. Each device
+publishes `cycle_entries` and `cycle_ms`, the totals so far of the pass whose slice answered last (a refused
+slice writes neither), and the share of devices at a limit
 is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
 `YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
 reference is [The Daily Sync](../user-manual/daily-sync.md).
@@ -1852,12 +1856,14 @@ after the targets are planned (the mount table is read, the roots are opened and
 disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
 `walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
 answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
-A slice the device's load ends after it began answers `device_busy` beside its rows, its coverage row and a
-cursor row. A pass is not a snapshot: the `coverage` row says `complete` only of a
+A slice the device's load ends after it began answers `device_busy` beside its rows and its coverage row, with a
+cursor row while the pass goes on. A pass is not a snapshot: the `coverage` row says `complete` only of a
 finished pass with no unread place in any slice. The daily sync drives the pass, at most 8 slices and 6 minutes
 for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`): a later slice refused for
 `walk_in_progress`, `device_busy` or `bad_cursor`, or ended by the device's load, ends the collection that way
-and keeps the rows already gathered.
+and keeps the rows already gathered. The agent's stop is read before each slice: a stop ends the collection before
+its next slice, the agent sends nothing once it is stopping, and the stored rows are kept. No slice is started
+with less than 60 seconds of the 6 minutes left. The two cost figures (`cycle_entries`, `cycle_ms`) are totals of the pass, carried in its cursor.
 
 **Not built.** A Windows directory call that does not return is not interrupted (#8498); the open and fstat of
 a directory on another device still happen before its enumeration is refused, and a refusal before the open

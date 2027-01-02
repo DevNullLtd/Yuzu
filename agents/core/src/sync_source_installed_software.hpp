@@ -276,7 +276,8 @@ inline constexpr std::string_view kComponentBudgetEntries = "budget_entries";
 inline constexpr std::string_view kComponentSliceEnd = "slice_end";
 /// The causes of a sweep row that refuses a slice before anything is walked, the row standing alone: another
 /// walk holds the slot, the device is busy, the cursor is not believed. device_busy is also the cause of a slice
-/// the device's load ended part-way (kind rows and a cursor row follow). Pinned against the plugin's.
+/// the device's load ended part-way (kind rows follow, and a cursor row while the pass goes on). Pinned against the
+/// plugin's.
 inline constexpr std::string_view kComponentWalkInProgress = "walk_in_progress";
 inline constexpr std::string_view kComponentDeviceBusy = "device_busy";
 inline constexpr std::string_view kComponentBadCursor = "bad_cursor";
@@ -325,8 +326,8 @@ struct ComponentAnswer {
     /// kComponentDeviceBusy, kComponentBadCursor); `token` is that cause.
     bool refused{false};
     /// ok only: the device's load ended this slice part-way (its sweep row says kComponentDeviceBusy beside
-    /// kind rows and a cursor row). The rows are kept and the cursor is not handed on: the collection ends
-    /// unfinished and the next cycle starts the pass again.
+    /// kind rows). The rows are kept and no cursor is handed on: the collection ends unfinished and the next
+    /// cycle starts the pass again.
     bool device_busy{false};
     /// ok only: the requested kinds a line was dropped against in this slice (a `comp` row of the wrong shape, one
     /// past the row bound, a line that names no kind). The slice's own token says so for itself, and the token of
@@ -387,8 +388,9 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// with one of the three refusal causes is a refused slice: `constrained`, that cause, `refused`. A kComponentSliceEnd sweep row with a cursor row is a slice of
 /// a pass that goes on: its answer is ok with the rows it holds and the cursor to hand the next call; one
 /// without a cursor row is a pass given up, read as a shared budget (`lim=1`). A kComponentDeviceBusy sweep
-/// row with kind rows and a cursor row is a slice the device ended: ok with the rows it holds, `device_busy`
-/// set and no cursor to hand on. A gap, or a coverage row that
+/// row with kind rows, with or without a cursor row, is a slice the device ended: ok with the rows it holds,
+/// `device_busy` set and no cursor to hand on; beside no constrained requested kind it is `constrained`,
+/// `malformed`. A gap, or a coverage row that
 /// says partial, beside requested kinds that are all supported marks every one of them part: the answer does
 /// not say which kind it was. A busy, rejected or timed-out call never reaches here.
 YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
@@ -402,6 +404,13 @@ YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Resu
 /// row-text budget (3 MiB) plus its status rows stays under it (pinned in
 /// test_inventory_sync_action_table.cpp).
 inline constexpr std::size_t kInventoryCaptureCap = 3'670'016; // 3.5 MiB
+
+/// The most slices one component collection runs.
+inline constexpr std::size_t kComponentMaxSlices = 8;
+/// The most captured sweep text one component collection reads, and so the most its rows are parsed
+/// from: every slice's capture is cut at kInventoryCaptureCap.
+inline constexpr std::size_t kComponentPassCaptureBytes = kComponentMaxSlices * kInventoryCaptureCap;
+static_assert(kComponentPassCaptureBytes == 28 * 1024 * 1024);
 
 /// Origin-label prefix of a publisher the source does not declare (`via:<ecosystem>`). MUST equal
 /// the server's kOriginLabelPrefix (product_normalize.hpp), which treats it as "no vendor"; the
@@ -489,8 +498,10 @@ struct CollectorTuning {
 /// strictly in sequence, under its table time limit; a plugin whose earlier worker is still inside
 /// it is not entered again (`busy`). `workers` is the agent-owned single-flight state above;
 /// `kv_get`/`kv_set` are the `__sync__` accessors the per-facet acknowledged sets persist
-/// through (`sync.installed_software.<facet>.acked` / `.need_full`). All three are required: a
-/// source built without the agent's workers would hold private single-flight state. The source
+/// through (`sync.installed_software.<facet>.acked` / `.need_full`). `stop` answers true once the
+/// agent is stopping; it must own what it reads (the sync thread calls it) and is asked before each
+/// component sweep slice. All four are required: a source built without the agent's workers would
+/// hold private single-flight state. The source
 /// answers the scheduler's hooks: on_force_full (every facet full next), wants_blob (a section
 /// was emitted), on_ack (commit the acknowledged sections, mark nacked ones full), has_more (a
 /// first contact larger than one call).
@@ -536,7 +547,8 @@ struct CollectorTuning {
 /// plugin-wide switch and an all-kinds-off state come before the hold.
 YUZU_EXPORT SyncSource make_installed_software_source(
     SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get, SyncScheduler::KvSetFn kv_set,
-    std::shared_ptr<CollectorWorkers> workers, CollectorTuning tuning = {},
+    std::shared_ptr<CollectorWorkers> workers, std::function<bool()> stop,
+    CollectorTuning tuning = {},
     std::shared_ptr<CollectorEnabledSet> enabled = nullptr);
 
 } // namespace yuzu::agent

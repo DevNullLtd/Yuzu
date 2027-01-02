@@ -10,8 +10,8 @@
  * test drives it over an in-memory tree and a fake clock. The pure readers are
  * component_python_parsers.hpp and component_node_parsers.hpp.
  *
- * SAME DISCIPLINE AS scan() (component_scan.hpp): one deadline computed once and checked between files
- * and once more at the end; one open per candidate, one read_at through that FileView, an unchanged()
+ * SAME DISCIPLINE AS scan() (component_scan.hpp): one deadline computed once, checked between files,
+ * before every read (deadline_bounded) and once more at the end; one open per candidate, one read_at through that FileView, an unchanged()
  * check after it; the same completeness rule. What differs:
  *  - candidates are metadata file names (WalkPolicy::is_candidate), and a candidate whose path does not
  *    have the shape of a real owner (a METADATA outside any `.dist-info`, a package.json outside
@@ -180,8 +180,10 @@ template <class Read>
     // wrong shape use the quota and a noisy tree can end `anchor_rows` or `section_rows` with fewer
     // rows than the cap; the answer is still honestly constrained.
     scan_detail::RowBytes bytes{limits.max_row_bytes};
+    // The readers' copy: a read that would begin after the deadline answers nullopt.
+    const FsOps bounded = deadline_bounded(fs, deadline);
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
-        read(c, fs, record, [&](Row&& row) {
+        read(c, bounded, record, [&](Row&& row) {
             if (bytes.take(row))
                 scan_detail::keep_row(out, std::move(row));
         });

@@ -139,6 +139,22 @@ template <class Run, class Refuse>
     return plan_hash(plan_of_sweep(os, requested, none, limits));
 }
 
+/// What a `sweep` request is read from: `kinds` (absent = every kind) and `cursor` (empty = the first slice of a
+/// pass). No other parameter is read, `root` included. Both views are into `params`' own storage.
+struct SweepRequest {
+    std::optional<std::string_view> kinds;
+    std::string_view cursor;
+};
+
+template <class P>
+[[nodiscard]] SweepRequest read_sweep_request(const P& params) {
+    SweepRequest req;
+    if (params.has("kinds"))
+        req.kinds = params.get("kinds");
+    req.cursor = params.get("cursor");
+    return req;
+}
+
 /// One slice of a pass, in the order the banner gives: the cursor's seal and request first (refused:
 /// `bad_cursor`), then the slot and the device (refused: `walk_in_progress`, `device_busy`), then `plan()` (the
 /// targets are planned in here, and the plan returned) and the cursor's plan against it (refused: `bad_cursor`),
@@ -183,6 +199,7 @@ template <class Plan, class Walk, class Refuse>
 /// The same for `sweep`: the sweep row alone.
 [[nodiscard]] inline SweepAnswer refusal_sweep(std::string_view os, std::string_view cause) {
     SweepAnswer a;
+    a.refused = true;
     a.provenance = component_token(os, cause);
     a.lines.push_back(
         yuzu::shared::format_status_row(kSweepAction, yuzu::shared::StatusLevel::constrained, a.provenance));

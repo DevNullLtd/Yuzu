@@ -178,6 +178,8 @@ namespace cursor_detail {
         put_le(b, kc.rows, 8);
         put_le(b, kc.anchor_rows, 4);
     }
+    put_le(b, c.carry.pass_entries, 8);
+    put_le(b, c.carry.pass_ms, 8);
     b += *fs1_body;
     return b;
 }
@@ -277,6 +279,8 @@ private:
         kc.rows = rows;
         kc.anchor_rows = static_cast<std::uint32_t>(anchor);
     }
+    if (!r.uint(out.carry.pass_entries, 8) || !r.uint(out.carry.pass_ms, 8))
+        return std::nullopt;
     // The seal vouches for the body, so the plan the position claims is read from it (the byte after the fs1
     // version): decode_cursor then checks the rest of the position against it.
     PlanHash claimed{};

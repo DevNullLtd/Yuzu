@@ -92,6 +92,18 @@ holder releases:
   releases it sooner (ADR-3008).
 - **Transfer:** none; the holder is the only owner.
 
+## The daily collection (agent core)
+
+`dispatch_components` (`agents/core/src/sync_source_installed_software.cpp`) runs the slices of one
+`sweep` pass on the daily-sync thread.
+
+- **Stop flag:** a `std::shared_ptr<std::atomic<bool>>` the agent owns for its whole life; the source
+  holds a copy inside its stop callable, so a source rebuilt per reconnect never reads through `this`.
+  Released with the last holder.
+- **Memory:** at most `kComponentPassCaptureBytes` (28 MiB: 8 slices of the 3.5 MiB capture cap) of
+  sweep text is read in one collection, and at most 160,008 parsed rows (8 slices of one more than the
+  20,000-row section cap) are held before the planner cuts them to 20,000. Both are `static_assert`ed.
+
 ## Not introduced
 No thread, socket, temp path, callback context outliving a call, library handle, `FILE*`,
 subprocess, SQLite or OpenSSL object. The plugin context pointer is stored in `init` and cleared in

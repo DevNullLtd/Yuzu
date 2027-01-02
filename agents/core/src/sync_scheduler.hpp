@@ -118,6 +118,11 @@ inline bool positive_digits(std::string_view s, std::size_t max_len) {
 /// the collector, read by emit_sync_completeness_unknown_tag.
 inline constexpr char kCompletenessUnknownTotalKey[] = "completeness_unknown_total";
 
+/// The same for the component sweep slices that were refused and that the device's load ended: read
+/// by emit_sync_component_slice_tags.
+inline constexpr char kComponentRefusedSlicesTotalKey[] = "components_refused_slices_total";
+inline constexpr char kComponentBusySlicesTotalKey[] = "components_busy_slices_total";
+
 class YUZU_EXPORT SyncScheduler {
 public:
     /// Performs one `ReportInventory` RPC. `hashes` is sent for every due source
@@ -361,6 +366,24 @@ void emit_sync_completeness_unknown_tag(
         get_fn(SyncScheduler::kv_key("installed_software", kCompletenessUnknownTotalKey));
     if (total && positive_digits(*total, 9))
         tags["yuzu.sync.installed_software.completeness_unknown_total"] = *total;
+}
+
+/// Publish the collector's two component slice counts as the heartbeat tags
+/// `yuzu.sync.installed_software.components_{refused,busy}_slices_total`, under the rule of
+/// emit_sync_completeness_unknown_tag.
+template <typename TagMap>
+void emit_sync_component_slice_tags(
+    TagMap& tags,
+    const std::function<std::optional<std::string>(const std::string& key)>& get_fn) {
+    const auto emit = [&](const char* key, const char* tag) {
+        const auto total = get_fn(SyncScheduler::kv_key("installed_software", key));
+        if (total && positive_digits(*total, 9))
+            tags[tag] = *total;
+    };
+    emit(kComponentRefusedSlicesTotalKey,
+         "yuzu.sync.installed_software.components_refused_slices_total");
+    emit(kComponentBusySlicesTotalKey,
+         "yuzu.sync.installed_software.components_busy_slices_total");
 }
 
 } // namespace yuzu::agent
