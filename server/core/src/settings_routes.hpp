@@ -5,7 +5,7 @@
 /// and YAML helpers.  Phase 1 of the god-object decomposition.
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 #include <yuzu/server/auto_approve.hpp>
 
 #include "api_token_store.hpp"
@@ -38,6 +38,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

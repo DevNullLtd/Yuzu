@@ -11,7 +11,7 @@
 #include "secure_random.hpp" // random_hex (CSPRNG cache token, #801)
 #include "web_utils.hpp"      // html_escape, audit_token, now_epoch_seconds
 
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe (#7811)
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe (#7811)
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>

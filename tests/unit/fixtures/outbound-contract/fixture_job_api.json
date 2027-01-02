@@ -1,0 +1,61 @@
+{
+  "pack_format": 1,
+  "registry_version": 8,
+  "name": "fixture_job_api",
+  "version": 1,
+  "definitions": [
+    {
+      "id": "start_export",
+      "effect": "mutation",
+      "method": "post",
+      "path_segments": ["v2", "exports"],
+      "variables": [
+        {"name": "dataset", "type": "string", "data_class": "operational", "max_len": 48},
+        {"name": "row_limit", "type": "integer", "data_class": "operational", "min": 1, "max": 5000}
+      ],
+      "body_template": {
+        "dataset": {"$var": "dataset"},
+        "limit": {"$var": "row_limit"}
+      },
+      "rules": [
+        {"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+        {"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"},
+        {"status_lo": 429, "status_hi": 429, "outcome": "throttled"},
+        {"status_lo": 422, "status_hi": 422, "outcome": "rejected"}
+      ],
+      "guarantee": {"class": "none"},
+      "job": {
+        "reference": "/export/token",
+        "poll": "check_export",
+        "interval_seconds": 15,
+        "max_wait_seconds": 7200,
+        "failed_has_no_effect": true,
+        "succeeded": [
+          {"pointer": "/phase", "op": "eq", "value": "finished"},
+          {"pointer": "/skipped", "op": "eq", "value": 0},
+          {"pointer": "/error_code", "op": "eq", "value": 0}
+        ],
+        "partial": [
+          {"pointer": "/phase", "op": "eq", "value": "finished"},
+          {"pointer": "/skipped", "op": "gt", "value": 0},
+          {"pointer": "/error_code", "op": "eq", "value": 0}
+        ],
+        "failed": [
+          {"pointer": "/error_code", "op": "gt", "value": 0}
+        ],
+        "running": [
+          {"pointer": "/phase", "op": "in", "values": ["queued", "working"]}
+        ]
+      }
+    },
+    {
+      "id": "check_export",
+      "effect": "read",
+      "method": "get",
+      "path_segments": ["v2", "exports", "status"],
+      "query": [
+        {"name": "token", "value": {"$job_ref": true}}
+      ]
+    }
+  ]
+}

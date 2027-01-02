@@ -18,7 +18,7 @@
 /// permission-denied audit row (the loud-probe cost the stream discloses): probes run
 /// once per fragment open, never in a polled fragment and never per list row.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

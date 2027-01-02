@@ -6,7 +6,7 @@
 /// callback types to receive auth, permission, and audit functionality from
 /// the ServerImpl composition root.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

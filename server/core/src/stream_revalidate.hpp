@@ -36,7 +36,7 @@
 #include <vector>
 
 namespace yuzu::server::auth {
-// Defined in <yuzu/server/auth.hpp>, whose underlying type is pinned there; an
+// Defined in <yuzu/server/auth_types.hpp>, whose underlying type is pinned there; an
 // opaque forward declaration keeps this header off the auth header's include cost.
 enum class CredentialCheck : int;
 }  // namespace yuzu::server::auth

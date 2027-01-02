@@ -51,6 +51,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <algorithm>
 #include <chrono>

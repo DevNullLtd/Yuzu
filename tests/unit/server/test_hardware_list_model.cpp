@@ -33,7 +33,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe
 
 #include "../test_log_capture.hpp"
 

@@ -37,7 +37,7 @@
 ///   GET  /api/analytics/status       (perm_fn Infrastructure:Read)
 ///   GET  /api/analytics/recent       (perm_fn Infrastructure:Read)
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

@@ -24,7 +24,7 @@ held for an operator.
 | OAuth settings | `oauth2_client_credentials` only, and required for it: the token endpoint (host, port, path), the client authentication style, an optional scope and optional extra form fields; see [OAuth 2.0 client credentials](#oauth-20-client-credentials) |
 | TLS settings | optional `tls` object: a CA bundle that is the only trust for this connection, key pins, a TLS version floor, and a client certificate with the name of its key file; see [TLS trust settings](#tls-trust-settings) |
 | staged credential | optional, write-only, never returned: a second sealed credential that waits for a promote (see [Credential rotation](#credential-rotation)); the connection read shows only `has_next_credential`, `next_staged_at` and `next_revision` |
-| allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
+| allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing. `GET /api/v1/outbound/packs/{id}` lists the definition ids of a stored pack version (see [Reading the stored copies](outbound-pack-format.md#reading-the-stored-copies)) |
 | quota group | empty (the default), or `[a-z][a-z0-9_]{0,63}`; connections with the same non-empty group share one request budget and one throttle pause |
 | paused | a pause flag (stored). While it is set the sender sends nothing for the connection |
 
@@ -83,16 +83,52 @@ The destination must be a public address. The same rules apply to the token endp
   non-global addresses are refused, including the IPv4-mapped, NAT64 and 6to4 forms of them.
 - A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
   `0xa9fea9fe`) is refused.
+- The cloud metadata addresses are refused, with no switch: `169.254.169.254` (in the link-local
+  block), `100.100.100.200`, `168.63.129.16`, `192.0.0.192`, the whole `fd00:ec2::/32` block,
+  `fd20:ce::254` and `fd00:c1::a9fe:a9fe`. The rest of `192.0.0.0/24` and of `fc00::/7` are refused
+  as non-public.
+- An IPv6 address is also judged by the IPv4 address it holds under each NAT64 prefix declared with
+  `--oidc-nat64-prefix`. It must be accepted by its own class and by every one of those
+  embedded addresses. A declared prefix can only refuse; it never permits an address. An outbound
+  connection learns no prefix by itself: without `--oidc-nat64-prefix` none is known.
+- This server's own addresses are refused. They are every unicast address of every local network
+  interface, read each time, and each listen option whose host is a numeric address that is not
+  the all-zero address (`--listen`, `--management`, `--web-address`, `--gateway-upstream`). No
+  name is looked up: a listen host that is a name or a gRPC URI (`dns:`, `unix:`) adds nothing. An
+  IPv6 address that holds an own address (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the well-known
+  NAT64 prefix or a declared prefix) is refused too.
+- If the interfaces cannot be read, or the read gives no address, this server's own addresses are
+  unknown. Unknown is never read as empty.
 - The store does not look a DNS name up. The REST surface does when it creates a connection or
   changes its host or, for a client-credentials connection, its token host, and refuses a name with any non-public answer or none
   ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
   tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
   resolved address under, at send time.
+- The same rules apply to every call to the destination: a send, a token request, the test of a
+  staged credential, the check of a class C request, the duplicate look of a delivered request and
+  the check made when a connection is written. A send or a token request
+  that finds the own addresses unknown sends nothing and ends `not_sent`; the request is tried
+  again. A credential test answers `unavailable` and the operator repeats it. A
+  check of a class C request is not sent and is tried again until its deadline. A duplicate look
+  reads nothing and is put off; the request stays `delivered`. A write answers `503`
+  (`own_addresses_unavailable`).
+- The time limit on the name lookup does not cover the interface read. That read is a local call
+  to the operating system.
 
 There is no way to approve a private network. There is no proxy support.
 
-Known limit: on a network with its own NAT64 prefix inside `2000::/3`, an address that translates
-to a private IPv4 destination classifies as public, because this guard is not told the prefix.
+Known limits:
+
+- A NAT64 prefix that nobody declared cannot be recognised. On a network with its own NAT64
+  prefix inside `2000::/3` that is not declared, an address that translates to a private IPv4
+  destination classifies as public.
+- An address the kernel accepts only through a local route, and that is on no interface, is known
+  only if it is itself a numeric listen address. A listen name whose address is on no interface is
+  not known; give the numeric address instead.
+- The own-address check knows every unicast address of every local network interface and each
+  numeric listen address. It does not know a translated public address, a load balancer in front
+  of the server, the container host, another replica, the database or the gateway. A destination
+  on one of those is judged only by its class.
 
 ## Credentials
 
@@ -260,7 +296,7 @@ tool for them and never handles a credential.
     |---|---|
     | `ok` | the token endpoint answered `200` with a token the sender would accept: `access_token`, `token_type` bearer and, when present, a valid `expires_in` |
     | `refused` | a `4xx` other than `408`, `425` and `429` |
-    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
+    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time, or this server's own addresses could not be read), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
     | `invalid_response` | any other status, or a `200` the token rules refuse |
 
     `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply never holds the token, its

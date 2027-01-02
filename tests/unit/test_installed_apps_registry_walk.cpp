@@ -34,6 +34,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <win_reg_handle.hpp>
@@ -305,6 +306,27 @@ TEST_CASE("list_inventory: a healthy walk emits inv rows, rc 0, one OK/FULL stat
     REQUIRE(ctx.statuses.size() == 1);
     CHECK(ctx.statuses[0].status == YUZU_RESULT_STATUS_OK);
     CHECK(ctx.statuses[0].completeness == YUZU_RESULT_COMPLETENESS_FULL);
+}
+
+TEST_CASE("list_inventory: InstallDate is YYYY-MM-DD in the inv row and as recorded on the walk",
+          "[installed_apps][registry][windows]") {
+    const std::pair<const char*, const char*> cases[] = {
+        {"20240229", "2024-02-29"}, {"2024022", ""}, {"20241301", ""}, {"yesterday", ""}, {"", ""}};
+    const rw::UninstallRoot roots[] = {kOkRoot};
+    for (const auto& [recorded, in_row] : cases) {
+        CAPTURE(recorded);
+        FakeEntry a = app("AppA");
+        a.values["InstallDate"] = recorded;
+        FakeOps ops{{a}};
+        // `list` and `list_per_user` format the walk's records, so these keep the registry text.
+        const auto walk = rw::collect_uninstall_apps(roots, ops);
+        REQUIRE(walk.apps.size() == 1);
+        CHECK(walk.apps[0].install_date == recorded);
+        FakeCtx ctx;
+        CHECK(rw::list_inventory(ctx, roots, ops, [](std::size_t) {}) == 0);
+        REQUIRE(ctx.lines.size() == 1);
+        CHECK(ctx.lines[0].rfind("inv|AppA|||" + std::string{in_row} + "|app|windows|", 0) == 0);
+    }
 }
 
 TEST_CASE("list_inventory: a denied own-HKCU root is logged but never degrades the walk",

@@ -190,7 +190,7 @@ enum class RbacRegimeAuthority {
 };
 
 namespace auth {
-enum class Role; // yuzu/server/auth.hpp (the column values 'user' / 'admin')
+enum class Role; // yuzu/server/auth_types.hpp (the column values 'user' / 'admin')
 }
 
 /// How `RbacStore::deactivate_account` treats the durable session write-generation. There is

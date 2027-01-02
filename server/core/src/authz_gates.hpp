@@ -2,7 +2,7 @@
 
 #include "authz_model.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::Session (service_scope_authority_ok)
+#include <yuzu/server/auth_types.hpp> // auth::Session (service_scope_authority_ok)
 
 #include <cstdint>
 #include <expected>

@@ -87,7 +87,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
 | The connection is **paused** | hold `connection_paused` (the credential is not opened; resume works) |
-| The connection does not allow the definition | denial `definition_not_allowed` |
+| The connection does not allow the definition, or the definition is a check request or a job poll (a read that no submitter queues) | denial `definition_not_allowed`, decided before the credential is opened |
 | No loaded pack has the definition | denial `definition_not_shipped` |
 | The pack digest is not the one the request was made against | denial `pack_changed` |
 | The connection row fails the write-time rules | denial `connection_invalid` |
@@ -142,15 +142,26 @@ of a class C request"); it never sends the mutation again. The table below is fo
 | Result | New state | Reason | Next attempt |
 |---|---|---|---|
 | Delivered | `delivered` | `delivered` | none. The vendor's reference, when the definition extracts one, is stored (at most 256 bytes; a longer one is not stored). |
-| A success whose effect is assumed: a 2xx or a redirect that no rule of the definition matched, a 2xx whose body could not be read for a rule that has a `pointer`, when no rule for that status has conditions, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
+| A success whose effect is assumed (a definition with a `job` never has one: see the next row): a 2xx or a redirect that no rule of the definition matched, a 2xx whose body could not be read for a rule that has a `pointer`, when no rule for that status has conditions, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
 | Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
 | The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. The one exception, an OAuth token the vendor stopped accepting, is described in "A rejected token". |
 | The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the quota group is held for that time. See "Backoff and Retry-After" and "Quota groups". |
 | A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
 | Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
 | A read that failed | `retry_wait` | `read_failed` | backoff |
-| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous, an answer the conditions of a rule cannot be read from, a 2xx included, or a 2xx whose body cannot be read when a rule for that status has conditions) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
+| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous, an answer the conditions of a rule cannot be read from, a 2xx included, or a 2xx whose body cannot be read when a rule for that status has conditions; for a definition with a `job`, also an answer a `job_started` rule decided, a success that would be assumed and a 2xx the transport did not see complete) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
 | The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send; a class C mutation gets its open check as above) |
+
+**A started job.** The server does not poll. When a `job_started` rule of the pack decides the answer to a
+mutation (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)), the sender
+settles it as the ambiguous send of the row above: `needs_resolution`, reason `ambiguous_send`, never
+`delivered`. The request keeps its queue slot and its ordering key until an operator resolves it. The
+sender stores no job reference and sends no read that asks about the job. The attempt record
+(result `ambiguous`) and the outcome audit row (reason `ambiguous_send`, `has_ref=false`) are those of any
+unclear send. A read that holds a job
+reference cannot be submitted: the enqueue service refuses it as `definition_not_allowed`, and the sender
+refuses a stored request that names one the same way (the request ends `dead`), before it opens the
+credential.
 
 **TLS trust settings.** Every request the sender prepares for a connection (a send, the automatic check of a
 class C request and the duplicate look) carries the connection's TLS settings, and so does every call to
@@ -233,7 +244,7 @@ the request before a check and resolves it afterwards, naming the earlier attemp
 - A check ignores the request's own expiry (a request in `needs_resolution` does not expire); its
   limit is the deadline, which is also the horizon handed to the answer reader.
 - **A check request is never sent as a request of its own.** A queued request whose definition is a
-  check request is refused at send time as `definition_not_allowed`.
+  check request or the poll of a job is refused at send time as `definition_not_allowed`.
 
 ### What each exit before the send does
 
@@ -307,8 +318,9 @@ logged as a warning and tried again at the next pass. One pass ends at most 20 o
 check timed out: the owed row is the one for the unclear send, and the only trace of the timeout is the
 cleared check and a count in the server log. A check that was never sent can also reach its deadline:
 while an outcome audit row is owed, a check is not claimed, and a paused connection, an open circuit,
-a held quota group or a missing leader hold it as well, so `probe_timed_out` does not prove that a check
-ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
+a held quota group, a client key that cannot be used, a client certificate that is out of date or a
+missing leader hold it as well. A check whose destination is refused, or that finds this server's own
+addresses unreadable, is not sent either. So `probe_timed_out` does not prove that a check ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
 gauges (its age taken from the deadline) and not as open in `yuzu_server_outbound_probes_open`.
 With no leader nothing sweeps; `delivered` and
 `abandon` do not need the sweep and still work.
@@ -956,7 +968,9 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 - **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
   host and port; an OAuth connection also calls its token endpoint (its token host and port, which
   may differ) once per token life. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
-  other non-public ranges are refused. Only `https` is used.
+  other non-public ranges are refused, and so is every address of this server itself. When the
+  server cannot read its own addresses, nothing is sent and the request waits for its next try
+  ([operator runbook](outbound-runbook.md#this-servers-own-addresses-cannot-be-read)). Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
   `ca_cert_path` is empty), unless the connection holds a CA bundle, which is then the only trust for it

@@ -108,9 +108,19 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | Last Modified | epoch seconds | epoch seconds (the receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | — | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date, real and from 1970 on) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+
+  **`install_date` is `YYYY-MM-DD` or empty.** Windows converts the Uninstall key's
+  `InstallDate` (eight digits). An rpm row, a macOS installer receipt and a Homebrew formula
+  row give the UTC date of the recorded install time, so an install near midnight can read a
+  day earlier or later than the device's local calendar. A device driver row gives the
+  driver date when it is a real date from 1970 on, otherwise empty. Every other row is empty,
+  macOS application, dpkg, apk and pacman rows among them. The agent sends a value that is not
+  such a date as empty, and the server refuses a section that carries one
+  (`bad_install_date`). A macOS application row is empty because
+  `system_profiler`'s Last Modified is a modification time, not an install time.
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,
@@ -143,7 +153,7 @@ cadences.
   `pkg_inventory.managers` that records Homebrew itself is present — one row however many prefixes
   exist (`/opt/homebrew` and `/usr/local` on one Mac collapse to one). The formula and cask rows
   are one per prefix, so a formula under both prefixes is two rows, each with its own
-  `install_location`; a formula row's `install_date` is its receipt's install time (a claim the
+  `install_location`; a formula row's `install_date` is the UTC date of its receipt's install time (a claim the
   installing account wrote). A Homebrew a user installed in their own home (`~/homebrew`,
   `~/.homebrew`) is listed by `pkg_inventory.packages` as a `user`-scope row that the sync never
   collects: the sync is machine-scope. A user row carries the package, its version, the home
@@ -340,10 +350,7 @@ cadences.
   (Command Line Tools, XProtect payloads, vendor `.pkg` installs) that never
   appear in `system_profiler`'s GUI-app enumeration. `name` is the receipt's
   reverse-domain identifier (`com.apple.pkg.CLTools_Executables`), not a
-  display name. `install_date` is the receipt's raw **UNIX epoch seconds**,
-  the only form `pkgutil --pkg-info` reports — deliberately carried through
-  verbatim under the honest-empty contract rather than reformatted into a
-  precision the receipt never recorded. Bounded at 5000 receipts per collection,
+  display name. `install_date` is the UTC date of the receipt's install time. Bounded at 5000 receipts per collection,
   again a runaway guard rather than a routine limit.
 
   **On every OS, degraded collections are reported, not published.** If
@@ -893,7 +900,7 @@ section that broke the blob v3 grammar, and the warn-level server log line "v3 s
 refused" names the agent and the reason. The reason is one of `unknown_facet`, `duplicate_facet`,
 `unknown_status`, `rows_in_status_only`, `delete_in_full`, `wrong_record_for_facet`,
 `source_mismatch`, `unknown_record`, `bad_record`, `bad_row_hash`, `bad_version_source`,
-`bad_attributes`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
+`bad_attributes`, `bad_install_date`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
 refusal never clears on its own, and the refused facet keeps its previous rows and section hash (its rows go stale; nothing is
 deleted) until the agent is fixed. The one exception is a device's first v3 call that applies a section: its v2 rows were
 already replaced, so a facet refused then has no rows to keep. `facet="unknown"` on the counter means the server does not
@@ -2588,20 +2595,33 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
 ## Protection state (`protection`)
 
 A further daily-sync source, **`protection`**, reports each device's anti-virus and disk-encryption
-state and persists it in the typed Postgres schema **`protection_store`** (five tables: a device
-header, one status row per section, anti-virus products, the real-time status and per-volume
-encryption). The agent's side (what is read, the caps, the opt-out) is in
+state, and the running state of the services an admin lists, and persists it in the typed Postgres
+schema **`protection_store`** (six tables: a device header, one status row per section, anti-virus
+products, the real-time status, per-volume encryption and watched services). The agent's side (what is read, the caps, the opt-out) is in
 [The Daily Sync](daily-sync.md#protection-state-protection).
 
 - **What is stored.** Per device: the products (name, state), the real-time state and definitions
-  date, and per volume its encryption state and method. Each of the three sections also keeps its
+  date, per volume its encryption state and method, and per watched service its name and state
+  (`running`, `stopped` or `not_found`). Each of the four sections also keeps its
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
   the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
-  schema (`agents/shared/protection_row_schema.hpp`); both plugins answer in it, so the two
+  schema (`agents/shared/protection_row_schema.hpp`); the `antivirus` and `bitlocker` plugins answer in it, so the two
   anti-virus sections hold rows and the encryption section holds a row per volume the plugin reports
   (each encryptable volume on Windows, each LUKS device on Linux, each APFS volume except Preboot,
   Recovery, VM, xART, Hardware and Update on macOS).
+  The service rows take their names from the settings document's watch list and their states from
+  the `services` plugin's list, not from a plugin row schema.
+- **Setting a watch list.** Put `watched_services` (up to 16 names) in a management group's
+  collection settings document, with
+  [`PUT /api/v1/inventory/software/collection-settings/{group_id}`](rest-api.md#software-collection-settings)
+  or the MCP tool `set_software_collection_settings`. The root group's document is the fleet-wide
+  default. A settings write must carry the field; `[]` lists none. A device takes the list of the
+  one document that applies to it; lists are not merged, so a group document that lists no name
+  watches nothing on its devices even when the fleet-wide document lists names. On Linux a name is
+  the unit's own name as `systemctl list-units --type=service` prints it or an alias of that unit,
+  with or without `.service`. Removing every name clears a device's stored service rows at its next
+  report.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the

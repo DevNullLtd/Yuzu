@@ -5,6 +5,7 @@
 #include "sync_canonical.hpp" // sanitize_utf8_strict / clamp_field / sha256_hex
 
 #include <inventory_status_row.hpp> // the status-row grammar shared with the producing plugins
+#include <iso_date.hpp>             // yuzu::shared::iso_date_from_epoch_digits
 #include <middleware_products.hpp>  // the middleware product table (title/vendor/ecosystem/kind)
 #include <spdlog/spdlog.h>
 #include <yuzu/install_row_attributes.hpp>
@@ -378,12 +379,8 @@ AdaptedRows parse_pkg_inventory_packages_output(const std::string& out) {
         e.version = tok[3] == "-" ? std::string{} : clamp_field(tok[3], kV3MaxFieldLen);
         e.ecosystem = std::string(m->ecosystem);
         if (tok.size() == kHomebrewRowTokens) {
-            const auto digits = [](std::string_view v) {
-                return !v.empty() && std::all_of(v.begin(), v.end(),
-                                                 [](char c) { return c >= '0' && c <= '9'; });
-            };
-            if (digits(tok[kHomebrewInstallTimeTok]))
-                e.install_date = clamp_field(tok[kHomebrewInstallTimeTok], kV3MaxFieldLen);
+            // The receipt's install time is UNIX seconds as digits; anything else reads empty.
+            e.install_date = yuzu::shared::iso_date_from_epoch_digits(tok[kHomebrewInstallTimeTok]);
             if (tok[kHomebrewPrefixTok] != "-")
                 e.install_location = clamp_field(tok[kHomebrewPrefixTok], kV3MaxFieldLen);
         }

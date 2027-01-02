@@ -320,6 +320,65 @@ the_agent_bound_is_reported_before_the_node_bounds_test() ->
         ?assertEqual({error, agent_full}, yuzu_gw_guardian_store:admit(a, frame(0), 0))
     end).
 
+%%--------------------------------------------------------------------
+%% #11101: frames of an agent that keeps a copy (`output' = `ack1') may take only half of the
+%% node's and a peer's bounds
+%%--------------------------------------------------------------------
+
+marked(N) -> (frame(N))#{output => <<"ack1">>}.
+
+%% A marked frame whose whole external size is exactly Bytes (up to 64 KiB of payload).
+marked_of_size(Bytes) ->
+    Empty = #{plugin => <<"__guard__">>, output => <<"ack1">>, payload => <<>>},
+    Empty#{payload := binary:copy(<<0>>, Bytes - erlang:external_size(Empty))}.
+
+admit_peer(Agent, Frame, Peer) ->
+    yuzu_gw_guardian_store:admit(Agent, Frame, #{peer => Peer}, 0).
+
+marked_frames_take_half_the_node_entry_cap_test() ->
+    with_store([{guardian_hold_max, 1000}, {guardian_hold_max_per_agent, 10000}], fun() ->
+        [admit_ok(N rem 10, marked(N)) || N <- lists:seq(1, 500)],
+        ?assertEqual({error, queue_full}, yuzu_gw_guardian_store:admit(0, marked(0), 0)),
+        %% a binary-keyed decode of the same frame is marked too
+        ?assertEqual({error, queue_full},
+                     yuzu_gw_guardian_store:admit(0, (frame(0))#{<<"output">> => <<"ack1">>}, 0)),
+        ?assertEqual(0, yuzu_gw_guardian_store:agent_count(99)),
+        [admit_ok(99, frame(N)) || N <- lists:seq(1, 500)],
+        ?assertEqual({error, queue_full}, yuzu_gw_guardian_store:admit(99, frame(0), 0))
+    end).
+
+marked_frames_take_half_the_node_byte_budget_test() ->
+    with_store([{guardian_hold_max_bytes, 1048576}], fun() ->
+        [admit_ok(A, marked_of_size(65536)) || A <- lists:seq(1, 8)],
+        ?assertEqual({error, bytes_full},
+                     yuzu_gw_guardian_store:admit(9, marked_of_size(65536), 0)),
+        ?assertEqual(#{count => 8, bytes => 524288}, yuzu_gw_guardian_store:counts()),
+        ?assertMatch({ok, _}, yuzu_gw_guardian_store:admit(9, frame(1), 0))
+    end).
+
+marked_frames_take_half_a_peers_entry_share_test() ->
+    with_store([{guardian_hold_max, 8000}, {guardian_hold_max_per_agent, 10000}], fun() ->
+        P = <<"203.0.113.7">>,
+        [{ok, _} = admit_peer(N rem 10, marked(N), P) || N <- lists:seq(1, 1000)],
+        ?assertEqual({error, peer_full}, admit_peer(0, marked(0), P)),
+        ?assertMatch({ok, _}, admit_peer(0, frame(0), P)),
+        ?assertMatch({ok, _}, admit_peer(0, marked(0), <<"198.51.100.9">>))
+    end).
+
+%% At the smallest bounds a peer's share is two tails, so marked frames get exactly one tail
+%% (384 entries, 768 KiB) of it: halved once, never twice.
+one_full_marked_tail_still_fits_a_peer_test() ->
+    with_store([{guardian_hold_max, 1000}, {guardian_hold_max_per_agent, 10000}], fun() ->
+        P = <<"203.0.113.7">>,
+        [{ok, _} = admit_peer(a, marked(N), P) || N <- lists:seq(1, 384)],
+        ?assertEqual({error, peer_full}, admit_peer(a, marked(0), P))
+    end),
+    with_store([{guardian_hold_max, 1000}, {guardian_hold_max_bytes, 4 * ?MIB}], fun() ->
+        P = <<"203.0.113.7">>,
+        [{ok, _} = admit_peer(a, marked_of_size(16384), P) || _ <- lists:seq(1, 48)],
+        ?assertEqual({error, peer_full}, admit_peer(a, marked_of_size(16384), P))
+    end).
+
 a_refusal_never_evicts_or_alters_a_held_entry_test() ->
     with_store([{guardian_hold_max_per_agent, 16}], fun() ->
         Seqs = [admit_ok(a, frame(N)) || N <- lists:seq(1, 16)],

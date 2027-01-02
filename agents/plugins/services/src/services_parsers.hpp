@@ -32,11 +32,13 @@
 #pragma once
 
 #include <launchctl_list.hpp> // yuzu::shared::{LaunchctlRow,LaunchctlParseResult,parse_launchctl_list}
+#include <protection_row_schema.hpp> // yuzu::shared::protection_service_name_ok
 #include <sudo_argv.hpp>      // yuzu::shared::sudo_wrap (the portable two-argument form)
 
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::classify_runner_failure
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::SubprocessResult
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <format>
@@ -195,8 +197,58 @@ inline bool is_safe_service_name(std::string_view name) {
     return start_mode_needs_unmask(mode) && was_masked && !change_succeeded;
 }
 
+/// Why the subprocess read behind `list` or `running` is not the whole answer, or nullopt when it
+/// is: the runner's own failure, then output cut at the runner's byte cap, then a non-zero exit.
+[[nodiscard]] inline std::optional<yuzu::agent::RunnerFailureStatus>
+list_read_failure(const yuzu::agent::SubprocessResult& res) {
+    if (const auto f = yuzu::agent::classify_runner_failure(res))
+        return f;
+    if (res.output_truncated)
+        return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
+                                                YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                "services:output_truncated"};
+    if (res.exit_code != 0)
+        return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                                YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                "services:tool_failed"};
+    return std::nullopt;
+}
+
+// The `svc|` row of `list` and `running`, one function per OS. The reader on the other side is
+// watched_service_rows (agents/core/src/sync_source_protection.cpp), the `protection` daily-sync
+// source: it splits at every '|', takes the name from column 1 (the `svc` tag is column 0) and
+// whether the service runs from the column before the last (Windows, status), column 2 (systemd,
+// SUB state) or column 2 (launchd, pid).
+
+/// A '|', CR or LF in the name or the display name is written as '?', so one service is one
+/// line of five columns. '?' is outside the watched-name grammar.
+[[nodiscard]] inline std::string windows_service_row(std::string_view name,
+                                                     std::string_view display_name,
+                                                     std::string_view status,
+                                                     std::string_view startup_type) {
+    const auto column = [](std::string_view in) {
+        std::string out{in};
+        std::ranges::replace_if(
+            out, [](char c) { return c == '|' || c == '\r' || c == '\n'; }, '?');
+        return out;
+    };
+    return std::format("svc|{}|{}|{}|{}", column(name), column(display_name), status, startup_type);
+}
+
+[[nodiscard]] inline std::string systemd_service_row(std::string_view unit,
+                                                     std::string_view sub_state,
+                                                     std::string_view description) {
+    return std::format("svc|{}|{}|{}", unit, sub_state, description);
+}
+
+[[nodiscard]] inline std::string launchd_service_row(std::string_view label, std::string_view pid,
+                                                     std::string_view status,
+                                                     std::string_view startup_type) {
+    return std::format("svc|{}|{}|{}|{}", label, pid, status, startup_type);
+}
+
 /// One row of `systemctl list-units --type=service [--all|--state=running]
-/// --no-pager --no-legend` output: "UNIT LOAD ACTIVE SUB DESCRIPTION...".
+/// --no-pager --no-legend --plain` output: "UNIT LOAD ACTIVE SUB DESCRIPTION...".
 struct SystemdUnitEntry {
     std::string name;        // UNIT
     std::string status;      // SUB (e.g. "running", "dead", "exited")
@@ -206,8 +258,13 @@ struct SystemdUnitEntry {
 /// Parse the captured stdout of `systemctl list-units`. Tolerant of CRLF
 /// line endings, a leading whitespace/bullet column (systemctl marks a
 /// failed unit with "*"), and short/blank lines (skipped, never thrown).
-/// `--no-legend` means there is no header row to skip.
-inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view output) {
+/// `--no-legend` means there is no header row to skip. A row whose LOAD is `not-found` and whose
+/// ACTIVE is `inactive` is left out: `--all` lists a unit that another unit only names, which is
+/// not installed and not running. A line without the four columns, or whose UNIT is not a
+/// `.service`, is damaged output: it is left out and `whole`, when given, is set false, so the
+/// caller never declares that list complete.
+inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view output,
+                                                                bool* whole = nullptr) {
     std::vector<SystemdUnitEntry> services;
 
     for (std::size_t scan = 0; scan < output.size();) {
@@ -242,9 +299,16 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
         };
 
         entry.name = next_token();   // UNIT
-        next_token();                // LOAD
-        next_token();                // ACTIVE
+        const std::string load = next_token();
+        const std::string active = next_token();
         entry.status = next_token(); // SUB
+        if (entry.status.empty() || !entry.name.ends_with(".service")) {
+            if (whole)
+                *whole = false;
+            continue;
+        }
+        if (load == "not-found" && active == "inactive")
+            continue;
         auto desc_start = line.find_first_not_of(' ', pos);
         if (desc_start != std::string::npos) {
             entry.description = line.substr(desc_start);
@@ -254,6 +318,208 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
     }
 
     return services;
+}
+
+// ── Linux `list` with `resolve`: the other names systemd gives a unit ────
+
+/// The most names of one `resolve` parameter that are acted on.
+inline constexpr std::size_t kMaxResolveUnits = 32;
+
+/// The names of a `resolve` parameter, which joins them with ','.
+[[nodiscard]] inline std::vector<std::string_view> split_resolve(std::string_view resolve) {
+    std::vector<std::string_view> names;
+    while (!resolve.empty()) {
+        const std::size_t comma = std::min(resolve.find(','), resolve.size());
+        names.push_back(resolve.substr(0, comma));
+        resolve.remove_prefix(std::min(comma + 1, resolve.size()));
+    }
+    return names;
+}
+
+// ── Windows `list` with `resolve`: watched names the enumeration left out ─
+
+/// The names of `resolve` that no listed service has, without regard to ASCII case. A name outside
+/// the watched-name grammar is left out, and so is every name past kMaxResolveUnits.
+[[nodiscard]] inline std::vector<std::string>
+windows_unlisted_names(std::string_view resolve, const std::vector<std::string>& listed) {
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    std::vector<std::string> out;
+    for (const std::string_view name : split_resolve(resolve)) {
+        if (out.size() >= kMaxResolveUnits)
+            break;
+        if (yuzu::shared::protection_service_name_ok(name) &&
+            std::ranges::none_of(listed, [&](const std::string& have) {
+                return std::ranges::equal(have, name, {}, lower, lower);
+            }))
+            out.emplace_back(name);
+    }
+    return out;
+}
+
+/// The two Win32 values the verdict below reads (services_plugin.cpp asserts them against
+/// windows.h).
+inline constexpr unsigned long kWinErrorServiceDoesNotExist = 1060;
+inline constexpr unsigned long kWinServiceWin32 = 0x30;
+
+enum class WinUnlisted {
+    absent, ///< no Win32 service of that name: `list` writes no row
+    listed, ///< a Win32 service the enumeration did not print: `list` writes its row
+    unread, ///< it cannot be told: the list is not complete
+};
+
+/// EnumServicesStatusExW leaves out a service the agent may not query, so a name it did not print
+/// is absent only when opening it says the service does not exist, or it is a driver, which the
+/// list never holds. `open_error` is 0 for a successful open.
+[[nodiscard]] inline WinUnlisted windows_unlisted_verdict(unsigned long open_error,
+                                                          bool status_read,
+                                                          unsigned long service_type) {
+    if (open_error == kWinErrorServiceDoesNotExist)
+        return WinUnlisted::absent;
+    if (open_error != 0 || !status_read)
+        return WinUnlisted::unread;
+    return (service_type & kWinServiceWin32) != 0 ? WinUnlisted::listed : WinUnlisted::absent;
+}
+
+/// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
+/// reaches argv only if is_safe_service_name accepts it, ':' (a unit name character, and one a
+/// watched name may hold) allowed as well; it stands for the unit
+/// protection_systemd_unit gives. A name systemd cannot be asked about (a unit of another type, a
+/// template, a leading '@', nothing before `.service`, over its 255-byte limit) is left out rather
+/// than refused, and so is every name past kMaxResolveUnits.
+[[nodiscard]] inline std::vector<std::string> systemd_resolve_units(std::string_view resolve) {
+    std::vector<std::string> units;
+    for (const std::string_view name : split_resolve(resolve)) {
+        if (units.size() >= kMaxResolveUnits)
+            break;
+        if (name.size() > 255 || !std::ranges::all_of(name, [](char c) {
+                return c == ':' || is_safe_service_name({&c, 1});
+            }))
+            continue;
+        std::string unit = yuzu::shared::protection_systemd_unit(name);
+        if (unit.ends_with(".service") && unit != ".service" && unit.front() != '@' &&
+            !unit.ends_with("@.service") && unit.size() <= 255)
+            units.push_back(std::move(unit));
+    }
+    return units;
+}
+
+/// `systemctl show` of the names and state of `units` (from systemd_resolve_units), after `--`.
+[[nodiscard]] inline std::vector<std::string>
+systemctl_show_names_argv(std::string_view systemctl_path, const std::vector<std::string>& units) {
+    std::vector<std::string> argv{std::string{systemctl_path}, "show", "--no-pager",
+                                  "--property=Id,Names", "--property=LoadState,SubState,Description", "--"};
+    argv.insert(argv.end(), units.begin(), units.end());
+    return argv;
+}
+
+/// A name a unit answers to besides its Id.
+struct SystemdAlias {
+    std::string name;
+    std::string unit; // the Id, the name `list-units` prints
+};
+
+/// What `systemctl show` says about the units asked.
+struct SystemdShow {
+    std::vector<SystemdAlias> aliases;
+    /// Each answer whose LoadState is not `not-found`: an installed unit, which `show` loads even
+    /// when `list-units` holds none of it (disabled and stopped, for one).
+    std::vector<SystemdUnitEntry> installed;
+};
+
+/// Parse that `systemctl show` answer: one block of `Key=value` lines per unit, an empty
+/// line between blocks, Names separated by spaces. nullopt when the answer is not whole: a block
+/// without Id, Names, LoadState or SubState, a key twice in one block (a lost block boundary), a
+/// line that is none of the five keys, or an asked unit that no block's Names holds. A missing
+/// answer is never read as "no alias" or "not installed".
+[[nodiscard]] inline std::optional<SystemdShow>
+parse_systemctl_show_names(std::string_view output, const std::vector<std::string>& asked) {
+    SystemdShow show;
+    std::vector<std::string_view> answered;
+    std::string_view id;
+    std::string_view names;
+    std::string_view load;
+    std::string_view sub;
+    std::string_view description;
+    bool whole = true;
+    bool lines_in_block = false;
+    // An unset field is a null view; `Description=` with no text is an empty one.
+    const auto set = [&whole](std::string_view& field, std::string_view value) {
+        whole = whole && field.data() == nullptr;
+        field = value;
+    };
+    const auto end_block = [&] {
+        if (!lines_in_block)
+            return;
+        whole = whole && !id.empty() && !names.empty() && !load.empty() && !sub.empty();
+        if (load != "not-found")
+            show.installed.push_back(
+                {std::string{id}, std::string{sub}, std::string{description}});
+        for (std::size_t from = 0; from < names.size();) {
+            const std::size_t space = std::min(names.find(' ', from), names.size());
+            const std::string_view name = names.substr(from, space - from);
+            from = space + 1;
+            answered.push_back(name);
+            if (name != id)
+                show.aliases.push_back({std::string{name}, std::string{id}});
+        }
+        id = {};
+        names = {};
+        load = {};
+        sub = {};
+        description = {};
+        lines_in_block = false;
+    };
+    for (std::size_t pos = 0; pos < output.size();) {
+        const std::size_t eol = std::min(output.find('\n', pos), output.size());
+        std::string_view line = output.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (line.empty()) {
+            end_block();
+            continue;
+        }
+        lines_in_block = true;
+        if (line.starts_with("Id="))
+            set(id, line.substr(3));
+        else if (line.starts_with("Names="))
+            set(names, line.substr(6));
+        else if (line.starts_with("LoadState="))
+            set(load, line.substr(10));
+        else if (line.starts_with("SubState="))
+            set(sub, line.substr(9));
+        else if (line.starts_with("Description="))
+            set(description, line.substr(12));
+        else
+            whole = false;
+    }
+    end_block();
+    for (const auto& unit : asked)
+        if (std::ranges::find(answered, std::string_view{unit}) == answered.end())
+            return std::nullopt;
+    if (!whole)
+        return std::nullopt;
+    return show;
+}
+
+/// The installed units `list-units` did not print, one each: `list` writes them as further `svc|`
+/// rows, so a watched service that systemd does not hold loaded is not read as absent.
+[[nodiscard]] inline std::vector<SystemdUnitEntry>
+systemd_unlisted_units(const std::vector<SystemdUnitEntry>& installed,
+                       const std::vector<SystemdUnitEntry>& listed) {
+    std::vector<SystemdUnitEntry> units;
+    for (const auto& unit : installed)
+        if (std::ranges::find(listed, unit.name, &SystemdUnitEntry::name) == listed.end() &&
+            std::ranges::find(units, unit.name, &SystemdUnitEntry::name) == units.end())
+            units.push_back(unit);
+    return units;
+}
+
+/// The `alias|` row of `list`, written after the `svc|` rows; watched_service_rows reads it.
+[[nodiscard]] inline std::string systemd_alias_row(std::string_view name, std::string_view unit) {
+    return std::format("alias|{}|{}", name, unit);
 }
 
 /// One row of `launchctl list` output: "PID\tStatus\tLabel".
@@ -279,8 +545,9 @@ struct LaunchdListResult {
     // structurally untrustworthy (a missing/garbled header row, or zero
     // lines at all despite a clean exit) -- governance A0 round-4, CA-1: a
     // truncated/corrupted `launchctl list` capture must never be reported as
-    // a genuine "0 services" answer. `services`/`total_seen` are always 0
-    // when this is true. The CALLER (services_plugin.cpp's do_list) must
+    // a genuine "0 services" answer. Also true for a damaged row (no label, a
+    // tab in it, or a PID that is neither "-" nor a number): the other rows
+    // stay in `services`, and a header failure leaves it empty. The CALLER (services_plugin.cpp's do_list) must
     // check this and report a degraded status, the same discipline as the
     // existing runner-failure path (forward_list_degrade).
     bool malformed{false};
@@ -292,7 +559,9 @@ struct LaunchdListResult {
 /// Every label is validated via is_safe_service_name before being trusted
 /// into the result -- an unsafe label (e.g. containing '|') would otherwise
 /// corrupt the pipe-delimited protocol the caller emits it into, or a
-/// startup_type_for() join key.
+/// startup_type_for() join key. A label outside that set is listed too when `resolve` names it
+/// exactly and it is a watched name (which may hold a space, ':' or '$' and never a '|'), so a
+/// loaded watched job is never left out.
 ///
 /// Converged onto the shared raw-row decoder + structural validator
 /// (agents/shared/launchctl_list.hpp) rather than this file's own former
@@ -306,8 +575,10 @@ struct LaunchdListResult {
 /// only ever appears in the PID column, which round-trips via
 /// nullopt -> "-" below).
 inline LaunchdListResult parse_launchctl_list(std::string_view output, bool running_only,
-                                              std::size_t row_cap = kMaxServiceRows) {
+                                              std::size_t row_cap = kMaxServiceRows,
+                                              std::string_view resolve = {}) {
     LaunchdListResult result;
+    const auto watched = split_resolve(resolve);
 
     // Split into lines matching yuzu::agent::SubprocessResult::lines' own
     // contract (blank lines dropped, a trailing '\r' stripped) so behaviour
@@ -331,10 +602,19 @@ inline LaunchdListResult parse_launchctl_list(std::string_view output, bool runn
     if (raw.malformed)
         return result; // caller must report a degraded status, never "0 services"
 
-    for (auto& row : raw.rows) {
+    for (std::size_t i = 0; i < raw.rows.size(); ++i) {
+        auto& row = raw.rows[i];
+        // A damaged row may be the job a caller is looking for, so the list is not complete.
+        if (row.label.empty() || row.label.find('\t') != std::string::npos ||
+            (!row.pid && !lines[i + 1].starts_with("-\t"))) {
+            result.malformed = true;
+            continue;
+        }
         // Guard the label before it is ever trusted into the pipe-delimited
         // protocol or used as a startup_type_for() join key.
-        if (!is_safe_service_name(row.label))
+        if (!is_safe_service_name(row.label) &&
+            !(yuzu::shared::protection_service_name_ok(row.label) &&
+              std::ranges::find(watched, std::string_view{row.label}) != watched.end()))
             continue;
         if (running_only && !row.pid.has_value())
             continue;

@@ -34,6 +34,7 @@
  * anything the daily sync needs.
  */
 
+#include <iso_date.hpp> // yuzu::shared::iso_date_from_epoch_digits
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp> // yuzu::util::sanitize_utf8
 
@@ -397,8 +398,8 @@ void quiesce_pkgdb_calls() noexcept {
 
 // Re-reads the process time zone, once per collection and before any local_tm call. glibc caches the
 // zone for the life of the process, while every old-path collection ran a fresh `rpm` process in the
-// CURRENT zone; the install_date text is a hashed field, so without this a zone change would leave
-// rows rendered in the zone the agent started with until it restarts. One collection never straddles
+// CURRENT zone; without this a zone change would leave the `list` rows' install_date rendered in the
+// zone the agent started with until it restarts. One collection never straddles
 // a zone change (tzset is not called per package). Serialised with localtime_r by glibc.
 void refresh_local_zone() noexcept { ::tzset(); }
 
@@ -561,9 +562,8 @@ InvCollection get_inventory_linux() {
         // signature tags, never a live `rpm -K` verification, exactly as vuln_scan's
         // vuln_identity.hpp (PR #1804) does, so the two collectors agree on this field. The
         // publisher is the declared VENDOR, falling back to PACKAGER (a person) when VENDOR is unset.
-        refresh_local_zone();
         for (const auto& pkg : host.rpm)
-            recs.push_back(inv::inv_record_from_rpm(pkg, local_tm));
+            recs.push_back(inv::inv_record_from_rpm(pkg));
     } else if (auto path = yuzu::agent::probe_tool_path({"/usr/bin/pacman", "/bin/pacman", "/usr/local/bin/pacman"});
                !path.empty()) {
         // installed_apps/get_inventory_linux#3
@@ -689,7 +689,7 @@ InvCollection get_inventory_macos_uncached() {
             inv::InvRecord r;
             r.name = std::move(app.name);
             r.version = std::move(app.version);
-            r.install_date = std::move(app.install_date); // Last Modified
+            // No install_date: system_profiler's "Last Modified" is not an install date.
             r.install_location = app.location; // the .app path; read again below for enrichment
             r.kind = "app";
             r.ecosystem = "macos";
@@ -828,11 +828,8 @@ InvCollection get_inventory_macos_uncached() {
             r.name = id; // honest reverse-domain identifier -- never a
                          // derived "friendly" name (msi_packages precedent)
             r.version = info.version;
-            r.install_date = info.install_time; // raw UNIX-epoch-seconds string --
-                                                 // pkgutil's only time representation
-                                                 // for a receipt; not reformatted so as
-                                                 // not to synthesise a shape it doesn't
-                                                 // natively carry.
+            // The receipt's install time is UNIX seconds as digits.
+            r.install_date = yuzu::shared::iso_date_from_epoch_digits(info.install_time);
             r.kind = "pkg";
             r.ecosystem = "macos_pkgutil";
             recs.push_back(std::move(r));

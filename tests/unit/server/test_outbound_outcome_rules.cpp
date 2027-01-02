@@ -7,6 +7,10 @@
  * Each case below is one way a response could be read wrongly (an ambiguous answer read as "it did
  * not happen", an unreadable body read as a decision), and most have a positive twin.
  *
+ * evaluate_job_poll() reads the answer to a job poll: the four condition sets of a `job` block are
+ * judged together, and a finding other than "unclear" needs exactly one of them to hold. Each of
+ * its cases is a way a job could be read as done, or as failed, on an answer that does not say so.
+ *
  * Pure: no I/O, no network, no clock. Fixtures are neutral and hand-written; every expected
  * outcome is written out, never derived from the evaluator or from the validator's predicate.
  */
@@ -14,6 +18,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +28,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -218,6 +224,105 @@ void check_passed_through(const ProbeVerdict& v, Out want) {
     CHECK_FALSE(v.finding.has_value());
     CHECK_FALSE(v.reference.has_value());
     CHECK_FALSE(v.reference_fault.has_value());
+}
+
+// --- job fixtures -----------------------------------------------------------------------------
+
+constexpr std::string_view kStarted = R"({"job":{"id":"job-17"}})";
+
+std::vector<Condition> state_is(std::string value) {
+    return {cond("/state", ConditionOp::Equal, std::move(value))};
+}
+
+/// A job whose poll answer says its state at /state: done, partial, failed or running.
+JobDecl job_decl(std::string poll = "check_job") {
+    JobDecl j;
+    j.reference = ptr("/job/id");
+    j.poll = std::move(poll);
+    j.interval = std::chrono::seconds{30};
+    j.max_wait = std::chrono::seconds{3600};
+    j.succeeded = state_is("done");
+    j.partial = state_is("partial");
+    j.failed = state_is("failed");
+    j.running = state_is("running");
+    return j;
+}
+
+/// A valid class D mutation that only starts a job.
+RequestDefinition job_start(JobDecl job, std::vector<OutcomeRule> rules) {
+    RequestDefinition d;
+    d.id = "start_job";
+    d.effect = Effect::Mutation;
+    d.method = HttpMethod::Post;
+    d.path_segments = {Constant{"jobs"}};
+    d.rules = std::move(rules);
+    d.guarantee = NoGuaranteeDecl{};
+    d.job = std::move(job);
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+/// The same, started by a 202.
+RequestDefinition job_start() {
+    return job_start(job_decl(), {status_rule(202, 202, RuleOutcome::JobStarted)});
+}
+
+/// A valid job poll: GET jobs/<the job's reference>.
+RequestDefinition job_poll(std::vector<OutcomeRule> rules = {}) {
+    RequestDefinition d;
+    d.id = "check_job";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"jobs"}, JobRef{}};
+    d.rules = std::move(rules);
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+/// A start answer whose reference is `id`.
+std::string started_with(const json& id) {
+    return json{{"job", {{"id", id}}}}.dump();
+}
+
+JobVerdict poll_job(const RequestDefinition& start, const RequestDefinition& poll, const Resp& r) {
+    return evaluate_job_poll(
+        start, poll, CompleteResponse{r.status, HeaderView{r.headers}, r.body, r.not_identity},
+        ctx());
+}
+JobVerdict poll_job(const RequestDefinition& start, const RequestDefinition& poll, int status,
+                    std::string body) {
+    return poll_job(start, poll, Resp{status, std::move(body), {}, false});
+}
+/// The usual pair: the start of job_start() and its poll.
+JobVerdict poll_job(int status, std::string body) {
+    return poll_job(job_start(), job_poll(), status, std::move(body));
+}
+
+/// The answer is no finding: ReadFailed, undecidable, no rule named, nothing else set.
+void check_job_unreadable(const JobVerdict& v) {
+    CHECK(v.evaluation.outcome == Out::ReadFailed);
+    CHECK(v.evaluation.undecidable);
+    CHECK_FALSE(v.evaluation.by_rule);
+    CHECK_FALSE(v.evaluation.rule_index.has_value());
+    CHECK_FALSE(v.finding.has_value());
+}
+
+/// A passed-through verdict: not Delivered, undecidable not set, no finding.
+void check_job_passed_through(const JobVerdict& v, Out want) {
+    CHECK(v.evaluation.outcome == want);
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+}
+
+/// A readable answer with this finding.
+void check_job_found(const JobVerdict& v, JobFinding want) {
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(v.evaluation.undecidable);
+    REQUIRE(v.finding.has_value());
+    CHECK(*v.finding == want);
 }
 
 } // namespace
@@ -1097,14 +1202,16 @@ TEST_CASE("T-OUT to_contract: every rule outcome maps; no Conflict", "[outbound_
     STATIC_REQUIRE(to_contract(RuleOutcome::Throttled) == Out::Throttled);
     STATIC_REQUIRE(to_contract(RuleOutcome::Ambiguous) == Out::Ambiguous);
     STATIC_REQUIRE(to_contract(RuleOutcome::EffectAssumed) == Out::EffectAssumed);
+    STATIC_REQUIRE(to_contract(RuleOutcome::JobStarted) == Out::JobStarted);
     STATIC_REQUIRE_FALSE(to_contract(RuleOutcome::kCount).has_value());
     STATIC_REQUIRE_FALSE(to_contract(static_cast<RuleOutcome>(200)).has_value());
-    // The contract outcomes: eight, and the two a rule cannot name are NoEffect and ReadFailed.
-    // There is no conflict outcome (1.1b has no conflict rule).
-    STATIC_REQUIRE(static_cast<std::size_t>(Out::kCount) == 8);
+    // The contract outcomes: nine, and the two a rule cannot name are NoEffect and ReadFailed.
+    // There is no conflict outcome (1.1b has no conflict rule). JobStarted comes last.
+    STATIC_REQUIRE(static_cast<std::size_t>(Out::kCount) == 9);
     STATIC_REQUIRE(static_cast<std::size_t>(Out::NoEffect) == 6);
     STATIC_REQUIRE(static_cast<std::size_t>(Out::ReadFailed) == 7);
-    for (std::size_t i = 0; i < static_cast<std::size_t>(RuleOutcome::kCount); ++i) {
+    STATIC_REQUIRE(static_cast<std::size_t>(Out::JobStarted) == 8);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(RuleOutcome::JobStarted); ++i) {
         const auto c = to_contract(static_cast<RuleOutcome>(i));
         REQUIRE(c.has_value());
         CHECK(static_cast<std::size_t>(*c) == i); // the first six enumerators line up by position
@@ -1124,6 +1231,7 @@ TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_o
         {RuleOutcome::Throttled, 429, Out::Throttled},
         {RuleOutcome::Ambiguous, 409, Out::Ambiguous},
         {RuleOutcome::EffectAssumed, 302, Out::EffectAssumed},
+        {RuleOutcome::JobStarted, 202, Out::JobStarted},
     };
     static_assert(std::size(cases) == static_cast<std::size_t>(RuleOutcome::kCount));
     // The sweep runs every enumerator through the real dispatch: evaluate_response with a rule that
@@ -1140,7 +1248,13 @@ TEST_CASE("T-SWEEP rule outcome: every outcome maps and evaluates", "[outbound_o
             d.method = HttpMethod::Post;
             d.guarantee = NoGuaranteeDecl{};
             d.rules = {status_rule(c.status, c.status, e)};
-            const auto v = eval(d, Resp{c.status, "", {}, false}).evaluation;
+            std::string body;
+            if (e == RuleOutcome::JobStarted) {
+                // Only a job may say it: the reference is read from the answer.
+                d = job_start(job_decl(), d.rules);
+                body = std::string{kStarted};
+            }
+            const auto v = eval(d, Resp{c.status, body, {}, false}).evaluation;
             return v.by_rule && v.outcome == c.want &&
                    v.rule_index == std::optional<std::size_t>{0} && !v.undecidable;
         });
@@ -1172,6 +1286,31 @@ TEST_CASE("T-OUT rule outcome: refusals and fail closed", "[outbound_outcome]") 
         const auto b = eval(r, Resp{200, "", {}, false}).evaluation;
         CHECK(b.outcome == Out::ReadFailed);
         CHECK(b.undecidable);
+    }
+    // job_started where no job stands: on a mutation with no `job` block, and on a read. The
+    // validator refuses both, so the answer is not a started job.
+    {
+        RequestDefinition m;
+        m.id = "no_job";
+        m.effect = Effect::Mutation;
+        m.method = HttpMethod::Post;
+        m.guarantee = NoGuaranteeDecl{};
+        m.rules = {status_rule(202, 202, RuleOutcome::JobStarted)};
+        const auto a = eval(m, Resp{202, std::string{kStarted}, {}, false});
+        CHECK(a.evaluation.outcome == Out::Ambiguous);
+        CHECK(a.evaluation.undecidable);
+        CHECK_FALSE(a.evaluation.by_rule);
+        CHECK_FALSE(a.job.has_value());
+
+        RequestDefinition r;
+        r.id = "read_job_started";
+        r.effect = Effect::Read;
+        r.method = HttpMethod::Get;
+        r.rules = {status_rule(202, 202, RuleOutcome::JobStarted)};
+        const auto b = eval(r, Resp{202, std::string{kStarted}, {}, false});
+        CHECK(b.evaluation.outcome == Out::ReadFailed);
+        CHECK(b.evaluation.undecidable);
+        CHECK_FALSE(b.job.has_value());
     }
     // A read whose rule says Ambiguous or EffectAssumed (a mutation-only word): the validator
     // refuses it, so ReadFailed and undecidable.
@@ -1272,6 +1411,8 @@ TEST_CASE("T-OUT unvalidated mutation rule on a maybe-effect status fails closed
                 return Out::Ambiguous;
             case RuleOutcome::EffectAssumed:
                 return Out::EffectAssumed;
+            case RuleOutcome::JobStarted:
+                return Out::JobStarted;
             case RuleOutcome::kCount:
                 break;
             }
@@ -2021,10 +2162,575 @@ TEST_CASE("T-PROBE probe finding: answers that are no finding", "[outbound_outco
     check_passed_through(probe(d, 401, ""), Out::AuthFailed);
 }
 
+// --- jobs -------------------------------------------------------------------------------------
+
+TEST_CASE("T-JOB a job_started rule decides, and the job's reference is read",
+          "[outbound_outcome]") {
+    const auto d = job_start();
+    const auto v = eval(d, Resp{202, std::string{kStarted}, {}, false});
+    CHECK(v.evaluation.outcome == Out::JobStarted);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    REQUIRE(v.job.has_value());
+    CHECK(v.job->reference == std::optional<std::string>{"job-17"});
+    // The reference is the job's, not an extraction's: nothing else is read.
+    CHECK_FALSE(v.extracted.reference.has_value());
+    CHECK(v.extracted.values.empty());
+    CHECK(v.extracted.faults.empty());
+    // An integer is read as its decimal text.
+    const auto n = eval(d, Resp{202, started_with(42), {}, false});
+    CHECK(n.evaluation.outcome == Out::JobStarted);
+    CHECK(n.job->reference == std::optional<std::string>{"42"});
+    // A rule may cover 200 to 202; each of them starts the job.
+    const auto wide = job_start(job_decl(), {status_rule(200, 202, RuleOutcome::JobStarted)});
+    for (const int status : {200, 201, 202}) {
+        INFO(status);
+        CHECK(eval(wide, Resp{status, std::string{kStarted}, {}, false}).evaluation.outcome ==
+              Out::JobStarted);
+    }
+    // A status the rule does not cover is not a started job.
+    CHECK(eval(d, Resp{201, std::string{kStarted}, {}, false}).evaluation.outcome !=
+          Out::JobStarted);
+    CHECK_FALSE(eval(d, Resp{201, std::string{kStarted}, {}, false}).job.has_value());
+}
+
+TEST_CASE("T-JOB a job_started rule's own pointer and conditions are read first",
+          "[outbound_outcome]") {
+    const auto d =
+        job_start(job_decl(), {lit_rule(202, 202, "/accepted", true, RuleOutcome::JobStarted)});
+    const auto yes = eval(d, Resp{202, R"({"accepted":true,"job":{"id":"j1"}})", {}, false});
+    CHECK(yes.evaluation.outcome == Out::JobStarted);
+    CHECK(yes.job->reference == std::optional<std::string>{"j1"});
+    // The rule does not match: no job, and no assumed effect.
+    const auto no = eval(d, Resp{202, R"({"accepted":false,"job":{"id":"j1"}})", {}, false});
+    CHECK(no.evaluation.outcome == Out::Ambiguous);
+    CHECK_FALSE(no.evaluation.by_rule);
+    CHECK_FALSE(no.evaluation.undecidable);
+    CHECK_FALSE(no.job.has_value());
+    // A condition on the answer, in doubt: the evaluation stops and says unclear.
+    auto when = job_start(
+        job_decl(), {when_rule(202, 202, {cond("/job/id/x", ConditionOp::Equal, std::string{"y"})},
+                               RuleOutcome::JobStarted)});
+    const auto doubt = eval(when, Resp{202, std::string{kStarted}, {}, false});
+    CHECK(doubt.evaluation.outcome == Out::Ambiguous);
+    CHECK(doubt.evaluation.undecidable);
+    CHECK_FALSE(doubt.job.has_value());
+}
+
+TEST_CASE("T-JOB a reference that is not a job reference is an unclear send",
+          "[outbound_outcome]") {
+    const auto d = job_start();
+    const std::string at_bound(kMaxJobReferenceBytes, 'a');
+    const std::string over_bound(kMaxJobReferenceBytes + 1, 'a');
+    // Each of these is refused, never encoded: the evaluation is unclear, undecidable, and keeps
+    // the rule that decided it, with no reference.
+    const std::vector<std::string> refused_bodies = {
+        "{}",
+        R"({"job":{}})",
+        started_with(""),
+        started_with(true),
+        started_with(nullptr),
+        started_with(json::object()),
+        started_with(json::array()),
+        started_with(1.5),
+        started_with("a/b"),
+        started_with("/a"),
+        started_with("a\\b"),
+        started_with("a%2Fb"),
+        started_with("a%"),
+        started_with("a?b"),
+        started_with("a#b"),
+        started_with("."),
+        started_with(".."),
+        started_with("..a"),
+        started_with("a.."),
+        started_with("..."),
+        started_with("a..b"),
+        started_with("has space"),
+        started_with(" a"),
+        started_with("a\tb"),
+        started_with(std::string{"a\x7f"}),
+        started_with(std::string{"j\xc3\xb6"}),
+        started_with(over_bound),
+        "",
+        "{",
+        "<html>",
+    };
+    for (const auto& body : refused_bodies) {
+        INFO(body);
+        const auto v = eval(d, Resp{202, body, {}, false});
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.evaluation.undecidable);
+        CHECK(v.evaluation.by_rule);
+        CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+        REQUIRE(v.job.has_value());
+        CHECK_FALSE(v.job->reference.has_value());
+        CHECK_FALSE(v.extracted.reference.has_value());
+    }
+    // A body the transport dropped (not identity) cannot be read either.
+    const auto dropped = eval(d, Resp{202, std::string{kStarted}, {}, true});
+    CHECK(dropped.evaluation.outcome == Out::Ambiguous);
+    CHECK(dropped.evaluation.undecidable);
+    // The twins: each of these is a job reference.
+    for (const std::string& ok :
+         {at_bound, std::string{"a.b"}, std::string{"a.b.c"}, std::string{".a"}, std::string{"a."},
+          std::string{"JOB_1-2~x"}, std::string{"a"}}) {
+        INFO(ok);
+        const auto v = eval(d, Resp{202, started_with(ok), {}, false});
+        CHECK(v.evaluation.outcome == Out::JobStarted);
+        CHECK_FALSE(v.evaluation.undecidable);
+        CHECK(v.job->reference == std::optional<std::string>{ok});
+    }
+}
+
+TEST_CASE("T-JOB a job never assumes an effect, where a plain mutation does",
+          "[outbound_outcome]") {
+    const std::vector<OutcomeRule> others = {ptr_rule(200, 200, "/ok", RuleOutcome::Delivered),
+                                             status_rule(302, 302, RuleOutcome::EffectAssumed)};
+    auto rules = others;
+    rules.push_back(status_rule(202, 202, RuleOutcome::JobStarted));
+    auto job = job_start(job_decl(), rules);
+    job.extraction = {json_spec("ref", "/id", true)};
+    REQUIRE_FALSE(validate_definition(job).has_value());
+    const auto plain = mutation(others, {}, {json_spec("ref", "/id", true)});
+
+    struct Case {
+        const char* what;
+        int status;
+        std::string body;
+        bool by_rule;
+        bool undecidable;
+    };
+    const Case cases[] = {
+        {"no rule matched a success", 204, "", false, false},
+        {"no rule matched a redirect", 301, "", false, false},
+        {"a redirect rule that assumes the effect", 302, "", true, false},
+        {"a body no rule can be read from", 200, "", false, true},
+        {"a delivered rule whose reference cannot be read", 200, R"({"ok":1})", true, false},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        const auto j = eval(job, Resp{c.status, c.body, {}, false});
+        CHECK(j.evaluation.outcome == Out::Ambiguous);
+        CHECK(j.evaluation.by_rule == c.by_rule);
+        CHECK(j.evaluation.undecidable == c.undecidable);
+        CHECK_FALSE(j.job.has_value());
+        // The same answer to a mutation with no job is an assumed effect.
+        CHECK(eval(plain, Resp{c.status, c.body, {}, false}).evaluation.outcome ==
+              Out::EffectAssumed);
+    }
+    // A delivered rule beside job_started still delivers, and its reference is read.
+    const auto done = eval(job, Resp{200, R"({"ok":1,"id":"rec-1"})", {}, false});
+    CHECK(done.evaluation.outcome == Out::Delivered);
+    CHECK(done.extracted.reference == std::optional<std::string>{"rec-1"});
+    CHECK_FALSE(done.job.has_value());
+    // Extraction does not run for a started job.
+    const auto started = eval(job, Resp{202, R"({"id":"rec-1","job":{"id":"j1"}})", {}, false});
+    CHECK(started.evaluation.outcome == Out::JobStarted);
+    CHECK_FALSE(started.extracted.reference.has_value());
+    CHECK(started.extracted.faults.empty());
+    // The rest of the table is as for any mutation.
+    CHECK(eval(job, Resp{401, "", {}, false}).evaluation.outcome == Out::AuthFailed);
+    CHECK(eval(job, Resp{429, "", {}, false}).evaluation.outcome == Out::Throttled);
+    CHECK(eval(job, Resp{404, "", {}, false}).evaluation.outcome == Out::Rejected);
+    CHECK(eval(job, Resp{500, "", {}, false}).evaluation.outcome == Out::Ambiguous);
+}
+
+TEST_CASE("T-JOB a job definition or job_started rule where it may not stand decides nothing",
+          "[outbound_outcome]") {
+    const auto closed = [](RequestDefinition d, int status) {
+        REQUIRE(validate_definition(d).has_value());
+        const auto v = eval(d, Resp{status, std::string{kStarted}, {}, false});
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.evaluation.by_rule);
+        CHECK_FALSE(v.evaluation.rule_index.has_value());
+        CHECK_FALSE(v.job.has_value());
+    };
+    // job_started outside 200 to 202, however wide the rule.
+    for (const auto& [lo, hi, status] : {std::tuple{200, 299, 202}, std::tuple{203, 203, 203},
+                                         std::tuple{300, 399, 302}, std::tuple{400, 400, 400}}) {
+        auto d = job_start();
+        d.rules = {status_rule(static_cast<std::uint16_t>(lo), static_cast<std::uint16_t>(hi),
+                               RuleOutcome::JobStarted)};
+        closed(d, status);
+    }
+    // A job with no job_started rule.
+    auto none = job_start();
+    none.rules = {status_rule(200, 200, RuleOutcome::Delivered)};
+    closed(none, 200);
+    // A job on a mutation that says it is repeat-safe.
+    auto repeat = job_start();
+    repeat.guarantee.reset();
+    repeat.repeat_safe = true;
+    closed(repeat, 202);
+    // A job on a class C mutation: its check would end the request as delivered.
+    auto probe_class = job_start();
+    probe_class.body_template = json::parse(R"({"ref":{"$wire_key":true}})");
+    probe_class.guarantee =
+        ProbeReconcileDecl{ptr("/ref"), "find_record", std::chrono::seconds{30}, OnAbsent::Hold};
+    closed(probe_class, 202);
+    // A job whose reference is the root pointer.
+    auto root = job_start();
+    root.job->reference = ptr("");
+    closed(root, 202);
+    // A job on a read.
+    auto on_read = job_poll();
+    on_read.job = job_decl();
+    REQUIRE(validate_definition(on_read).has_value());
+    CHECK(eval(on_read, Resp{200, "{}", {}, false}).evaluation.outcome == Out::ReadFailed);
+    CHECK(eval(on_read, Resp{200, "{}", {}, false}).evaluation.undecidable);
+}
+
+TEST_CASE("T-JOB evaluate_response never says Delivered for a job poll", "[outbound_outcome]") {
+    const auto d = job_poll();
+    // Where a plain read says Delivered, this one is a read that failed and could not be decided.
+    for (const std::string& body : {std::string{R"({"state":"done"})"}, std::string{"{}"},
+                                    std::string{""}, std::string{"{"}}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}, false});
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.evaluation.by_rule);
+        CHECK_FALSE(v.evaluation.rule_index.has_value());
+        CHECK_FALSE(v.job.has_value());
+    }
+    CHECK(eval(d, Resp{204, "", {}, false}).evaluation.outcome == Out::ReadFailed);
+    // Every other outcome is as it would be for any read.
+    const auto auth = eval(d, Resp{401, "", {}, false}).evaluation;
+    CHECK(auth.outcome == Out::AuthFailed);
+    CHECK_FALSE(auth.undecidable);
+    const auto throttled = eval(d, Resp{429, "", {{"Retry-After", "4"}}, false}).evaluation;
+    CHECK(throttled.outcome == Out::Throttled);
+    REQUIRE(throttled.retry_after.has_value());
+    CHECK(throttled.retry_after->delay == std::chrono::seconds{4});
+    CHECK(eval(d, Resp{404, "", {}, false}).evaluation.outcome == Out::Rejected);
+    const auto five = eval(d, Resp{500, "", {}, false}).evaluation;
+    CHECK(five.outcome == Out::ReadFailed);
+    CHECK_FALSE(five.undecidable);
+    // A rule that says Delivered is overridden; a rule that says Rejected is kept.
+    const auto by_rule = job_poll({status_rule(200, 299, RuleOutcome::Delivered)});
+    const auto vr = eval(by_rule, Resp{200, R"({"state":"done"})", {}, false}).evaluation;
+    CHECK(vr.outcome == Out::ReadFailed);
+    CHECK(vr.undecidable);
+    CHECK_FALSE(vr.by_rule);
+    const auto refusing = job_poll({ptr_rule(200, 200, "/error", RuleOutcome::Rejected)});
+    const auto vf = eval(refusing, Resp{200, R"({"error":"x"})", {}, false}).evaluation;
+    CHECK(vf.outcome == Out::Rejected);
+    CHECK(vf.by_rule);
+}
+
+TEST_CASE("T-JOB each set that holds alone gives its finding", "[outbound_outcome]") {
+    struct Case {
+        const char* state;
+        JobFinding want;
+    };
+    const Case cases[] = {{"done", JobFinding::Succeeded},
+                          {"partial", JobFinding::Partial},
+                          {"failed", JobFinding::Failed},
+                          {"running", JobFinding::Running}};
+    for (const int status : {200, 201, 202}) {
+        for (const auto& c : cases) {
+            INFO(status << " " << c.state);
+            const auto v = poll_job(status, std::string{R"({"state":")"} + c.state + R"("})");
+            check_job_found(v, c.want);
+            CHECK_FALSE(v.evaluation.by_rule);
+        }
+    }
+    // The answer is read from the body whatever else it holds.
+    check_job_found(poll_job(200, R"({"state":"done","note":"x","n":[1,2]})"),
+                    JobFinding::Succeeded);
+    // Retry-After is read from the headers of a readable answer too.
+    const auto v = poll_job(job_start(), job_poll(),
+                            Resp{200, R"({"state":"done"})", {{"Retry-After", "7"}}, false});
+    check_job_found(v, JobFinding::Succeeded);
+    REQUIRE(v.evaluation.retry_after.has_value());
+    CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{7});
+}
+
+TEST_CASE("T-JOB no set, two sets or a set in doubt give unclear", "[outbound_outcome]") {
+    // None holds: another state, no state, a null.
+    for (const char* body : {R"({"state":"queued"})", "{}", R"({"state":null})", R"({"state":""})",
+                             R"({"State":"done"})", R"({"state":"DONE"})"}) {
+        INFO(body);
+        check_job_found(poll_job(200, body), JobFinding::Unclear);
+    }
+    // A value of another type is doubt in every set, never a state.
+    for (const char* body : {R"({"state":3})", R"({"state":true})", R"({"state":["done"]})"}) {
+        INFO(body);
+        check_job_found(poll_job(200, body), JobFinding::Unclear);
+    }
+    // Exactly two sets hold at once, whichever two, and the order the pack states them in does not
+    // matter: both are given the state "mid", which no other set names.
+    const auto both = [](auto first, auto second) {
+        auto j = job_decl();
+        (j.*first) = state_is("mid");
+        (j.*second) = state_is("mid");
+        return job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)});
+    };
+    const auto poll = job_poll();
+    const std::string body = R"({"state":"mid"})";
+    check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::failed), poll, 200, body),
+                    JobFinding::Unclear);
+    check_job_found(poll_job(both(&JobDecl::failed, &JobDecl::succeeded), poll, 200, body),
+                    JobFinding::Unclear);
+    check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::partial), poll, 200, body),
+                    JobFinding::Unclear);
+    check_job_found(poll_job(both(&JobDecl::partial, &JobDecl::running), poll, 200, body),
+                    JobFinding::Unclear);
+    check_job_found(poll_job(both(&JobDecl::failed, &JobDecl::running), poll, 200, body),
+                    JobFinding::Unclear);
+    check_job_found(poll_job(both(&JobDecl::succeeded, &JobDecl::running), poll, 200, body),
+                    JobFinding::Unclear);
+}
+
+TEST_CASE("T-JOB a set in doubt makes the answer unclear, wherever it is and whichever holds",
+          "[outbound_outcome]") {
+    // One set at a time is replaced by a condition on /detail/code. The body's /detail is a string,
+    // so that set is in doubt, whatever the state: the others may hold or be false, and the answer
+    // is unclear all the same.
+    const auto doubtful = [] {
+        return std::vector<Condition>{cond("/detail/code", ConditionOp::Equal, std::int64_t{1})};
+    };
+    for (auto set : {&JobDecl::succeeded, &JobDecl::partial, &JobDecl::failed, &JobDecl::running}) {
+        for (const char* state : {"done", "partial", "failed", "running", "queued"}) {
+            auto j = job_decl();
+            (j.*set) = doubtful();
+            const std::string body = std::string{R"({"state":")"} + state + R"(","detail":"x"})";
+            INFO(state << " body " << body);
+            check_job_found(
+                poll_job(job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)}),
+                         job_poll(), 200, body),
+                JobFinding::Unclear);
+        }
+    }
+    // The control: the same sets, with a detail that can be read and that is not 1, give the
+    // finding of the state.
+    auto j = job_decl();
+    j.failed = doubtful();
+    const auto start = job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)});
+    check_job_found(poll_job(start, job_poll(), 200, R"({"state":"done","detail":{"code":2}})"),
+                    JobFinding::Succeeded);
+    // A detail code of 1 makes that set hold, and it holds alone: a failed job.
+    check_job_found(poll_job(start, job_poll(), 200, R"({"state":"queued","detail":{"code":1}})"),
+                    JobFinding::Failed);
+}
+
+TEST_CASE("T-JOB an absent partial set counts as false, and an empty one is never asked",
+          "[outbound_outcome]") {
+    auto j = job_decl();
+    j.partial.clear();
+    const auto start = job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)});
+    const auto poll = job_poll();
+    check_job_found(poll_job(start, poll, 200, R"({"state":"done"})"), JobFinding::Succeeded);
+    check_job_found(poll_job(start, poll, 200, R"({"state":"failed"})"), JobFinding::Failed);
+    check_job_found(poll_job(start, poll, 200, R"({"state":"running"})"), JobFinding::Running);
+    // "partial" is no state this job knows: nothing holds. An empty set would hold for every answer
+    // if it were asked, and that would read as a second set holding.
+    check_job_found(poll_job(start, poll, 200, R"({"state":"partial"})"), JobFinding::Unclear);
+}
+
+TEST_CASE("T-JOB an answer that cannot be read is no finding", "[outbound_outcome]") {
+    // Delivered by the poll's table, but not a status a job answer is read from, or no usable body.
+    check_job_unreadable(poll_job(204, ""));
+    check_job_unreadable(poll_job(203, R"({"state":"done"})"));
+    check_job_unreadable(poll_job(206, R"({"state":"done"})"));
+    check_job_unreadable(poll_job(299, R"({"state":"done"})"));
+    check_job_unreadable(poll_job(200, ""));
+    check_job_unreadable(poll_job(200, "{"));
+    check_job_unreadable(poll_job(200, R"({"state":"done","state":"failed"})"));
+    check_job_unreadable(poll_job(200, "[1"));
+    check_job_unreadable(
+        poll_job(job_start(), job_poll(), Resp{200, R"({"state":"done"})", {}, true}));
+    // The same answers are readable at 200: the twin of each.
+    check_job_found(poll_job(200, R"({"state":"done"})"), JobFinding::Succeeded);
+    // A rule that decided Delivered does not keep its name when the answer cannot be read.
+    const auto by_rule = job_poll({status_rule(206, 206, RuleOutcome::Delivered)});
+    check_job_unreadable(poll_job(job_start(), by_rule, 206, R"({"state":"done"})"));
+}
+
+TEST_CASE("T-JOB an answer that is not a success is passed through", "[outbound_outcome]") {
+    check_job_passed_through(poll_job(401, ""), Out::AuthFailed);
+    check_job_passed_through(poll_job(404, R"({"state":"done"})"), Out::Rejected);
+    check_job_passed_through(poll_job(500, R"({"state":"done"})"), Out::ReadFailed);
+    check_job_passed_through(poll_job(302, ""), Out::ReadFailed);
+    check_job_passed_through(poll_job(408, ""), Out::ReadFailed);
+    // A 429 states its Retry-After, and a rule that refuses a 200 is kept, with its name.
+    const auto throttled =
+        poll_job(job_start(), job_poll(), Resp{429, "", {{"Retry-After", "9"}}, false});
+    check_job_passed_through(throttled, Out::Throttled);
+    REQUIRE(throttled.evaluation.retry_after.has_value());
+    CHECK(throttled.evaluation.retry_after->delay == std::chrono::seconds{9});
+    const auto refusing = job_poll({ptr_rule(200, 200, "/error", RuleOutcome::Rejected)});
+    const auto vr = poll_job(job_start(), refusing, 200, R"({"error":"x","state":"done"})");
+    check_job_passed_through(vr, Out::Rejected);
+    CHECK(vr.evaluation.by_rule);
+    CHECK(vr.evaluation.rule_index == std::optional<std::size_t>{0});
+    // A rule of the poll whose condition is in doubt stops the evaluation: no finding.
+    const auto doubtful =
+        job_poll({when_rule(200, 200, {cond("/state/x", ConditionOp::Equal, std::string{"y"})},
+                            RuleOutcome::Delivered)});
+    const auto vd = poll_job(job_start(), doubtful, 200, R"({"state":"done"})");
+    check_job_unreadable(vd);
+    // A rule of the poll that delivers keeps its name, and the job is judged all the same.
+    const auto ready = job_poll({ptr_rule(200, 200, "/ready", RuleOutcome::Delivered)});
+    const auto vok = poll_job(job_start(), ready, 200, R"({"ready":1,"state":"failed"})");
+    check_job_found(vok, JobFinding::Failed);
+    CHECK(vok.evaluation.by_rule);
+    CHECK(vok.evaluation.rule_index == std::optional<std::size_t>{0});
+}
+
+TEST_CASE("T-JOB the poll's rules and the four sets share one visit budget", "[outbound_outcome]") {
+    // The answer: a list of the most elements a condition reads, none of them "failed".
+    std::string body = R"({"items":[)";
+    for (std::size_t i = 0; i < kMaxConditionListElements; ++i)
+        body += (i == 0 ? R"({"state":"new"})" : R"(,{"state":"new"})");
+    body += "]}";
+    // The job is succeeded when some element is "new": one more list of the same size.
+    auto decl = job_decl();
+    decl.succeeded = {count_cond("new", ConditionOp::Greater, 0)};
+    const auto start = job_start(decl, {status_rule(202, 202, RuleOutcome::JobStarted)});
+    // A poll of `reads` rules that each read the whole list and do not match, then one that
+    // delivers. The rules alone spend `reads` lists of the whole budget.
+    const auto poll_with = [](std::size_t reads) {
+        std::vector<OutcomeRule> rules;
+        for (std::size_t i = 0; i < reads; ++i)
+            rules.push_back(when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 5)},
+                                      RuleOutcome::Delivered));
+        rules.push_back(status_rule(200, 200, RuleOutcome::Delivered));
+        return job_poll(std::move(rules));
+    };
+    STATIC_REQUIRE(kMaxConditionVisits == 10 * kMaxConditionListElements);
+    // Nine lists in the poll and one in the sets are the ten a pair may read: the sets have
+    // exactly the visits they need, and the job has succeeded.
+    const auto within = poll_job(start, poll_with(9), 200, body);
+    check_job_found(within, JobFinding::Succeeded);
+    // Ten and one are over the cap, a pair the registry refuses as a whole. Each definition is
+    // valid alone, so the evaluator reads it, and the poll's rules have spent the budget: the set
+    // is in doubt, and the answer is unclear, never succeeded.
+    const auto over = poll_job(start, poll_with(10), 200, body);
+    check_job_found(over, JobFinding::Unclear);
+    CHECK(over.evaluation.by_rule);
+    CHECK(over.evaluation.rule_index == std::optional<std::size_t>{10});
+}
+
+TEST_CASE("T-JOB a pair that is not a job and its poll decides nothing", "[outbound_outcome]") {
+    const auto start = job_start();
+    const auto poll = job_poll();
+    const std::string body = R"({"state":"done"})";
+    // The twin: the pair as it should be.
+    check_job_found(poll_job(start, poll, 200, body), JobFinding::Succeeded);
+    // A start that declares no job.
+    check_job_unreadable(
+        poll_job(mutation({status_rule(202, 202, RuleOutcome::Delivered)}), poll, 200, body));
+    // A start that names another read.
+    check_job_unreadable(
+        poll_job(job_start(job_decl("other_job"), {status_rule(202, 202, RuleOutcome::JobStarted)}),
+                 poll, 200, body));
+    // A poll that holds no job reference.
+    auto plain = read({});
+    plain.id = "check_job";
+    check_job_unreadable(poll_job(start, plain, 200, body));
+    // A start the validator refuses (no job_started rule), and a poll it refuses (a method that a
+    // read does not take).
+    auto no_rule = start;
+    no_rule.rules.clear();
+    check_job_unreadable(poll_job(no_rule, poll, 200, body));
+    auto post_poll = poll;
+    post_poll.method = HttpMethod::Post;
+    check_job_unreadable(poll_job(start, post_poll, 200, body));
+    // The two the wrong way round.
+    check_job_unreadable(poll_job(poll, start, 200, body));
+    // Retry-After is a fact of the response and is read all the same.
+    const auto v = poll_job(mutation({status_rule(202, 202, RuleOutcome::Delivered)}), poll,
+                            Resp{200, body, {{"Retry-After", "5"}}, false});
+    check_job_unreadable(v);
+    REQUIRE(v.evaluation.retry_after.has_value());
+    CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{5});
+}
+
+TEST_CASE("T-JOB a finding is set exactly when the outcome is Delivered", "[outbound_outcome]") {
+    struct Body {
+        std::string text;
+        JobFinding want;
+    };
+    const Body bodies[] = {{R"({"state":"done"})", JobFinding::Succeeded},
+                           {R"({"state":"partial"})", JobFinding::Partial},
+                           {R"({"state":"failed"})", JobFinding::Failed},
+                           {R"({"state":"running"})", JobFinding::Running},
+                           {R"({"state":"queued"})", JobFinding::Unclear},
+                           {R"({"state":3})", JobFinding::Unclear},
+                           {"{}", JobFinding::Unclear},
+                           {"", JobFinding::Unclear},
+                           {"{", JobFinding::Unclear}};
+    for (const int status :
+         {0, 100, 200, 201, 202, 203, 204, 206, 301, 401, 404, 408, 429, 500, 600}) {
+        for (const auto& b : bodies) {
+            INFO("status " << status << " body " << b.text);
+            const auto v = poll_job(status, b.text);
+            CHECK(v.finding.has_value() == (v.evaluation.outcome == Out::Delivered));
+            if (v.finding.has_value()) {
+                CHECK((status >= 200 && status <= 202));
+                CHECK_FALSE(v.evaluation.undecidable);
+                CHECK(*v.finding == b.want);
+            }
+            // A finding that names a state needs a readable body.
+            if (b.text.empty() || b.text == "{")
+                CHECK_FALSE(v.finding.has_value());
+        }
+    }
+}
+
+TEST_CASE("T-SWEEP job finding: every finding is reached", "[outbound_outcome]") {
+    struct Case {
+        JobFinding finding;
+        const char* body;
+        std::string_view spelling;
+    };
+    const Case cases[] = {
+        {JobFinding::Succeeded, R"({"state":"done"})", "succeeded"},
+        {JobFinding::Partial, R"({"state":"partial"})", "partial"},
+        {JobFinding::Failed, R"({"state":"failed"})", "failed"},
+        {JobFinding::Running, R"({"state":"running"})", "running"},
+        {JobFinding::Unclear, R"({"state":"queued"})", "unclear"},
+    };
+    static_assert(std::size(cases) == static_cast<std::size_t>(JobFinding::kCount));
+    const auto failed = yuzu::server::outbound::test::sweep_failures<JobFinding>([&](JobFinding f) {
+        const auto& c = cases[static_cast<std::size_t>(f)];
+        if (c.finding != f)
+            return false;
+        const auto v = poll_job(200, c.body);
+        return v.finding == std::optional<JobFinding>{f} &&
+               v.evaluation.outcome == Out::Delivered && job_finding_name(f) == c.spelling &&
+               name(f) == c.spelling;
+    });
+    CHECK(failed.empty());
+    CHECK(job_finding_name(JobFinding::kCount) == "unknown");
+    CHECK(job_finding_name(static_cast<JobFinding>(77)) == "unknown");
+}
+
+TEST_CASE("T-JOB job finding: answers that are unclear or no finding", "[outbound_outcome]") {
+    // The negative twin of the finding sweep: each way to be unclear or no finding, in one place.
+    check_job_found(poll_job(200, R"({"state":"queued"})"), JobFinding::Unclear);
+    check_job_found(poll_job(200, R"({"state":7})"), JobFinding::Unclear);
+    check_job_unreadable(poll_job(206, R"({"state":"done"})"));
+    check_job_unreadable(poll_job(200, ""));
+    check_job_passed_through(poll_job(401, ""), Out::AuthFailed);
+    check_job_passed_through(poll_job(500, ""), Out::ReadFailed);
+    const auto both = [] {
+        auto j = job_decl();
+        j.failed = state_is("done");
+        return job_start(std::move(j), {status_rule(202, 202, RuleOutcome::JobStarted)});
+    }();
+    check_job_found(poll_job(both, job_poll(), 200, R"({"state":"done"})"), JobFinding::Unclear);
+}
+
 TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
     STATIC_REQUIRE(rows_complete<RuleOutcome>(kRowsRuleOutcome));
     STATIC_REQUIRE(rows_complete<ExtractionSource>(kRowsExtractionSource));
     STATIC_REQUIRE(rows_complete<ProbeFinding>(kRowsProbeFinding));
+    STATIC_REQUIRE(rows_complete<JobFinding>(kRowsJobFinding));
     for (const auto& r : kRowsRuleOutcome) {
         CHECK(r.positive_test == "T-SWEEP rule outcome: every outcome maps and evaluates");
         CHECK(r.negative_test == "T-OUT rule outcome: refusals and fail closed");
@@ -2036,5 +2742,9 @@ TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
     for (const auto& r : kRowsProbeFinding) {
         CHECK(r.positive_test == "T-SWEEP probe finding: every finding is reached");
         CHECK(r.negative_test == "T-PROBE probe finding: answers that are no finding");
+    }
+    for (const auto& r : kRowsJobFinding) {
+        CHECK(r.positive_test == "T-SWEEP job finding: every finding is reached");
+        CHECK(r.negative_test == "T-JOB job finding: answers that are unclear or no finding");
     }
 }

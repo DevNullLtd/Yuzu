@@ -12,6 +12,7 @@
 /server/core/src/enrollment_*                @fjarvis
 /server/core/src/secure_random.*             @fjarvis
 /server/core/include/yuzu/server/auth.hpp    @fjarvis
+/server/core/include/yuzu/server/auth_types.hpp @fjarvis
 /docs/auth-architecture.md                   @fjarvis
 
 # System Guardian / Guaranteed State — owner @FortitudeEtc

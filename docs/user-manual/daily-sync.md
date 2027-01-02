@@ -26,7 +26,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | `app_usage` | Per-executable run counts, total seconds, first and last seen and a distinct-user count over a 30-day window, read from Echo's usage fold | Where the `app_usage` plugin and Echo's usage source run | 5,000 executables, 512 KiB per report; 24 hours | `app_usage_store` |
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
-| `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, and per-volume disk encryption (volume, state, method), as three sections with a status each (see "Protection state (`protection`)") | Where the `antivirus` and `bitlocker` plugins run | 16 products, 1 status row and 64 volumes; 16 KiB per report; 24 hours | `protection_store` |
+| `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, per-volume disk encryption (volume, state, method) and the running state of the services an admin lists, as four sections with a status each (see "Protection state (`protection`)") | Where the `antivirus`, `bitlocker` and `services` plugins run | 16 products, 1 status row, 64 volumes and 16 watched services; 16 KiB per report; 24 hours | `protection_store` |
 
 A source whose plugin is not loaded is idle: it sends nothing and checks again at its next slot. A
 source that cannot answer one day (`app_perf` with no rollup rows, `device_ci` with a failed
@@ -123,6 +123,9 @@ never answers `oversize`, it cuts (see "When a walk stops at a limit").
   the hash (e.g. a fresh/restored server). Unlike the other sources, the installed-software
   report has no weekly full resend: the server checks every delta against the section it holds
   and asks for the full section again when they differ.
+- **Install dates.** `install_date` is `YYYY-MM-DD` or empty. It is one of the hashed fields of a
+  row, so a changed date (a package reinstalled on another day, for example) sends that row
+  again in the next delta.
 - **Resilient.** Sync state is kept on the agent and survives reconnects and
   reboots; a failed sync simply retries on the next cycle.
 
@@ -226,7 +229,8 @@ interval later.
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
 60-second limit; when every section answers just inside its limit the section reads take at most
 1,020 seconds, and the fifteen required actions are not in that figure. A `protection`
-collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
+collection in progress is waited out too: at most 240 seconds, four calls of 60 seconds (180 seconds
+with no watched service).
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
@@ -332,10 +336,12 @@ its `sweep` switch and the switch of each component kind are carried as extra
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
 switches and no component switch. The plugin-wide, all-OS switches of the `antivirus`,
-`bitlocker`, `mgmt_posture` and `virtualization` plugins are carried as `plugin.<name>` lines, one
-per switch that is set. `antivirus` and `bitlocker` feed the `protection` source (see "Protection
-state (`protection`)"); `bitlocker`, `mgmt_posture` and `virtualization` also gate the `device_ci`
-reads of those plugins, plugin-wide and all-OS only.
+`bitlocker`, `mgmt_posture`, `services` and `virtualization` plugins are carried as `plugin.<name>`
+lines, one per switch that is set. `antivirus`, `bitlocker` and `services` feed the `protection`
+source (see "Protection state (`protection`)"); `bitlocker`, `mgmt_posture` and `virtualization`
+also gate the `device_ci` reads of those plugins, plugin-wide and all-OS only. The same settings
+carry the watched service names of the document that applies, one `watch.service=` line each, in
+ascending order.
 
 **Intervals of several days.** Without a window, a device syncs one interval after
 its last clean sync, at the agent's own offset. With a window (which needs a
@@ -781,52 +787,123 @@ On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report d
 
 ## Protection state (`protection`)
 
-The `protection` source reports the machine's anti-virus and disk-encryption state. What the server
+The `protection` source reports the machine's anti-virus and disk-encryption state, and the running
+state of the services an admin lists. What the server
 stores and how it is read is in [Installed-software inventory](inventory.md#protection-state-protection);
 this is the agent's side.
 
-- **What it reads.** Three plugin calls, one per section: `antivirus.products` for `av_product`
+- **What it reads.** Four plugin calls, one per section: `antivirus.products` for `av_product`
   (one row per product: name and state), `antivirus.status` for `av_status` (the real-time
-  protection state and the definitions date, or `-` when the plugin reports none) and
-  `bitlocker.state` for `encryption` (one row per volume: volume, state, method). Rows are read
-  only from an answer in the protection row schema. The source adds no collector of its own. Definition versions, scan timestamps and the percentage encrypted are
-  not carried.
+  protection state and the definitions date, or `-` when the plugin reports none),
+  `bitlocker.state` for `encryption` (one row per volume: volume, state, method) and
+  `services.list` for `service` (one row per watched name). Rows are read only from an answer the
+  plugin declares `OK` with `FULL` completeness; the first three also need the answer in the
+  protection row schema, and `services.list` declares that result on a clean, complete read. The
+  source adds no collector of its own. Definition versions, scan timestamps and the percentage
+  encrypted are not carried.
+- **Watched services.** The settings document that applies to the device may list up to 16 names in
+  `watched_services` ([REST API](rest-api.md#software-collection-settings)). A name is 1 to 96 bytes
+  of letters, digits, space and `. _ @ : $ -`, with no space at either end. For each name the report
+  holds `running`, `stopped` or `not_found`, and the agent sends a row only for a listed name. The
+  server stores the rows a valid report carries; it does not compare them with the device's list.
+  With an applied document that lists no name, `services.list` is not called and the section is `ok`
+  with no rows. A change to the list takes effect at the device's next `protection` collection, not
+  when the settings arrive.
+- **How a name matches.** Windows: the service name, not the display name, without regard to case.
+  A watched service the agent may not query is left out of the enumeration, so the plugin opens each
+  listed name the enumeration lacks; one that cannot be read leaves the section `unavailable` rather
+  than `not_found`. Linux: the unit's own name as `systemctl list-units --type=service` prints it
+  (`systemd-journald`, say) or an alias of that unit, with or without `.service`: on Debian and
+  Ubuntu the SSH server's unit is `ssh.service`, and `sshd` reads its state while that unit is
+  enabled. A name ending in another unit type suffix (`.socket`, `.timer` and so on) is that unit
+  and is never completed with `.service`, so it reads `not_found`. systemd holds the alias only for an enabled unit, so list
+  `ssh` where the server is started by `ssh.socket`. The plugin asks `systemctl show` for the names
+  of each watched unit. A name `systemctl` cannot be asked about (a space or `$`, a template such as
+  `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact launchd
+  label. A loaded job whose label holds a space, `:` or `$` is listed when it is watched. The agent
+  sees only the launchd domain it runs in (as the packaged root daemon, the system domain:
+  LaunchDaemons), so a per-user LaunchAgent is not in that list and reads `not_found` even while it
+  runs.
+- **What the states mean.** `running`: on Windows and Linux the plugin's status field is exactly
+  `running`; on macOS the job has a process id. On Linux that field is systemd's SUB state, so a
+  finished oneshot unit (`active (exited)`) reads `stopped`. `stopped`: the service is listed and is
+  not running; on Windows that covers every other state (stopped, paused, start or stop pending).
+  `not_found`: no listed service has that name. On Linux the list holds the units systemd has
+  loaded, and the plugin adds each watched unit that `systemctl show` finds installed, so a
+  disabled, stopped service reads `stopped` (a masked one too), and so does an instance of an
+  installed template that is not running (`getty@tty9`). An alias that systemd holds only for an
+  enabled unit reads `not_found` while the unit is disabled: list the unit's own name. A service
+  that socket activation starts reads `stopped` until a connection starts it (a socket that starts
+  one instance per connection never starts the service itself); the `.socket` name reads
+  `not_found`, since only service units are read. A name compared with the listed units only (see the matching rules above) reads `not_found`
+  unless systemd has its unit loaded. On macOS `launchctl list` holds loaded jobs only, so a job
+  that is installed but not loaded (a disabled LaunchDaemon, for one) reads `not_found`. On Windows
+  kernel and file-system drivers are not listed, so a driver name reads `not_found`.
 - **A status per section.** The report holds one status record per section, with a level (`ok`,
   `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
-  others when each plugin call answered. A call that gets no answer within 60 seconds, or whose run
-  was cut short by a deadline, a cancellation or a signal, skips the whole cycle: nothing is sent and
-  the stored report stands (`skip_backoff`, a retry one hour later). An `antivirus` path check that
-  does not answer within its deadline does the same, as does a Windows anti-virus WMI query that runs
-  past its deadline. So do these `bitlocker` answers: `bitlocker:deadline_exceeded` (a Windows WMI
-  deadline), `luks:deadline_exceeded`, `luks:call_in_progress` and `luks:abandoned_call_pending` (the
-  Linux scan) and `subprocess_runner:deadline` (a macOS tool cut at its deadline). A check that stays
-  blocked, such as a Linux block device that stops answering, skips every cycle and every section
-  until it returns or the agent restarts. The skip is counted on
+  others when each plugin call answered. An `antivirus` or `bitlocker` call that gets no answer
+  within 60 seconds, or whose run was cut short by a deadline, a cancellation or a signal, skips the
+  whole cycle: nothing is sent and the stored report stands (`skip_backoff`, a retry one hour
+  later). An `antivirus` path check that does not answer within its deadline does the same, as does
+  a Windows anti-virus WMI query that runs past its deadline. So do these `bitlocker` answers:
+  `bitlocker:deadline_exceeded` (a Windows WMI deadline), `luks:deadline_exceeded`,
+  `luks:call_in_progress` and `luks:abandoned_call_pending` (the Linux scan) and
+  `subprocess_runner:deadline` (a macOS tool cut at its deadline). A check that stays blocked, such
+  as a Linux block device that stops answering, skips every cycle and every section until it returns
+  or the agent restarts. The skip is counted on
   `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
-  skip: its section reads `unavailable` and the report is still sent.
-- **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
-  loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
-  this build both plugins answer in the row schema, so a stored report carries rows for the two
-  anti-virus sections and a row per volume the `bitlocker` plugin reports (each encryptable volume on
-  Windows, each LUKS device on Linux, each APFS volume except Preboot, Recovery, VM, xART, Hardware
-  and Update on macOS).
-- **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
-  plugin kill switches. The switch is carried to the device with its other collection settings (see
-  "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
+  skip: its section reads `unavailable` and the report is still sent. A `services.list` call that
+  gets no answer does not skip either: the report is sent, and only the `service` section reads not
+  answered.
+- **The `service` section's levels.** Only `ok` carries rows.
+  - No settings document applied yet: `unavailable` with `agent:awaiting_settings`, and
+    `services.list` is not called. A device that holds no settings document and whose effective
+    settings equal the built-in fleet default is sent none, so its section stays at this level.
+  - An applied document that lists no name: `ok`, whatever the switch or the plugin says.
+  - A name is listed and the `services` switch is off: `disabled` with `switched_off`; the plugin is
+    not loaded: `unavailable` with `agent:plugin_not_loaded`.
+  - `unavailable` with `agent:rc=<n>`: the plugin's read failed. `systemctl` or `launchctl` could
+    not run or exited non-zero, its output was cut or could not be trusted (a damaged row, and on
+    Linux the alias read, included), or on Windows the enumeration failed or a watched service could
+    not be read.
+  - `constrained` with `services:row_cap`: more than 512 jobs on macOS. `constrained` with
+    `agent:truncated`: the plugin's answer is over the agent's capture limit.
+  - `unavailable` with `agent:result_undeclared` (the plugin declared no result),
+    `agent:rows_dropped=<n>` (a row of the wrong shape) or `agent:empty_list` (no service row at
+    all).
+
+  - `unavailable` with `agent:no_answer`: `services.list` gave no answer (still busy, refused or
+    past 60 seconds), or a `systemctl` or `launchctl` run hit the plugin's 20 second deadline, was
+    cancelled or was killed by a signal. The other sections are sent as usual.
+- **Where it runs.** Where the `antivirus`, `bitlocker` and `services` plugins are loaded. A plugin
+  that is not loaded gives its section the level `unavailable` and the reason
+  `agent:plugin_not_loaded`. In this build the `antivirus` and `bitlocker` plugins answer in the row
+  schema, so a stored report carries rows for the two anti-virus sections and a row per volume the
+  `bitlocker` plugin reports (each encryptable volume on Windows, each LUKS device on Linux, each
+  APFS volume except Preboot, Recovery, VM, xART, Hardware and Update on macOS).
+- **How to opt out.** Switch off the `antivirus`, `bitlocker` or `services` plugin with the plugin
+  kill switches. The switch is carried to the device with its other collection settings (see
+  "Registered apps and the kill switch"), and the section it feeds reads `disabled` (the `service`
+  section only while a name is listed). Only the
   plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync. A device
   that has not yet received its settings document reads every switch as on, so its first collection
-  reads both plugins even when they are switched off fleet-wide (see "The first collection of a
-  new device"; delivering the switches at registration is not built, #9054).
+  reads the `antivirus` and `bitlocker` plugins even when they are switched off fleet-wide (see "The
+  first collection of a new device"; delivering the switches at registration is not built, #9054).
+  The watched names arrive the same way, so until a document is applied no service is read.
 - **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
   the source on one device to collect and send at once. A forced pass that
-  cannot read a plugin sends nothing, records no skip and retries on the next tick.
+  gets no answer from `antivirus` or `bitlocker`, as listed under "A status per section", sends
+  nothing, records no skip and retries on the next tick. A `services.list` call that gets no answer,
+  and a plugin that is not loaded, do not stop the report.
 - **Bounds.** The blob is capped at 16 KiB; the schema's caps keep the widest possible report
   within 80 % of it, and the server refuses a larger one. Equal sections give equal bytes, so an
   unchanged state sends a content hash only, and a full report goes at least every 7 days.
-- **Privacy.** Machine scope only: no user name, file path or process id is read or sent.
+- **Privacy.** Machine scope only. The agent reads the plugin's service list (on macOS each line
+  carries the job's process id) and sends only each watched name and its state. No user name, file
+  path or process id is sent or stored.
 
 ## App usage inventory (`app_usage`)
 
@@ -935,6 +1012,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
 | 16 KiB, the `protection` report | `kProtectionMaxBlobBytes` | `agents/core/src/sync_source_protection.hpp` |
+| 16 watched services of 96 bytes | `kProtectionMaxWatchedServices`, `kProtectionMaxServiceNameBytes` | `agents/shared/protection_row_schema.hpp` |
 | 16 products, 1 status row, 64 volumes; 128, 64, 32 and 64 bytes for a product name, a volume, a method and a reason | `kProtectionMaxAvProducts`, `kProtectionMaxAvStatusRows`, `kProtectionMaxVolumes`, `kProtectionMaxNameBytes`, `kProtectionMaxVolumeBytes`, `kProtectionMaxMethodBytes`, `kProtectionMaxReasonBytes` | `agents/shared/protection_row_schema.hpp` |
 | 60 seconds, the limit of one `protection` plugin call | `kProtectionActionLimit` | `agents/core/src/sync_source_protection.hpp` |
 | 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |

@@ -14,7 +14,9 @@
 // Two tiers for callers:
 //   * `is_public` -- a global unicast address. http_client connects only to these.
 //   * `never_probeable` -- loopback, unspecified, link-local (the cloud metadata address
-//     169.254.169.254 lives here), the other cloud metadata addresses, multicast and reserved. A caller that must still reach a
+//     169.254.169.254 lives here), the other cloud metadata addresses (inside fc00::/7 the whole
+//     block fd00:ec2::/32, fd20:ce::254 and fd00:c1::a9fe:a9fe; inside 192.0.0.0/24 only
+//     192.0.0.192), multicast and reserved. A caller that must still reach a
 //     private network (windows_updates' patch-source probe, where a WSUS server is routinely on
 //     RFC 1918) refuses only these.
 //
@@ -25,7 +27,8 @@
 // one table so a change to either side that is not mirrored fails there.
 //
 // PLACEMENT DECISION (owner, 2026-11-18; #4816): both copies stay, with the parity test. The pure
-// classifier moves to common/include/yuzu/ only when a THIRD consumer appears; no code moves before.
+// classifier moves to common/include/yuzu/ only when a THIRD consumer appears; no code moves
+// before.
 #pragma once
 
 #include <array>
@@ -49,9 +52,10 @@ enum class AddressClass : std::uint8_t {
     Multicast,
     Reserved, // 240.0.0.0/4 including the limited broadcast address
     /// Single well-known cloud metadata endpoints that sit inside otherwise Private or Public
-    /// blocks: the Alibaba metadata address (inside the carrier-grade NAT block), 168.63.129.16 (Azure WireServer,
-    /// otherwise "public"), fd00:ec2::254 (AWS IMDS over IPv6, inside fc00::/7). 169.254.169.254
-    /// is LinkLocal (the block it lives in).
+    /// blocks: the Alibaba metadata address (inside the carrier-grade NAT block), 168.63.129.16
+    /// (Azure WireServer, otherwise "public"), 192.0.0.192 (Oracle, inside the IETF protocol
+    /// block), the AWS block fd00:ec2::/32, fd20:ce::254 (Google) and fd00:c1::a9fe:a9fe (Oracle),
+    /// all inside fc00::/7. 169.254.169.254 is LinkLocal (the block it lives in).
     CloudMetadata,
 };
 
@@ -61,6 +65,8 @@ enum class AddressClass : std::uint8_t {
     if (a0 == 100 && a1 == 100 && a2 == 100 && a[3] == 200)
         return AddressClass::CloudMetadata;
     if (a0 == 168 && a1 == 63 && a2 == 129 && a[3] == 16)
+        return AddressClass::CloudMetadata;
+    if (a0 == 192 && a1 == 0 && a2 == 0 && a[3] == 192)
         return AddressClass::CloudMetadata;
     if (a0 == 0)
         return AddressClass::Unspecified; // 0.0.0.0/8
@@ -130,14 +136,21 @@ enum class AddressClass : std::uint8_t {
         return AddressClass::Multicast;
     if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)
         return AddressClass::LinkLocal; // fe80::/10
-    if ((b[0] & 0xfe) == 0xfc) { // fc00::/7
-        bool zeros = true;       // fd00:ec2::254 is the AWS IMDS over IPv6
-        for (std::size_t i = 4; i < 14; ++i)
-            zeros = zeros && b[i] == 0;
-        if (b[0] == 0xfd && b[1] == 0x00 && b[2] == 0x0e && b[3] == 0xc2 && zeros && b[14] == 0x02 &&
-            b[15] == 0x54)
-            return AddressClass::CloudMetadata;
-        return AddressClass::Private;
+    if ((b[0] & 0xfe) == 0xfc) {        // fc00::/7, except the metadata addresses inside it
+        const auto zeros = [&b](std::size_t from, std::size_t to) { // b[from, to) are all zero
+            bool all = true;
+            for (std::size_t i = from; i < to; ++i)
+                all = all && b[i] == 0;
+            return all;
+        };
+        const bool aws =
+            b[0] == 0xfd && b[1] == 0x00 && b[2] == 0x0e && b[3] == 0xc2; // fd00:ec2::/32
+        const bool google = b[0] == 0xfd && b[1] == 0x20 && b[2] == 0x00 && b[3] == 0xce &&
+                            zeros(4, 14) && b[14] == 0x02 && b[15] == 0x54; // fd20:ce::254
+        const bool oracle = b[0] == 0xfd && b[1] == 0x00 && b[2] == 0x00 && b[3] == 0xc1 &&
+                            zeros(4, 12) && b[12] == 0xa9 && b[13] == 0xfe && b[14] == 0xa9 &&
+                            b[15] == 0xfe; // fd00:c1::a9fe:a9fe
+        return (aws || google || oracle) ? AddressClass::CloudMetadata : AddressClass::Private;
     }
     if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0)
         return AddressClass::OtherNonGlobal; // fec0::/10 site-local (deprecated)
