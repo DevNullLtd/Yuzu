@@ -1,19 +1,25 @@
 %%%-------------------------------------------------------------------
-%%% @doc The two commands the gateway sends its own agents about the Guardian reports
-%%% it gave up on (#10803): `hold' and `replay'.
+%%% @doc The three commands the gateway sends its own agents about their Guardian reports:
+%%% `hold' and `replay' for the reports it gave up on (#10803), and `ack' for the reports
+%%% the server settled.
 %%%
 %%% `hold' says "the gateway could not pass your reports on and returned them: keep your
 %%% own copy". `replay' says "the server is reachable again: send your copy". They are
 %%% sent through the agent's session process (yuzu_gw_agent:guardian_signal/4), which
 %%% writes them to the agent's stream like any command.
 %%%
-%%% SECURITY (#10803). These are the ONLY two commands the gateway originates. Both
-%%% are built here from the closed atom, with no parameter, no payload and no argument
-%%% that any request, upstream answer or agent can influence: `command/2' has two
-%%% clauses and no other, so a third command is a new function clause that a reviewer
-%%% sees, not a value that arrives. They go only to an agent the gateway itself holds a
-%%% live session for (the registry's local table), by the agent id the gateway
-%%% asserted at registration. The command id is non-empty and gateway-minted, and that
+%%% SECURITY (#10803). These are the ONLY three commands the gateway originates. `hold'
+%%% and `replay' are built here from the closed atom, with no parameter, no payload and no
+%%% argument that any request, upstream answer or agent can influence: `command/2' has two
+%%% clauses and no other. `ack' (ack_command/1) is the one command with a payload, and it
+%%% is built ONLY from hashes of the frames of the agent it is sent to: 1 to 256 refs of
+%%% 16 bytes each, every one the start of the SHA-256 of the payload of a frame that agent
+%%% sent, marked `ack1', and that the server answered `acknowledged = true'. The refs are
+%%% kept by the gateway-asserted agent id of the held entry, so an agent is never sent a
+%%% ref of another's frame; no text of any request or answer reaches the command. A new
+%%% command is a new function that a reviewer sees, not a value that arrives.
+%%% All three go only to an agent the gateway itself holds a live session for (the
+%%% registry's local table), by the agent id the gateway asserted at registration. The command id is non-empty and gateway-minted, and that
 %%% is load-bearing: a reply to a command with an empty id is read as a Guardian event
 %%% and forwarded to the server (yuzu_gw_guardian:is_guardian_frame/1), so an agent
 %%% that answers "unknown __guard__ action" would send that answer upstream as an
@@ -38,7 +44,7 @@
 %%%   not `owed' and is sent no hold.
 %%%   A row whose agent has no session (any `owed' row, acknowledged or not, and any `no_custody'
 %%%   row) is sent nothing, takes none of the hold or replay places of an agent that has one, and
-%%%   is deleted after 120 s without a session, unbroken (R2); a row of a live session never is.
+%%%   is deleted after 600 s (`owed') or 120 s (`no_custody') without a session, unbroken (R2); a row of a live session never is.
 %%% - `replay': an `owed' agent past its NotBeforeMs is asked to replay (the row becomes
 %%%   `asked', with the ask's own id, which is on the signal) when the gate is open and a
 %%%   full tail fits, oldest first, at most 200 new agents a tick (the candidates are every ready
@@ -65,6 +71,20 @@
 %%%   is NEVER deleted for silence. A restarted process loses nothing: the rows are in the
 %%%   table, and the timeout runs from the row's own AskMs.
 %%%
+%%% == The acknowledgement ==
+%%%
+%%% `ack' means SETTLED, never "stored" or "applied": the server answered
+%%% `acknowledged = true', which covers a report it stored and one it refuses for good, so
+%%% the agent need not send these bytes again. The upstream process calls add_ack/3 for a
+%%% delivered report whose frame is marked; the refs wait here, per agent, for the next tick
+%%% (or for the 256th), then go to the agent's CURRENT session on this node with no pending
+%%% entry and no reply. They are memory only: a ref with no session, past the node-wide cap,
+%%% or lost with the process or a dropped command is simply not said. No report is lost by it
+%%% (the server has settled it): the agent keeps its copy, and only if it sends it again (design
+%%% doc 7.3 says when; it may never) is it answered again. Nothing else is ever acknowledged: a
+%%% give-up, `rejected', `too_large', `acknowledged = false' and an unmarked frame say
+%%% nothing.
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_signal).
@@ -73,7 +93,8 @@
 -export([first_hold/1, hold_on_entry/2]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
 -export([gate_reasons/0]).
--export([absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
+-export([ack_ref/1, ack_command/1, add_ack/3, flush_acks/1, pending_acks/1, upgrade/1]).
+-export([absent_ms/0, owed_absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0]).
 
 -export_type([signal/0, state/0, gate/0, gate_reason/0]).
@@ -96,18 +117,25 @@
     %% which only makes a timeout come from AskMs).
     frames = #{} :: #{term() => integer()},
     %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
-    %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
+    %% found no session for it (memory only: a restart starts the count again, never ends a row).
     absent = #{} :: #{term() => integer()},
     %% The monotonic ms of the last probe replay (a replay sent on a `probe' gate), or `undefined'.
     %% Memory only: a restart may send one probe a little early, which costs one tail.
-    probe_ms = undefined :: undefined | integer()
+    probe_ms = undefined :: undefined | integer(),
+    %% The refs waiting to be acknowledged: AgentId => {Count, refs newest first}; and
+    %% their number across the node (at most ack_pending_max/0).
+    acks = #{} :: #{binary() => {pos_integer(), [binary()]}},
+    ack_count = 0 :: non_neg_integer()
 }).
 -opaque state() :: #sig{}.
 
 %% Hold: sent again this long after the last one while the agent has not answered `held'.
 -define(HOLD_INTERVAL_MS, 60000).
-%% A row whose agent has had no session for this long, unbroken, is deleted.
+%% A row whose agent has had no session for this long, unbroken, is deleted: a no_custody row
+%% after ABSENT_MS, a row that still owes a replay after OWED_ABSENT_MS, which is longer than
+%% the agent's longest reconnect wait (300 s), so an agent in a backoff does not lose it (#11101).
 -define(ABSENT_MS, 120000).
+-define(OWED_ABSENT_MS, 600000).
 %% At most this many holds go out in one tick (a burst of newly owed agents is spread).
 -define(HOLDS_PER_TICK, 500).
 %% A replay with no reply and no admitted frame of the agent for this long is timed out; one
@@ -118,8 +146,8 @@
 -define(PROBE_INTERVAL_MS, 30000).
 %% New replays in one tick.
 -define(REPLAYS_PER_TICK, 200).
-%% One replaying agent counts as a full tail (counted, not set aside at admission): 384 entries (256 rule reports and 128 DEX
-%% observations, the agent's copy) and 768 KiB.
+%% One replaying agent counts as a full tail (counted, not set aside at admission): 384 entries and 768
+%% KiB (the agent's whole copy).
 -define(RESERVE_ENTRIES, yuzu_gw_guardian_constants:tail_entries()).
 -define(RESERVE_BYTES, yuzu_gw_guardian_constants:tail_bytes()).
 
@@ -144,6 +172,38 @@ command(hold, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"hold">>};
 command(replay, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"replay">>}.
+
+%% @doc The ref of the report in Frame if its agent asked to have it acknowledged (`output'
+%% is exactly `ack1'), else `none'. The ref is the first 16 bytes of the SHA-256 of the
+%% payload, which the agent computes over the same bytes.
+-spec ack_ref(term()) -> {ok, binary()} | none.
+ack_ref(Frame) when is_map(Frame) ->
+    case field(output, Frame) =:= yuzu_gw_guardian_constants:ack_marker() of
+        true ->
+            Payload = case field(payload, Frame) of
+                          undefined -> <<>>;
+                          Bytes     -> Bytes
+                      end,
+            {ok, binary:part(crypto:hash(sha256, Payload), 0,
+                             yuzu_gw_guardian_constants:ack_ref_bytes())};
+        false ->
+            none
+    end;
+ack_ref(_) ->
+    none.
+
+%% @doc The CommandRequest that acknowledges Refs (1 to 256, each 16 bytes): `__guard__' /
+%% `ack' with a fresh gateway id and the refs concatenated as its payload. The id is a
+%% gateway id so that an answer to it is read in the session and never forwarded upstream.
+-spec ack_command([binary(), ...]) ->
+    #{command_id := binary(), plugin := binary(), action := binary(), payload := binary()}.
+ack_command([_ | _] = Refs) ->
+    true = length(Refs) =< yuzu_gw_guardian_constants:ack_max_refs(),
+    Size = yuzu_gw_guardian_constants:ack_ref_bytes(),
+    #{command_id => new_id(),
+      plugin => <<"__guard__">>,
+      action => yuzu_gw_guardian_constants:ack_action(),
+      payload => << <<Ref:Size/binary>> || Ref <- Refs >>}.
 
 %% @doc The reply of an agent to a signal, read from the CommandResponse the session got
 %% (#10803): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
@@ -205,6 +265,7 @@ gate_reasons() -> [open, stopping, breaker, no_recent_success, shared_failure, n
 
 %% @doc The settings, for the tests and the docs.
 absent_ms()        -> ?ABSENT_MS.
+owed_absent_ms()   -> ?OWED_ABSENT_MS.
 hold_interval_ms() -> ?HOLD_INTERVAL_MS.
 ask_timeout_ms()   -> ?ASK_TIMEOUT_MS.
 ask_max_ms()       -> ?ASK_MAX_MS.
@@ -244,7 +305,9 @@ note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
 
 %% @doc One tick at Now (monotonic ms): time out the replays that got no answer, send the
 %% replays the gate and the room allow, then the holds; report the counted replays. Never
-%% blocks: every send is a cast to the agent's session process.
+%% blocks: every send is a cast to the agent's session process. The waiting acks are NOT sent
+%% here: the caller flushes them first and keeps the flushed state (flush_acks/1), so a fault
+%% later in the tick cannot send them twice.
 -spec tick(integer(), gate(), state()) -> state().
 tick(Now, Gate, Sig0) ->
     Sig1 = timeouts(Now, Sig0),
@@ -253,9 +316,55 @@ tick(Now, Gate, Sig0) ->
     telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => reserved(Sig2)}, #{}),
     Sig2.
 
+%% @doc Keep Ref to be acknowledged to AgentId. Sent with the next flush, or at once when
+%% the agent reaches a full command (256). Past the node-wide cap the ref is dropped and
+%% counted.
+-spec add_ack(binary(), binary(), state()) -> state().
+add_ack(AgentId, Ref, #sig{acks = Acks, ack_count = Total} = Sig) ->
+    case Total >= yuzu_gw_guardian_constants:ack_pending_max() of
+        true ->
+            telemetry:execute([yuzu, gw, guardian, acks_dropped], #{count => 1},
+                              #{reason => node_cap}),
+            Sig;
+        false ->
+            {N, Refs} = maps:get(AgentId, Acks, {0, []}),
+            case N + 1 >= yuzu_gw_guardian_constants:ack_max_refs() of
+                true ->
+                    send_acks(AgentId, [Ref | Refs]),
+                    Sig#sig{acks = maps:remove(AgentId, Acks), ack_count = Total - N};
+                false ->
+                    Sig#sig{acks = Acks#{AgentId => {N + 1, [Ref | Refs]}},
+                            ack_count = Total + 1}
+            end
+    end.
+
+%% @doc Send every waiting ref to its agent's current session; an agent with none has its
+%% refs dropped. Nothing is kept.
+-spec flush_acks(state()) -> state().
+flush_acks(#sig{acks = Acks} = Sig) ->
+    maps:foreach(fun(AgentId, {_N, Refs}) -> send_acks(AgentId, Refs) end, Acks),
+    Sig#sig{acks = #{}, ack_count = 0}.
+
+%% @doc Adds the two ack fields to a signal state tuple that lacks them (code_change).
+-spec upgrade(state() | {sig, map(), map(), undefined | integer()}) -> state().
+upgrade({sig, Frames, Absent, ProbeMs}) ->
+    #sig{frames = Frames, absent = Absent, probe_ms = ProbeMs};
+upgrade(#sig{} = Sig) ->
+    Sig.
+
+%% @doc The number of refs waiting, for the tests.
+-spec pending_acks(state()) -> non_neg_integer().
+pending_acks(#sig{ack_count = N}) -> N.
+
+%% Refs are newest first; the command carries them in delivery order. A session that is
+%% not there is counted by the send itself.
+send_acks(AgentId, Newest) ->
+    _ = yuzu_gw_agent:guardian_ack(AgentId, lists:reverse(Newest)),
+    ok.
+
 %% The replays in the air (the `asked' rows): one with no reply 60 s after its ask and no
 %% frame of the agent admitted in the last 60 s, or 180 s after it whatever came, goes back
-%% to `owed' (Unanswered + 1, backoff) and its agent is sent a hold: it may have unfrozen.
+%% to `owed' (Unanswered + 1, backoff) and its agent is sent a hold: the replay may have ended its earlier one.
 %% The row is changed only if it is still the row read. The frame memory is cut to the
 %% agents that still have a row asked.
 timeouts(Now, #sig{frames = Frames} = Sig) ->
@@ -396,15 +505,16 @@ peer_key_of(Agent) ->
     end.
 
 %% Whether the peer's held frames and the tails its asked rows count, plus one more tail, fit
-%% in its share. Held entries are read live: an agent of the peer still draining lowers the room.
+%% in HALF of its share: a replay's frames are marked and admitted under that half (as the node's
+%% gate above). Held entries are read live: an agent of the peer still draining lowers the room.
 peer_has_room(_Key, off) ->
     true;
 peer_has_room(none, _Ctx) ->
     true;
 peer_has_room(Key, {#{entries := Entries, bytes := Bytes}, Counts}) ->
     Tails = maps:get(Key, Counts, 0) + 1,
-    yuzu_gw_guardian_store:peer_count(Key) + Tails * ?RESERVE_ENTRIES =< Entries
-        andalso yuzu_gw_guardian_store:peer_bytes(Key) + Tails * ?RESERVE_BYTES =< Bytes.
+    yuzu_gw_guardian_store:peer_count(Key) + Tails * ?RESERVE_ENTRIES =< Entries div 2
+        andalso yuzu_gw_guardian_store:peer_bytes(Key) + Tails * ?RESERVE_BYTES =< Bytes div 2.
 
 peer_asked(_Key, off)  -> off;
 peer_asked(none, Ctx)  -> Ctx;
@@ -437,10 +547,10 @@ agent_has_room(Agent, #{max_per_agent := MaxPerAgent, max_bytes := MaxBytes}) ->
 %%  - an agent with NO session (the registry answers `error': none, or the process is gone):
 %%    nothing is sent and the row is kept; the absence clock starts (or goes on), whatever the
 %%    row's state or hold: `owed' acknowledged or not, or `no_custody'. A row whose agent has been
-%%    without a session for 120 s, unbroken, is deleted if it is still the row this tick read.
+%%    without a session for 600 s (`owed') or 120 s (`no_custody'), unbroken, is deleted if it is still the row this tick read.
 %%    The clock is the tick's own (monotonic ms), and a session that returns clears it.
 %%  - a registry that cannot answer (`{error, unavailable}': it is restarting, its table is
-%%    gone) is no evidence either way: the row is left alone and its clock is cleared, so the 120 s
+%%    gone) is no evidence either way: the row is left alone and its clock is cleared, so the wait
 %%    count again from the first tick that is told the session is missing.
 %% An `asked' row is not looked at: its own timeout (60 to 180 s) turns it into an `owed' row,
 %% which this pass then reaps if its agent is gone.
@@ -500,7 +610,7 @@ hold_one(Now, #{agent := Agent, session := RowSession, hold_ms := Last} = Row, #
 
 absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
     First = maps:get(Agent, Absent, Now),
-    case Now - First >= ?ABSENT_MS of
+    case Now - First >= absent_limit_ms(Row) of
         true ->
             case yuzu_gw_guardian_store:delete_owed(Row) of
                 true  -> telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1},
@@ -511,6 +621,10 @@ absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
         false ->
             Sig#sig{absent = Absent#{Agent => First}}
     end.
+
+%% The pass sees `owed' and `no_custody' rows only (an `asked' one is `owed' again first).
+absent_limit_ms(#{state := owed}) -> ?OWED_ABSENT_MS;
+absent_limit_ms(_NoCustody)       -> ?ABSENT_MS.
 
 %% @doc The first hold of a row the caller has just written (yuzu_gw_guardian, which made it
 %% or returned it to `owed' with a hold id on it): sent now, in the caller's call, so no first

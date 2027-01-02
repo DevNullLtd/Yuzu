@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -45,18 +46,33 @@ json summary_json(const StoredPackSummary& s, PackAudience audience) {
     return out;
 }
 
+template <typename> inline constexpr bool kNoCaseForThisPart = false;
+
 /// "/" before each segment: a constant as it is, a variable as {name}, the request's wire key as
-/// {$wire_key}.
+/// {$wire_key}, a started job's reference as {$job_ref}. A path segment holds no key filter, so
+/// that alternative adds nothing. A new kind of template part does not compile here until it is
+/// given a case.
 std::string path_of(const RequestDefinition& def) {
     std::string out;
     for (const auto& part : def.path_segments) {
         out += '/';
-        if (const auto* constant = std::get_if<Constant>(&part))
-            out += constant->text;
-        else if (const auto* variable = std::get_if<VariableRef>(&part))
-            out += "{" + variable->name + "}";
-        else if (std::holds_alternative<WireKeyRef>(part))
-            out += "{$wire_key}";
+        std::visit(
+            [&out]([[maybe_unused]] const auto& alternative) {
+                using Part = std::decay_t<decltype(alternative)>;
+                if constexpr (std::is_same_v<Part, Constant>)
+                    out += alternative.text;
+                else if constexpr (std::is_same_v<Part, VariableRef>)
+                    out += "{" + alternative.name + "}";
+                else if constexpr (std::is_same_v<Part, WireKeyRef>)
+                    out += "{$wire_key}";
+                else if constexpr (std::is_same_v<Part, JobRef>)
+                    out += "{$job_ref}";
+                else if constexpr (std::is_same_v<Part, KeyFilter>) {
+                    // Not a path segment's kind: nothing to show.
+                } else
+                    static_assert(kNoCaseForThisPart<Part>, "path_of: a template part has no case");
+            },
+            part);
     }
     return out;
 }

@@ -7,22 +7,27 @@
 %%% asks (the `replay' signal); the two sides must agree on how much that copy is, how long a
 %%% held report lives, and the words they say to each other. They are two code bases (Erlang and
 %%% C++), so the agreement is a test on each side that writes the same numbers out as literals
-%%% (`yuzu_gw_guardian_constants_tests' here; the agent's twin lands with PR 4): a change to one
+%%% (`yuzu_gw_guardian_constants_tests' here; `test_guardian_resend_tail.cpp' for the agent): a change to one
 %%% side fails its own test and tells whoever makes it to change the other.
 %%%
 %%% | name                        | value   | the agent's twin / the rule                      |
 %%% | report_cap_bytes            | 128 KiB | the largest report payload the gateway accepts  |
-%%% | frame_allowance_bytes       | 4 KiB   | the wrapper around a payload (measured 168 B)   |
-%%% | tail_entries / tail_bytes   | 384 / 768 KiB | the agent's replay tail (256 rule reports and 128 DEX observations) |
+%%% | frame_allowance_bytes       | 4 KiB   | the wrapper around a payload (measured 168 B, 172 with ack1)   |
+%%% | tail_entries / tail_bytes   | 384 / 768 KiB | the agent's replay tail (its whole copy)                  |
 %%% | min_per_agent_entries       | 384     | the tail: a cap below it cannot admit a replay  |
-%%% | hold_ttl_ms                 | 10 min  | the hold's default life; the agent's trim age (15 min) is longer, so a report is never trimmed before the hold gave it up |
-%%% | agent_trim_age_ms           | 15 min  | the age the agent's copy of a report is specified to be kept to; at least 5 min over the hold's TTL (the gateway reads it only in a pin) |
+%%% | hold_ttl_ms                 | 10 min  | the hold's default life; the agent's resend age (15 min) is longer, so a report is not resent while the hold still has it |
+%%% | agent_trim_age_ms           | 15 min  | the age at which the agent resends a report nobody has acknowledged; at least 5 min over the hold's TTL (the gateway reads it only in a pin). The agent drops a copy at 7 days old, not at this age |
 %%% | replay_floor_ms             | 30 s    | the agent answers `busy' to a replay this soon after the last one it honoured; the gateway then waits this long |
 %%% | backoff_base_ms/max_ms      | 30 s / 10 min | the owed row's backoff, 30 s * 2^Rounds   |
 %%% | id_prefix                   | `gwg-'  | every signal's command id; the session reads a reply by it |
 %%% | reply_words                 | held, done, busy | the agent's three answers              |
-%%% | signal_actions              | hold, replay | the two fixed commands the gateway sends   |
+%%% | signal_actions              | hold, replay | the two parameterless commands; `ack' is the third (ack_action) |
 %%% | no_copy_failure_prefixes    | two texts | the ONLY FAILURE outputs that say "I keep no copy" (see below) |
+%%% | ack_action                  | ack     | the third command: these reports are settled      |
+%%% | ack_marker                  | `ack1'  | the `output' of a Guardian frame whose agent wants an ack |
+%%% | ack_ref_bytes               | 16      | a report's ref: the first bytes of SHA-256 of its payload |
+%%% | ack_max_refs                | 256     | the most refs in one `ack' command (4 KiB)        |
+%%% | ack_pending_max             | 16384   | the most refs waiting for a flush on a node (gateway only) |
 %%%
 %%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
 %%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
@@ -38,7 +43,8 @@
 -export([report_cap_bytes/0, frame_allowance_bytes/0, tail_entries/0, tail_bytes/0,
          hold_ttl_ms/0, agent_trim_age_ms/0, replay_floor_ms/0, min_per_agent_entries/0,
          backoff_base_ms/0, backoff_max_ms/0,
-         id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0]).
+         id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
+         ack_action/0, ack_marker/0, ack_ref_bytes/0, ack_max_refs/0, ack_pending_max/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -59,12 +65,10 @@ tail_bytes() -> 786432.
 -spec hold_ttl_ms() -> pos_integer().
 hold_ttl_ms() -> 600000.
 
-%% @doc The age the agent's copy of a report is specified to be kept to (15 minutes, in ms): the
-%% agent does not trim a report from its copy sooner. It must stay at least five minutes over
-%% hold_ttl_ms/0, so a report the gateway gives up on is still in the agent's copy when the agent
-%% is asked for it (pinned in yuzu_gw_guardian_constants_tests). No released agent has this copy;
-%% the agent's own constant is the PR 4 twin of this one, and the gateway reads this one nowhere
-%% but in that pin.
+%% @doc The age at which the agent resends a report of its copy that nobody has acknowledged
+%% (15 minutes, in ms). The copy is not discarded at this age: it is released by an `ack', by the
+%% copy's size and resend bounds, or at 7 days old. It must stay at least five minutes over hold_ttl_ms/0, so the agent does not
+%% resend a report the gateway still holds (pinned in yuzu_gw_guardian_constants_tests). The gateway reads this one nowhere but in that pin.
 -spec agent_trim_age_ms() -> pos_integer().
 agent_trim_age_ms() -> 900000.
 
@@ -104,3 +108,25 @@ signal_actions() -> {<<"hold">>, <<"replay">>}.
 -spec no_copy_failure_prefixes() -> [binary()].
 no_copy_failure_prefixes() ->
     [<<"unknown __guard__ action">>, <<"guardian engine not initialised">>].
+
+%% @doc The action of the acknowledgement command of the `__guard__' plugin.
+-spec ack_action() -> binary().
+ack_action() -> <<"ack">>.
+
+%% @doc The `output' an agent sets on a Guardian frame it keeps a copy of and wants
+%% acknowledged. Any other value, or none, is never acknowledged.
+-spec ack_marker() -> binary().
+ack_marker() -> <<"ack1">>.
+
+%% @doc The bytes of one report's ref: the first 16 of the SHA-256 of its payload.
+-spec ack_ref_bytes() -> 16.
+ack_ref_bytes() -> 16.
+
+%% @doc The most refs one `ack' command carries (so its payload is at most 4 KiB).
+-spec ack_max_refs() -> 256.
+ack_max_refs() -> 256.
+
+%% @doc The most refs waiting for a flush on this node; past it a new ref is dropped and
+%% counted (the agent keeps its copy; no report is lost, the server has settled it).
+-spec ack_pending_max() -> pos_integer().
+ack_pending_max() -> 16384.

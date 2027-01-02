@@ -73,6 +73,8 @@
     [yuzu, gw, guardian, replay_reserved],
     [yuzu, gw, guardian, replay_gate],
     [yuzu, gw, guardian, peerless],
+    [yuzu, gw, guardian, acks_sent],
+    [yuzu, gw, guardian, acks_dropped],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -473,6 +475,17 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
                            [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
                            N);
 
+%% The acknowledgements of the Guardian reports (yuzu_gw_guardian_signal), counted in
+%% refs: `acks_sent' are handed to the agent's stream relay (which may still drop a command
+%% under backpressure); `acks_dropped' were never said.
+handle_event([yuzu, gw, guardian, acks_sent], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_acks_sent_total, [], N);
+
+handle_event([yuzu, gw, guardian, acks_dropped], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_acks_dropped_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_ack_dropped_reasons())],
+                           N);
+
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
 
@@ -482,11 +495,8 @@ handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _
 handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
 
-%% An owed row the gateway deleted because it no longer belongs to a session: the agent had
-%% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
-%% row naming an older session (`stale_session'), or the session that owned an `owed' or `asked'
-%% row ended (`session_ended'). An agent build that keeps its own copy resends it on a new
-%% session (the agent half of this work), so nothing is owed any more.
+%% An owed row the gateway deleted: the agent had no session on this node for 600 s (120 s for a no_custody row) (`absent'),
+%% so nothing is left to ask. A new session of the agent keeps the row and is asked (#11101).
 handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
@@ -909,7 +919,8 @@ guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming, stale].
-guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
+guardian_owed_dropped_reasons() -> [absent].
+guardian_ack_dropped_reasons() -> [node_cap, no_session, not_streaming].
 guardian_replay_answers() -> [done, unclean, busy].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
@@ -1181,7 +1192,8 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_returned_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on and handed back to the agent, "
-                   "by reason: ttl (held too long), attempts (8 counted failures: "
+                   "by reason (a report marked ack1 gets queue_full, bytes_full and peer_full "
+                   "already at half of the cap): ttl (held too long), attempts (8 counted failures: "
                    "an answered error other than INVALID_ARGUMENT, UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
                    "while some upstream call was succeeding and either another agent's "
                    "forward was delivered after the entry's first failed try or no other "
@@ -1195,9 +1207,7 @@ metric_specs() ->
                    "(one agent's entries or its share of the bytes; one source address's share "
                    "of the hold), refusals at "
                    "admission that were never accepted. A returned report is sent again "
-                   "only by an agent build that keeps its own copy of its recent reports; "
-                   "no released build does yet, so until one does a returned report is "
-                   "gone from the agent"}]},
+                   "only by an agent that keeps its own copy of its recent reports"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},
@@ -1249,7 +1259,7 @@ metric_specs() ->
                    "not_streaming (the session was not yet or no longer streaming, or its owner "
                    "process is restarting), which the gateway sends again, no_session (this "
                    "node holds no live session for the agent), which it does not: the row is kept "
-                   "and deleted only after 120 seconds without a session, and stale (the signal "
+                   "and deleted only after 600 seconds without a session, and stale (the signal "
                    "reached a streaming session and its row no longer wanted exactly that signal: "
                    "the row had moved on and no longer names that hold or ask, that hold had "
                    "already been written by this session, or the row is in a state that wants no "
@@ -1263,6 +1273,19 @@ metric_specs() ->
                    "no copy (a failure for the row's current signal that does, an unknown action "
                    "or no guardian engine, is counted in no_custody_total instead)"}]},
         {counter, [
+            {name, yuzu_gw_guardian_acks_sent_total},
+            {labels, []},
+            {help, "Report refs of acknowledgements handed to an agent's stream (an "
+                   "agent that marks its Guardian frames ack1). The stream relay can still "
+                   "drop a command under backpressure; no report is lost by it, the "
+                   "server has settled the report"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_acks_dropped_total},
+            {labels, [reason]},
+            {help, "Report refs never acknowledged, by reason: node_cap (too many "
+                   "waiting on this node), no_session (no session for the agent here) and "
+                   "not_streaming (its session had no stream). No report is lost by it"}]},
+        {counter, [
             {name, yuzu_gw_guardian_holds_acked_total},
             {labels, []},
             {help, "Holds an agent answered with held (for the hold its row names): the "
@@ -1271,14 +1294,10 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_owed_dropped_total},
             {labels, [reason]},
-            {help, "Owed rows the gateway deleted because they no longer belong to a session, "
-                   "by reason: absent (no live session for the agent for 120 seconds, "
-                   "unbroken; an owed row, acknowledged or not, or a no_custody row) and "
-                   "stale_session (a signal, or a session entering streaming, found the row "
-                   "naming an older session of the agent) and session_ended (the session that "
-                   "owned an owed or asked row ended; a row with no session is left to the "
-                   "absent reaper). An agent build that keeps its own copy resends it on a "
-                   "new session"}]},
+            {help, "Owed rows the gateway deleted without the agent confirming its replay, "
+                   "by reason: absent (no live session for the agent on this node, unbroken: "
+                   "600 seconds for an owed row, acknowledged or not, 120 for a no_custody row). "
+                   "A new session of the agent keeps the row and is asked"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},
             {labels, []},
@@ -2168,6 +2187,9 @@ seed_metrics() ->
     [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_owed_dropped_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], 0),
+    prometheus_counter:inc(yuzu_gw_guardian_acks_sent_total, [], 0),
+    [prometheus_counter:inc(yuzu_gw_guardian_acks_dropped_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_ack_dropped_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_no_custody_total, [], 0),
     [prometheus_counter:inc(yuzu_gw_guardian_replay_answered_total, [atom_to_binary(A, utf8)], 0)
      || A <- guardian_replay_answers()],

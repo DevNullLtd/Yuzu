@@ -26,7 +26,7 @@
 #include "rbac_admin_hint.hpp"
 #include "rbac_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

@@ -30,7 +30,7 @@
 #include "plugin_config_store.hpp"
 #include "software_collection_settings_store.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

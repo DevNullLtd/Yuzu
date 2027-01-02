@@ -31,8 +31,9 @@ proof.
      created before the vendor answered either; changing this needs an owner decision, not a
      routine edit.
   7. registry version: the file states 6, unless a definition uses `when` or a `first_element`
-     extraction, which need 7. The number is part of the pack's digest, so raising it for nothing
-     ends every queued request of the pack.
+     extraction, which need 7, or a `job` block, a `job_started` rule or a `$job_ref` part, which
+     need 8. The number is part of the pack's digest, so raising it for nothing ends every queued
+     request of the pack.
 
 The self-test mutates synthetic in-memory inputs only, so each check is shown to fire and cannot
 rot; the live tests run the checks over the tree this file sits in.
@@ -231,18 +232,44 @@ def _covers(rule, status):
 
 LOWEST_REGISTRY_VERSION = 6
 CONDITIONS_REGISTRY_VERSION = 7
+JOBS_REGISTRY_VERSION = 8
+
+
+def _template_parts(d):
+    """Every template part of a definition's path, query values and header values."""
+    parts = list(d["path_segments"]) if isinstance(d.get("path_segments"), list) else []
+    for q in d["query"] if isinstance(d.get("query"), list) else []:
+        if isinstance(q, dict):
+            parts.append(q.get("value"))
+    for h in d["headers"] if isinstance(d.get("headers"), list) else []:
+        if isinstance(h, dict) and isinstance(h.get("value"), list):
+            parts.extend(h["value"])
+    return parts
+
+
+def _uses_jobs(d):
+    """A `job` block, a `job_started` rule or a `$job_ref` part."""
+    rules = d["rules"] if isinstance(d.get("rules"), list) else []
+    return ("job" in d
+            or any(isinstance(r, dict) and r.get("outcome") == "job_started" for r in rules)
+            or any(isinstance(p, dict) and "$job_ref" in p for p in _template_parts(d)))
 
 
 def check7(obj):
     """A stated registry version that is not the lowest one that has what the pack uses."""
     if not isinstance(obj, dict):
         return ["the pack is not an object"]
-    defs = obj.get("definitions")
-    parts = [p for d in (defs if isinstance(defs, list) else []) if isinstance(d, dict)
+    defs = [d for d in (obj.get("definitions") if isinstance(obj.get("definitions"), list) else [])
+            if isinstance(d, dict)]
+    parts = [p for d in defs
              for key in ("rules", "extraction") if isinstance(d.get(key), list)
              for p in d[key] if isinstance(p, dict)]
     uses = any("when" in p or p.get("source") == "first_element" for p in parts)
-    want = CONDITIONS_REGISTRY_VERSION if uses else LOWEST_REGISTRY_VERSION
+    want = LOWEST_REGISTRY_VERSION
+    if any(_uses_jobs(d) for d in defs):
+        want = JOBS_REGISTRY_VERSION
+    elif uses:
+        want = CONDITIONS_REGISTRY_VERSION
     got = obj.get("registry_version")
     return [] if got == want else [f"registry_version is {got!r}, not {want}: another number "
                                    "changes the pack's digest and ends its queued requests"]
@@ -427,6 +454,22 @@ class SelfTest(unittest.TestCase):
                 ('"rules": [', '"extraction": [{"name": "r", "source": "first_element"}], "rules": [')):
             self.assertIn(7, self.faults(GOOD.replace(old, new)), new)
             self.assertNotIn(7, self.faults(seven.replace(old, new)), new)
+        # A pack that uses nothing newer than 7 states 7 for nothing at 8.
+        self.assertIn(7, self.faults(GOOD.replace('"registry_version": 6', '"registry_version": 8')))
+
+    def test_check7_jobs_need_registry_version_8(self):
+        eight = GOOD.replace('"registry_version": 6', '"registry_version": 8')
+        seven = GOOD.replace('"registry_version": 6', '"registry_version": 7')
+        for old, new in (
+                ('"outcome": "rejected"', '"outcome": "job_started"'),
+                ('"guarantee": {"class": "none"}', '"guarantee": {"class": "none"}, "job": {}'),
+                ('["api", "table", "thing"]', '["api", {"$job_ref": true}, "thing"]'),
+                ('"rules": [', '"query": [{"name": "t", "value": {"$job_ref": true}}], "rules": ['),
+                ('"rules": [', '"headers": [{"name": "X-J", "value": [{"$job_ref": true}]}], '
+                               '"rules": [')):
+            self.assertIn(7, self.faults(GOOD.replace(old, new)), new)
+            self.assertIn(7, self.faults(seven.replace(old, new)), new)
+            self.assertNotIn(7, self.faults(eight.replace(old, new)), new)
 
     def test_a_check_that_cannot_run_is_missing_not_clean(self):
         self.assertEqual({1}, set(check_all("{")))

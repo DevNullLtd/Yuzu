@@ -15202,7 +15202,8 @@ One stored version, with the fields of a list entry and:
 | `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
 | `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
 
-`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}`, the request's wire key as `{$wire_key}` and the vendor's job reference in the poll of a job as `{$job_ref}`.
+The answer does not show a definition's query, body, rules or `job` block; the content route has them. The path is text
 the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
 is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
 `path` and `variables` are `null`. A version that states a registry version below the lowest
@@ -15340,7 +15341,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
-| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`), which is refused whatever the connection allows |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`) or a job poll (a read that holds a job reference), which is refused whatever the connection allows |
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
@@ -15502,7 +15503,8 @@ Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`,
 browser session. The call needs the attempt number the get shows, so a role that settles another
 submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read` to read it there. What the answers tell a
 holder of `OutboundRequest:Write` is stated under the cancel route above. **Sending again can deliver the request twice**: if the first attempt reached the
-vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
+vendor, the vendor may already have acted on it. If the vendor is running a job for the request, wait
+until the job ends: `send_again` can start a second job. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
 | Field | Required | Notes |

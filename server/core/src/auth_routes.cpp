@@ -50,6 +50,7 @@
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
 
 #include <yuzu/version.hpp> // kVersionString — the version on the landing page's slim bar
+#include <yuzu/server/auth.hpp>
 
 #include <ctime>
 
@@ -746,7 +747,7 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
     auth::Session synth;
     synth.username = api_token.principal_id; // "engine:<slug>"
     synth.display_name = api_token.principal_id;
-    synth.auth_source = "engine_token"; // sixth auth_source value, see auth.hpp
+    synth.auth_source = "engine_token"; // sixth auth_source value, see auth_types.hpp
     synth.token_scope_service = api_token.scope_service;
     synth.mcp_tier = api_token.mcp_tier;
     synth.api_token_id = api_token.token_id;
