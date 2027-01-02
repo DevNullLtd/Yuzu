@@ -200,7 +200,7 @@ struct PerfRing {
 // single-task event misses worker threads and any connection a remote peer completes, because the
 // kernel reports that from the receive path in another task (see SockStateTracker). With a PID,
 // other processes' records are read and dropped here. The tracepoint is not limited to the agent's
-// network namespace (ADR-0082, "Multi-tenant and container hosts"). Never grant capabilities, alter
+// network namespace (ADR-0083, "Multi-tenant and container hosts"). Never grant capabilities, alter
 // tracefs or export skaddr.
 class Perf {
     static constexpr std::size_t kRingBytes = 32768; // rounded up to one page when pages are larger

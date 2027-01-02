@@ -45,11 +45,11 @@ every thread and to remote peers are reported. A connection that began before
 the window, or that the process accepted, gives no event; the snapshot can still
 show it. With a `pid`, other processes' records are dropped in the agent. A lost
 record marks the answer `+incomplete`. The packaged Linux unit grants CAP_PERFMON
-to the whole agent, including all in-process plugins (ADR-0082).
+to the whole agent, including all in-process plugins (ADR-0083).
 
 The trace covers every network namespace on the kernel, so an agent on a container
 host also reports the connections of its containers. Do not grant `CAP_PERFMON` to
-an agent that shares a kernel with another tenant (ADR-0082, "Multi-tenant and
+an agent that shares a kernel with another tenant (ADR-0083, "Multi-tenant and
 container hosts").
 
 A Linux socket that several processes hold carries `+shared_socket` in its

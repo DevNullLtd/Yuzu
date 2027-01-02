@@ -101,7 +101,7 @@ NoNewPrivileges=true
 # maps, memory). Security review: docs/adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md.
 # CAP_PERFMON permits privileged perf monitoring whatever kernel.perf_event_paranoid says: system-wide
 # events, and samples of any process's registers and stack. Security review:
-# docs/adr/0082-cap-perfmon-on-the-packaged-linux-agent.md.
+# docs/adr/0083-cap-perfmon-on-the-packaged-linux-agent.md.
 # The ambient and bounding sets contain exactly these three. Every plugin runs in the
 # agent process, so every plugin can read ANY file and any process's memory on the host:
 # root-equivalent for reading, credentials held in memory included. CAP_DAC_READ_SEARCH grants no

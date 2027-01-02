@@ -1249,11 +1249,11 @@ def broker_problems(sources):
     if sorted(caps) != ["AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON",
                         "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON"]:
         out.append(f"the agent unit's capability lines are {caps}: exactly AmbientCapabilities and "
-                   "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON are allowed (ADR-3009 and ADR-0082)")
+                   "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_PERFMON are allowed (ADR-3009 and ADR-0083)")
     calls = [l for l in agent_code.splitlines() if re.match(r"\s*SystemCall\w*=", l)]
     if calls != ["SystemCallFilter=~ptrace process_vm_writev pidfd_getfd", "SystemCallErrorNumber=EPERM"]:
         out.append(f"the agent unit's SystemCall lines are {calls}: exactly SystemCallFilter=~ptrace "
-                   "process_vm_writev pidfd_getfd then SystemCallErrorNumber=EPERM are allowed (ADR-3009 and ADR-0082)")
+                   "process_vm_writev pidfd_getfd then SystemCallErrorNumber=EPERM are allowed (ADR-3009 and ADR-0083)")
     if not re.search(r"^NoNewPrivileges=true$", agent_code, re.M):
         out.append("the agent unit no longer has NoNewPrivileges=true")
     unit = parse_unit(agent).get("Unit", {})

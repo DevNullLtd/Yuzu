@@ -23,7 +23,7 @@ context-refs: ["deploy/systemd/yuzu-agent.service", "scripts/test/agent-unit-cap
 
 This is the security review record and the risk acceptance for the grant.
 
-> **Amended by [ADR-0082](0082-cap-perfmon-on-the-packaged-linux-agent.md) (2026-12-31).** The
+> **Amended by [ADR-0083](0083-cap-perfmon-on-the-packaged-linux-agent.md) (2026-12-31).** The
 > packaged unit holds a third capability, `CAP_PERFMON`, so its mask is `0000004000080004`. The text
 > below is the original record of the two-capability unit. Everything else in it stands.
 

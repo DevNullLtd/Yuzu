@@ -10,7 +10,7 @@ effective: On merge of PR #11169
 related: ["3009-cap-sys-ptrace-on-the-packaged-linux-agent", "3008-bounded-os-calls-in-agent-core"]
 ---
 
-# ADR-0082: Grant `CAP_PERFMON` to the packaged Linux agent
+# ADR-0083: Grant `CAP_PERFMON` to the packaged Linux agent
 
 This is the security review record and the risk acceptance for the grant.
 
