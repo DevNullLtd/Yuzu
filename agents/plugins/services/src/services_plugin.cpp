@@ -8,8 +8,13 @@
  *
  * Output is pipe-delimited via write_output():
  *   Windows: svc|name|display_name|status|startup_type
+ *            `list` with the `resolve` parameter also writes svc| rows for services the
+ *            enumeration leaves out
  *   Linux:   svc|name|status|description
+ *            `list` with the `resolve` parameter also writes svc| rows for installed units
+ *            list-units does not print, and alias|name|unit
  *   macOS:   svc|label|pid|status|startup_type
+ *   list / running result: OK/FULL on a clean, complete read; anything else is typed
  *   set_start_mode success: status|ok\nservice|<name>\nmode|<mode>
  *                           Linux also: state|<is-enabled state>, and note|<text> (with a typed
  *                           CONSTRAINED/PARTIAL result, services:start_mode_unchangeable) when the
@@ -24,6 +29,8 @@
  */
 
 #include <yuzu/plugin.hpp>
+
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -43,7 +50,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
+#include <win_sc_handle.hpp> // yuzu::win::ScHandle
+#include <win_str.hpp>       // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #pragma comment(lib, "advapi32.lib")
 #else
 #include <sys/wait.h>
@@ -53,7 +61,6 @@
 #include <unistd.h> // ::geteuid (the root-or-helper decision for set_start_mode)
 
 #include <chrono>
-#include <spdlog/spdlog.h>
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result-status seam, ADR-3002)
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess / probe_tool_path (K-7/CDX-07, ADR-3002 rung 2)
 #endif
@@ -115,23 +122,16 @@ ToolOutcome run_tool(std::vector<std::string> argv) {
 // output_truncated (a cut-short enumeration parses as "0 services" -- a
 // silent false-negative, sre-M1), but a log line alone never reaches the
 // operator: do_list must not report a degraded read as a clean success.
-// forward_runner_failure covers three of those four signals (spawn_error ->
-// UNAVAILABLE, deadline/cancelled/signaled -> CONSTRAINED); output_truncated
-// is a fourth degrade mode it doesn't classify (the child exited normally,
-// its captured output was just cut short by the byte cap), so it's handled
-// here as an explicit CONSTRAINED/PARTIAL fallback. Returns true iff a
-// status was set -- callers must not let a later call overwrite an earlier
+// list_read_failure (services_parsers.hpp) is the whole rule. Returns true iff
+// a status was set -- callers must not let a later call overwrite an earlier
 // degrade (matches network_actions_plugin.cpp's status_forwarded
 // discipline for its two-subprocess flush_dns macOS leg).
 bool forward_list_degrade(yuzu::CommandContext& ctx, const yuzu::agent::SubprocessResult& res) {
-    if (yuzu::agent::forward_runner_failure(ctx, res))
-        return true;
-    if (res.output_truncated) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "services:output_truncated");
-        return true;
-    }
-    return false;
+    const auto failure = yuzu::services::list_read_failure(res);
+    if (!failure)
+        return false;
+    ctx.set_result_status(failure->status, failure->completeness, failure->provenance);
+    return true;
 }
 #endif
 
@@ -188,10 +188,15 @@ struct ServiceInfo {
     std::string startup_type;
 };
 
-std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
+// `complete` is set only once the fill succeeded, so a failed enumeration is never
+// reported as "no services".
+std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complete) {
+    complete = false;
     std::vector<ServiceInfo> services;
 
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    // Owned, so an allocation failure below leaks no handle.
+    yuzu::win::ScHandle scm;
+    scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE));
     if (!scm)
         return services;
 
@@ -200,20 +205,20 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
     DWORD resume_handle = 0;
 
     // First call to get required buffer size
-    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
+    EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
                           running_only ? SERVICE_ACTIVE : SERVICE_STATE_ALL, nullptr, 0,
                           &bytes_needed, &service_count, &resume_handle, nullptr);
 
     std::vector<BYTE> buffer(bytes_needed);
     resume_handle = 0;
 
-    if (!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
+    if (!EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
                                running_only ? SERVICE_ACTIVE : SERVICE_STATE_ALL, buffer.data(),
                                static_cast<DWORD>(buffer.size()), &bytes_needed, &service_count,
                                &resume_handle, nullptr)) {
-        CloseServiceHandle(scm);
         return services;
     }
+    complete = true;
 
     auto* entries = reinterpret_cast<ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
     for (DWORD i = 0; i < service_count; ++i) {
@@ -223,18 +228,18 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
         si.status = service_state_str(entries[i].ServiceStatusProcess.dwCurrentState);
 
         // Query startup type
-        SC_HANDLE svc = OpenServiceW(scm, entries[i].lpServiceName, SERVICE_QUERY_CONFIG);
+        yuzu::win::ScHandle svc;
+        svc.reset(OpenServiceW(scm.get(), entries[i].lpServiceName, SERVICE_QUERY_CONFIG));
         if (svc) {
             DWORD config_bytes = 0;
-            QueryServiceConfigW(svc, nullptr, 0, &config_bytes);
+            QueryServiceConfigW(svc.get(), nullptr, 0, &config_bytes);
             std::vector<BYTE> config_buf(config_bytes);
             auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(config_buf.data());
-            if (QueryServiceConfigW(svc, config, config_bytes, &config_bytes)) {
+            if (QueryServiceConfigW(svc.get(), config, config_bytes, &config_bytes)) {
                 si.startup_type = startup_type_str(config->dwStartType);
             } else {
                 si.startup_type = "unknown";
             }
-            CloseServiceHandle(svc);
         } else {
             si.startup_type = "unknown";
         }
@@ -242,8 +247,59 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
         services.push_back(std::move(si));
     }
 
-    CloseServiceHandle(scm);
     return services;
+}
+
+static_assert(yuzu::services::kWinErrorServiceDoesNotExist == ERROR_SERVICE_DOES_NOT_EXIST);
+static_assert(yuzu::services::kWinServiceWin32 == SERVICE_WIN32);
+
+// One `svc|` row for each watched name of `resolve` that the enumeration left out and that is a
+// service all the same. False, with the result status set, when a name cannot be told.
+bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
+                         const std::vector<ServiceInfo>& listed) {
+    std::vector<std::string> listed_names;
+    for (const auto& s : listed)
+        listed_names.push_back(s.name);
+    const auto names = yuzu::services::windows_unlisted_names(resolve, listed_names);
+    if (names.empty())
+        return true;
+
+    yuzu::win::ScHandle scm;
+    scm.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    bool whole = static_cast<bool>(scm);
+    if (scm) {
+        for (const auto& name : names) {
+            yuzu::win::ScHandle svc;
+            const auto wide = to_wide(name); // freed after GetLastError, not before it
+            svc.reset(OpenServiceW(scm.get(), wide.c_str(), SERVICE_QUERY_STATUS));
+            const DWORD open_error = svc ? ERROR_SUCCESS : GetLastError();
+            SERVICE_STATUS_PROCESS status{};
+            DWORD needed = 0;
+            const bool status_read =
+                svc &&
+                QueryServiceStatusEx(svc.get(), SC_STATUS_PROCESS_INFO,
+                                     reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed);
+            const DWORD read_error = svc && !status_read ? GetLastError() : open_error;
+            switch (yuzu::services::windows_unlisted_verdict(open_error, status_read,
+                                                             status.dwServiceType)) {
+            case yuzu::services::WinUnlisted::listed:
+                ctx.write_output(yuzu::services::windows_service_row(
+                    name, name, service_state_str(status.dwCurrentState), "unknown"));
+                break;
+            case yuzu::services::WinUnlisted::unread:
+                whole = false;
+                spdlog::warn("services: watched service '{}' cannot be read (error {})", name,
+                             read_error);
+                break;
+            case yuzu::services::WinUnlisted::absent:
+                break;
+            }
+        }
+    }
+    if (!whole)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "services:service_unreadable");
+    return whole;
 }
 
 #elif defined(__linux__)
@@ -255,7 +311,8 @@ using ServiceInfo = yuzu::services::SystemdUnitEntry;
 // failed, or output truncated) and forward an honest non-success status
 // instead of reporting an empty/partial list as a clean success.
 std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
-                                                   yuzu::agent::SubprocessResult& out_res) {
+                                                   yuzu::agent::SubprocessResult& out_res,
+                                                   bool& whole) {
     // services/enumerate_services_linux#1 (docs/agent-spawn-sink-manifest.md)
     // Resolve the tool across the two absolute paths systemctl actually
     // lives at across distros (mirrors the installed sudoers grant, which
@@ -267,7 +324,8 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     std::vector<std::string> argv;
     if (!systemctl_path.empty()) {
         argv = {systemctl_path, "list-units", "--type=service",
-                running_only ? "--state=running" : "--all", "--no-pager", "--no-legend"};
+                running_only ? "--state=running" : "--all", "--no-pager", "--no-legend",
+                "--plain"};
     }
 
     // Bounded, fork-lock-covered, shell-free argv exec (ADR-3002 rung 2): no
@@ -276,7 +334,34 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     // (services_parsers.hpp), unit-testable independent of the runner.
     auto outcome = run_tool(std::move(argv));
     out_res = outcome.res;
-    return yuzu::services::parse_systemctl_list_units(outcome.output);
+    return yuzu::services::parse_systemctl_list_units(outcome.output, &whole);
+}
+
+// The second read of `list`, for the names its `resolve` parameter carries: one `svc|` row for each
+// installed unit asked about that `list-units` did not print, then one `alias|<name>|<unit>` row for
+// each other name systemd gives a unit asked about. True when nothing was asked or the
+// answer is whole; false, with the result status set, when it is not.
+bool write_alias_rows(yuzu::CommandContext& ctx, std::string_view resolve,
+                      const std::vector<ServiceInfo>& listed) {
+    const auto units = yuzu::services::systemd_resolve_units(resolve);
+    if (units.empty())
+        return true;
+    // services/write_alias_rows#1 (docs/agent-spawn-sink-manifest.md)
+    auto systemctl_path = yuzu::agent::probe_tool_path({"/usr/bin/systemctl", "/bin/systemctl"});
+    auto outcome = run_tool(yuzu::services::systemctl_show_names_argv(systemctl_path, units));
+    if (forward_list_degrade(ctx, outcome.res))
+        return false;
+    const auto show = yuzu::services::parse_systemctl_show_names(outcome.output, units);
+    if (!show) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "services:alias_read_incomplete");
+        return false;
+    }
+    for (const auto& s : yuzu::services::systemd_unlisted_units(show->installed, listed))
+        ctx.write_output(yuzu::services::systemd_service_row(s.name, s.status, s.description));
+    for (const auto& a : show->aliases)
+        ctx.write_output(yuzu::services::systemd_alias_row(a.name, a.unit));
+    return true;
 }
 
 #elif defined(__APPLE__)
@@ -301,7 +386,8 @@ struct ServiceInfo {
 // (CA-1, governance A0 round-4): a truncated/zero-line/garbled-header
 // capture must never be reported as a genuine "0 services" answer, so the
 // caller must check this the same way it already checks list_res/disabled_res.
-std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::size_t& total_seen,
+std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::string_view resolve,
+                                                  std::size_t& total_seen,
                                                   yuzu::agent::SubprocessResult& list_res,
                                                   yuzu::agent::SubprocessResult& disabled_res,
                                                   bool& malformed) {
@@ -326,7 +412,8 @@ std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::size_t
     auto list_outcome = run_tool(std::move(list_argv));
     list_res = list_outcome.res;
 
-    auto parsed = yuzu::services::parse_launchctl_list(list_outcome.output, running_only);
+    auto parsed = yuzu::services::parse_launchctl_list(
+        list_outcome.output, running_only, yuzu::services::kMaxServiceRows, resolve);
     total_seen = parsed.total_seen;
     malformed = parsed.malformed;
     services.reserve(parsed.services.size());
@@ -591,7 +678,10 @@ int do_set_start_mode_macos(yuzu::CommandContext& ctx, std::string_view name,
 // services_macos_launchd.hpp.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"list",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "runner argv 'systemctl list-units'", nullptr},
+     /* linux   = */
+     {YUZU_SUPPORT_SUPPORTED, 2,
+      "runner argv 'systemctl list-units', plus 'systemctl show --property=Id,Names' with resolve",
+      nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "runner argv 'launchctl list'", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "win32_service_api", nullptr}},
     {"running",
@@ -642,7 +732,7 @@ public:
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "list") {
-            return do_list(ctx, false);
+            return do_list(ctx, false, params.get("resolve"));
         }
         if (action == "running") {
             return do_list(ctx, true);
@@ -692,23 +782,44 @@ private:
 #endif
     }
 
-    int do_list(yuzu::CommandContext& ctx, bool running_only) {
+    // `resolve` carries the watched names: Linux asks systemd about each, Windows opens each one
+    // the enumeration left out, macOS lists a watched label outside the label allowlist.
+    int do_list(yuzu::CommandContext& ctx, bool running_only,
+                [[maybe_unused]] std::string_view resolve = {}) {
 #ifdef _WIN32
-        auto services = enumerate_services_win(running_only);
-        for (const auto& s : services) {
-            ctx.write_output(
-                std::format("svc|{}|{}|{}|{}", s.name, s.display_name, s.status, s.startup_type));
+        bool complete = false;
+        auto services = enumerate_services_win(running_only, complete);
+        if (!complete) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:enumeration_failed");
+            return 1;
         }
+        for (const auto& s : services) {
+            ctx.write_output(yuzu::services::windows_service_row(s.name, s.display_name, s.status,
+                                                                 s.startup_type));
+        }
+        if (!write_unlisted_rows(ctx, resolve, services))
+            return 1;
 #elif defined(__linux__)
         yuzu::agent::SubprocessResult list_res;
-        auto services = enumerate_services_linux(running_only, list_res);
+        bool whole = true;
+        auto services = enumerate_services_linux(running_only, list_res, whole);
         // A timed-out/spawn-failed/truncated systemctl run must not be
         // reported as a clean empty/partial success -- forward the honest
         // degrade status before writing whatever rows were parsed.
         bool degraded = forward_list_degrade(ctx, list_res);
-        for (const auto& s : services) {
-            ctx.write_output(std::format("svc|{}|{}|{}", s.name, s.status, s.description));
+        if (!degraded && !whole) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:malformed_unit_list");
+            degraded = true;
+            spdlog::warn("services: damaged row in the systemctl list-units output");
         }
+        for (const auto& s : services) {
+            ctx.write_output(
+                yuzu::services::systemd_service_row(s.name, s.status, s.description));
+        }
+        if (!degraded)
+            degraded = !write_alias_rows(ctx, resolve, services);
         if (degraded)
             return 1;
 #elif defined(__APPLE__)
@@ -716,7 +827,8 @@ private:
         bool malformed = false;
         yuzu::agent::SubprocessResult list_res, disabled_res;
         auto services =
-            enumerate_services_macos(running_only, total_seen, list_res, disabled_res, malformed);
+            enumerate_services_macos(running_only, resolve, total_seen, list_res, disabled_res,
+                                     malformed);
         // Same honest-degrade discipline as Linux above, across BOTH
         // launchctl calls (list + print-disabled) -- never let the second
         // check overwrite an earlier degrade (status_forwarded discipline).
@@ -730,26 +842,35 @@ private:
             ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                   "services:malformed_launchctl_capture");
             degraded = true;
+            spdlog::warn("services: damaged launchctl list output");
         }
         if (!degraded)
             degraded = forward_list_degrade(ctx, disabled_res);
         for (const auto& s : services) {
             ctx.write_output(
-                std::format("svc|{}|{}|{}|{}", s.label, s.pid, s.status, s.startup_type));
+                yuzu::services::launchd_service_row(s.label, s.pid, s.status, s.startup_type));
         }
         if (total_seen > yuzu::services::kMaxServiceRows) {
             // Honest truncation sentinel: more services qualified than the row
-            // cap kept, so the list above is incomplete. "__truncated__" in the
-            // label slot cannot collide with a real (allowlisted) launchd label,
-            // and total_seen rides in the status slot.
-            ctx.write_output(std::format("svc|__truncated__|-|{}|-", total_seen));
+            // cap kept, so the list above is incomplete. A job may be labelled
+            // "__truncated__": the cap row is told apart by its `-` startup column.
+            // total_seen rides in the status slot.
+            ctx.write_output(yuzu::services::launchd_service_row("__truncated__", "-",
+                                                                 std::to_string(total_seen), "-"));
         }
         if (degraded)
             return 1;
+        if (total_seen > yuzu::services::kMaxServiceRows) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:row_cap");
+            return 0;
+        }
 #else
         ctx.write_output("error|unsupported platform");
         return 1;
 #endif
+        // A clean, complete read is declared: a service is absent only from such a list.
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         return 0;
     }
 };

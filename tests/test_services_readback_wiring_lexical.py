@@ -25,6 +25,13 @@ removed first; tests/cpp_lex_helper.py) and that the plugin calls the body:
      false-green for 11 mutations (call moved after the branch, in an else, under `if (false)`,
      `return 1;`, an early `return 0;`, under getenv, in an uncalled lambda, in `while (0)`...).
 
+  5. `do_list` declares OK/FULL only after every read that is not the whole answer has left: the
+     failed Windows enumeration and the degraded `systemctl`/`launchctl` reads return 1, and the
+     macOS row cap returns with its own typed status. The Linux `systemctl show` read of unit
+     aliases (write_alias_rows) leaves the same way when it failed or its answer is not whole. The
+     agent reads a watched service as absent only from a list declared this way, and do_list itself
+     runs in no unit suite.
+
 The self-test mutates each pin (revert, hide in a block comment / string / `#if 0`) and requires
 a failure. Lexical only.
 """
@@ -279,10 +286,106 @@ def plugin_problems(plugin_src):
     return out
 
 
+_LIST_PINS = {
+    "a clean, complete list read is declared OK/FULL":
+        r'set_result_status\(\s*YUZU_RESULT_STATUS_OK,\s*YUZU_RESULT_COMPLETENESS_FULL,\s*""\s*\);\s*return 0;',
+    "a failed Windows enumeration returns 1 before any declaration":
+        r'"services:enumeration_failed"\);\s*return 1;\s*\}',
+    "a watched name the Windows enumeration left out is opened before the list is declared":
+        r'if \(!write_unlisted_rows\(ctx, resolve, services\)\)\s*return 1;',
+    "a watched name that cannot be told is typed":
+        r'"services:service_unreadable"\);\s*return whole;',
+    "a Windows open-by-name pass with no SCM handle is not whole":
+        r'bool whole = static_cast<bool>\(scm\);',
+    "the Windows verdict reads the open error and the status read":
+        r'windows_unlisted_verdict\(open_error, status_read,',
+    "a Windows service that cannot be told makes the read not whole":
+        r'case yuzu::services::WinUnlisted::unread:\s*whole = false;',
+    "the `resolve` parameter reaches do_list":
+        r'do_list\(ctx, false, params\.get\("resolve"\)\)',
+    "the Windows leg looks up the names of `resolve`":
+        r'windows_unlisted_names\(resolve, listed_names\)',
+    "the macOS leg is handed `resolve`":
+        r'enumerate_services_macos\(running_only, resolve,',
+    "the launchctl parser is handed `resolve`":
+        r'yuzu::services::kMaxServiceRows, resolve\)',
+    "the list-units parser reports a damaged line":
+        r'parse_systemctl_list_units\(outcome\.output, &whole\)',
+    "the parser's launchctl verdict is kept":
+        r'malformed = parsed\.malformed;',
+    "a damaged launchctl read is typed and marked degraded":
+        r'if \(!degraded && malformed\)\s*\{\s*ctx\.set_result_status\([^;]*"services:malformed_launchctl_capture"\);\s*degraded = true;',
+    "the macOS row cap is typed and returns before the clean declaration":
+        r'"services:row_cap"\);\s*return 0;\s*\}',
+    "a damaged list-units read is typed and marked degraded":
+        r'if \(!degraded && !whole\)\s*\{\s*ctx\.set_result_status\([^;]*"services:malformed_unit_list"\);\s*degraded = true;',
+    "a degraded alias read leaves before the clean declaration":
+        r'if \(!degraded\)\s*degraded = !write_alias_rows\(ctx, resolve, services\);\s*if \(degraded\)\s*return 1;',
+    "a failed alias read reports failure":
+        r'if \(forward_list_degrade\(ctx, outcome\.res\)\)\s*return false;',
+    "an alias answer that is not whole is typed and reports failure":
+        r'"services:alias_read_incomplete"\);\s*return false;\s*\}',
+}
+
+
+def list_result_problems(plugin_src):
+    live = lexh.live_text(plugin_src)
+    out = [f"do_list pin broken: {name}" for name, rx in _LIST_PINS.items() if not re.search(rx, live)]
+    if len(re.findall(r"if \(degraded\)\s*return 1;", live)) != 2:
+        out.append("do_list: a degraded systemctl or launchctl read does not return 1 on both legs")
+    return out
+
+
+def win_handle_problems(plugin_src):
+    """The scheduled Windows enumeration allocates while it holds SCM and service handles."""
+    code = lexh.code_only(plugin_src)
+    m = re.search(r"\benumerate_services_win\s*\([^)]*\)\s*\{", code)
+    if not m:
+        return ["enumerate_services_win not found"]
+    body = code[m.end():_match_brace(code, m.end() - 1)]
+    if "CloseServiceHandle" in body or len(re.findall(r"yuzu::win::ScHandle\b", body)) != 2:
+        return ["enumerate_services_win must own its SCM and service handles with yuzu::win::ScHandle"]
+    return []
+
+
 def main():
     src = SRC.read_text(encoding="utf-8")
     plug = PLUGIN.read_text(encoding="utf-8")
-    errs = problems(src) + plugin_problems(plug) + selftest(src)
+    errs = (problems(src) + plugin_problems(plug) + list_result_problems(plug) +
+            win_handle_problems(plug) + selftest(src))
+    for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
+                   '"services:enumeration_failed");\n            return 1;',
+                   '"services:row_cap");\n            return 0;',
+                   "if (!write_unlisted_rows(ctx, resolve, services))\n            return 1;",
+                   "degraded = !write_alias_rows(ctx, resolve, services);",
+                   '"services:malformed_unit_list");\n            degraded = true;',
+                   "if (forward_list_degrade(ctx, outcome.res))\n        return false;",
+                   '"services:alias_read_incomplete");\n        return false;',
+                   "if (degraded)\n            return 1;"):
+        mutated = plug.replace(anchor, "", 1)
+        if mutated == plug or not list_result_problems(mutated):
+            errs.append(f"selftest: deleting {anchor[:40]!r} was NOT detected (or is stale)")
+    for old, new in (
+            ("static_cast<bool>(scm)", "true"),
+            ("windows_unlisted_verdict(open_error,", "windows_unlisted_verdict(0,"),
+            ("whole = false;", ""),
+            ('do_list(ctx, false, params.get("resolve"))', "do_list(ctx, false)"),
+            ("windows_unlisted_names(resolve,", "windows_unlisted_names({},"),
+            ("enumerate_services_macos(running_only, resolve,",
+             "enumerate_services_macos(running_only, {},"),
+            ("kMaxServiceRows, resolve)", "kMaxServiceRows)"),
+            ("outcome.output, &whole)", "outcome.output)"),
+            ("malformed = parsed.malformed;", ""),
+            ('"services:malformed_launchctl_capture");\n            degraded = true;',
+             '"services:malformed_launchctl_capture");'),
+    ):
+        mutated = plug.replace(old, new, 1)
+        if mutated == plug or not list_result_problems(mutated):
+            errs.append(f"selftest: replacing {old[:40]!r} was NOT detected (or is stale)")
+    raw_close = plug.replace("    complete = true;\n",
+                             "    complete = true;\n    CloseServiceHandle(scm.get());\n", 1)
+    if raw_close == plug or not win_handle_problems(raw_close):
+        errs.append("selftest: a hand-closed handle in enumerate_services_win was NOT detected")
     hidden = plug.replace("return yuzu::services::set_start_mode_linux(", "return 0; // set_start_mode_linux(", 1)
     if hidden == plug or not plugin_problems(hidden):
         errs.append("selftest: the plugin no longer calling the seam body was NOT detected")
