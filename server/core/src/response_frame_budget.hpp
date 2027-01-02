@@ -57,18 +57,34 @@
 #include <unordered_map>
 #include <utility>
 
+#include "agent.pb.h"
+
 namespace yuzu::server {
 
-/// What a frame is, for the budget. Decided from the status and the two agent sentinels only.
+[[nodiscard]] inline bool lacks_frame_provenance(const ::yuzu::agent::v1::CommandResponse& resp) {
+    return !resp.response_frame_repaired() && resp.response_attempt_id().empty() &&
+           resp.response_frame_position() == 0 &&
+           resp.response_completeness() ==
+               ::yuzu::agent::v1::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
+}
+
+// Only the agent's own controls omit both action and frame metadata. Plugin output can
+// contain the same text, including when the agent could not generate an attempt UUID.
+[[nodiscard]] inline bool unnumbered_control_frame(const ::yuzu::agent::v1::CommandResponse& resp) {
+    return resp.action().empty() && lacks_frame_provenance(resp);
+}
+
 enum class ResponseFrameKind : std::uint8_t { kOutput, kTiming, kKeepalive, kTerminal };
 
-[[nodiscard]] constexpr ResponseFrameKind classify_response_frame(bool running,
-                                                                  std::string_view output) noexcept {
-    if (!running)
+[[nodiscard]] inline ResponseFrameKind
+classify_response_frame(const ::yuzu::agent::v1::CommandResponse& resp) {
+    if (resp.status() != ::yuzu::agent::v1::CommandResponse::RUNNING)
         return ResponseFrameKind::kTerminal;
-    if (output.starts_with("__timing__|"))
+    if (!unnumbered_control_frame(resp))
+        return ResponseFrameKind::kOutput;
+    if (resp.output().starts_with("__timing__|"))
         return ResponseFrameKind::kTiming;
-    if (output == "__keepalive__")
+    if (resp.output() == "__keepalive__")
         return ResponseFrameKind::kKeepalive;
     return ResponseFrameKind::kOutput;
 }

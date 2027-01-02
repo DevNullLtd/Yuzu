@@ -89,7 +89,7 @@ bool cell_satisfies(std::string_view cell, const std::string& op, const nlohmann
 // plain-row shape), and false when the header names the column, even over zero data rows.
 bool echo_schema_lacks_column(std::string_view output, const std::string& column) {
     for (const auto& line : split_lines(output)) {
-        if (!line.starts_with("__schema__"))
+        if (!line.starts_with("__schema__|"))
             continue;
         auto cells = split_cells(line);
         for (size_t i = 1; i < cells.size(); ++i)
@@ -106,8 +106,11 @@ bool echo_column_match(std::string_view output, const std::string& column, const
                       const nlohmann::json& matcher, const ValueSet& in_set) {
     auto lines = split_lines(output);
     int col_idx = -1;
+    bool saw_header = false;
     for (const auto& line : lines) {
-        if (line.starts_with("__schema__")) {
+        if (line.starts_with("__schema__|")) {
+            if (saw_header) return false; // a second header cannot rebind this answer
+            saw_header = true;
             // The schema line carries a leading `__schema__` marker cell;
             // data rows do NOT. So a column at schema cell `i` (i≥1) lands at
             // data-row index `i-1`.
@@ -119,7 +122,7 @@ bool echo_column_match(std::string_view output, const std::string& column, const
                 }
             continue;
         }
-        if (line.starts_with("__total__") || line.empty())
+        if (line.starts_with("__total__|") || line.empty())
             continue;
         if (col_idx < 0)
             continue; // no schema seen yet → can't resolve the column
@@ -310,19 +313,31 @@ std::optional<std::string> validate_matcher(std::string_view matcher_json) {
          {kDeclaredColumnsKey, kPluginKey, kRowDiscriminatorKey, kPartialWhenConstrainedKey})
         if (m.contains(key))
             return std::string("matcher.") + key + " is server-authored and cannot be supplied";
-    if (!m.contains("kind"))
+    if (!m.contains("kind")) {
+        if (m.contains("where") || m.contains("n"))
+            return "quantified matcher requires a kind";
         return column_shape_defect(m);
+    }
     const auto kind = m["kind"].get<std::string>();
     // A closed set: an unknown kind would be admitted and then match nobody at evaluation
     // (below), so a stale client still sending the pre-rename `tar_rows_ge` would get a 202 and
     // an empty set indistinguishable from "no device matched". Refuse it at admission instead.
+    if (is_quantified_matcher(m))
+        return validate_quantified_matcher(m);
+    if (m.contains("where"))
+        return "matcher.where requires any, none, all or count_where";
+    if (kind == "any_response" || kind == "echo_rows_ge") {
+        for (const auto& [key, val] : m.items())
+            if (key != "kind" && key != "n")
+                return "unexpected field for matcher.kind";
+    }
     if (kind == "any_response")
         return std::nullopt;
     // log_id_token is used here for its control-byte fold + length cap on caller input echoed
     // into the error body, not as a Guardian-id token (the SDK's safe_output_field folds only
     // backslash and CR/LF).
     if (kind != "echo_rows_ge")
-        return "matcher.kind must be \"any_response\" or \"echo_rows_ge\" (got \"" +
+        return "matcher.kind must be any_response, echo_rows_ge, any, none, all or count_where (got \"" +
                ::yuzu::log_id_token(kind) + "\")";
     const auto n = read_row_threshold(m);
     if (!n || *n < 1)
@@ -346,10 +361,21 @@ std::optional<std::string> validate_matcher_object(const nlohmann::json& matcher
     return validate_matcher(matcher.dump());
 }
 
+std::optional<std::string> validate_echo_matcher(const nlohmann::json& matcher) {
+    if (auto error = validate_matcher_object(matcher))
+        return error;
+    if (!matcher.contains("kind"))
+        return "an explicit Echo matcher requires a kind";
+    if (matcher.at("kind") == "echo_rows_ge" && read_row_threshold(matcher) != 1)
+        return "Echo echo_rows_ge supports n=1; use count_where for a counted row predicate";
+    return std::nullopt;
+}
+
 void bind_declared_columns(nlohmann::json& matcher, const std::string& result_schema_json,
                            const std::string& plugin) {
-    if (!matcher.is_object() || matcher.contains("kind") || !matcher.contains("column") ||
-        !matcher["column"].is_string())
+    const bool quantified = is_quantified_matcher(matcher);
+    if (!quantified && (!matcher.is_object() || matcher.contains("kind") ||
+                        !matcher.contains("column") || !matcher["column"].is_string()))
         return;
     // Same source as the dashboard's resolve_render_columns: only a definition that DECLARES a
     // result_schema (the plugin-default fallback is a display list, not the wire layout).
@@ -359,9 +385,11 @@ void bind_declared_columns(nlohmann::json& matcher, const std::string& result_sc
     const auto& cols = tmpl.columns;
     if (cols.empty())
         return;
-    const auto column = matcher["column"].get<std::string>();
-    if (std::find(cols.begin(), cols.end(), column) == cols.end())
-        return;
+    if (!quantified) {
+        const auto& column = matcher["column"].get_ref<const std::string&>();
+        if (std::find(cols.begin(), cols.end(), column) == cols.end())
+            return;
+    }
     matcher[kDeclaredColumnsKey] = cols;
     matcher[kPluginKey] = plugin;
     if (declares_row_discriminator(result_schema_json))
@@ -377,10 +405,16 @@ int echo_row_count(std::string_view output) {
     if (output.starts_with("error|"))
         return 0;
     // Prefer the authoritative trailer the plugin emits.
-    if (auto pos = output.rfind("__total__|"); pos != std::string_view::npos) {
-        auto tail = output.substr(pos + std::string_view("__total__|").size());
-        if (auto nl = tail.find('\n'); nl != std::string_view::npos)
-            tail = tail.substr(0, nl);
+    // Legacy echo_rows_ge accepts the full non-negative int range and LF framing.
+    // Only the last line can declare a total, never a marker within a data row.
+    auto trailer = output;
+    if (trailer.ends_with('\n'))
+        trailer.remove_suffix(1);
+    if (const auto nl = trailer.rfind('\n'); nl != std::string_view::npos)
+        trailer.remove_prefix(nl + 1);
+    constexpr std::string_view prefix = "__total__|";
+    if (trailer.starts_with(prefix)) {
+        const auto tail = trailer.substr(prefix.size());
         int n = 0;
         auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), n);
         if (ec == std::errc{} && ptr == tail.data() + tail.size() && n >= 0)
@@ -389,7 +423,7 @@ int echo_row_count(std::string_view output) {
     // Fallback: count data lines (exclude schema/total/blank).
     int n = 0;
     for (const auto& line : split_lines(output)) {
-        if (line.empty() || line.starts_with("__schema__") || line.starts_with("__total__"))
+        if (line.empty() || line.starts_with("__schema__|") || line.starts_with("__total__|"))
             continue;
         ++n;
     }
@@ -403,6 +437,8 @@ ParsedMatcher::ParsedMatcher(std::string_view matcher_json)
           nlohmann::json::parse(matcher_json, nullptr, false))) {
     // `value_set` is walked here, once. An entry that is not a string never matched: left out.
     const auto& m = *matcher_;
+    if (is_quantified_matcher(m) && !validate_quantified_matcher(m) && !column_shape_defect(m))
+        quantified_ = std::make_unique<const QuantifiedMatcher>(m);
     if (m.is_object() && m.contains("value_set") && m["value_set"].is_array())
         for (const auto& v : m["value_set"])
             if (v.is_string())
@@ -426,7 +462,38 @@ bool ParsedMatcher::constrained_answer_is_unresolved(int plugin_result_status) c
            flag_is_true(*matcher_, kPartialWhenConstrainedKey);
 }
 
+RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin_result_status,
+                                 AnswerSource source, FrameEvidence evidence) const {
+    if (status != kStatusSuccess)
+        return RowMatch::False;
+    if (quantified_)
+        return quantified_->evaluate(output, plugin_result_status == kPluginResultOk ||
+                                               (source == AnswerSource::CompleteInput && plugin_result_status == 0),
+                                     source, evidence);
+    if (is_quantified_matcher(*matcher_))
+        return RowMatch::MalformedValue;
+    // Old producers emitted unescaped data. A second schema or a trailer followed
+    // by more data cannot establish column identity or an authoritative count.
+    if (output.starts_with("__schema__|") && matcher_->is_object() &&
+        (matcher_->contains("column") || (matcher_->contains("kind") && matcher_->at("kind") == "echo_rows_ge"))) {
+        auto ambiguous = output.find("\n__schema__|");
+        if (const auto trailer = output.find("\n__total__|"); trailer != output.npos) {
+            const auto after = output.find('\n', trailer + 1);
+            if (after != output.npos && after + 1 < output.size())
+                ambiguous = std::min(ambiguous, trailer);
+        }
+        if (ambiguous != output.npos)
+            return legacy_matches(status, output) ? RowMatch::True
+                                                                       : RowMatch::MalformedValue;
+    }
+    return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;
+}
+
 bool ParsedMatcher::response_matches(int status, std::string_view output) const {
+    return evaluate(status, output) == RowMatch::True;
+}
+
+bool ParsedMatcher::legacy_matches(int status, std::string_view output) const {
     // A non-success response is never a hit, whatever the matcher says.
     if (status != kStatusSuccess)
         return false;

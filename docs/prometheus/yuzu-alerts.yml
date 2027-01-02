@@ -4888,14 +4888,12 @@ groups:
         labels:
           severity: info
         annotations:
-          summary: "An agent sent a response with an embedded NUL in an identity field"
+          summary: "Yuzu rejected a response with malformed identity or frame provenance"
           description: >-
-            ResponseStore rejected at least one response whose instruction_id/
-            execution_id/plugin/agent_id contained an embedded NUL byte
-            (#2691 UP-5) — the row was dropped, never stored truncated. This
-            is the guard working correctly, not store unhealth; investigate
-            the reporting agent if this recurs (a well-behaved agent never
-            triggers it).
+            ResponseStore rejected a response containing an embedded NUL in an
+            identity field, an invalid command-attempt UUID, or inconsistent
+            frame position, count, status or completeness. Check the reporting
+            agent and relay if this recurs.
 
       # Companion, informational (#561): per_agent_cap is the per-(command,
       # agent) row cap working as intended -- a flooding or legitimately very

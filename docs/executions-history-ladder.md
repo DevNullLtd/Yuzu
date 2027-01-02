@@ -201,7 +201,7 @@ Regression pin: `tests/unit/server/test_agent_service_impl.cpp` (9 cases /
 47 assertions) drives `process_gateway_response` end-to-end into a real
 `ResponseStore` and pins the no-erase rule (HF-1 fan-out across 4 agents
 with mixed terminal statuses), the RUNNING/terminal stamping branches,
-and the `__timing__|...` sentinel early-return. That intercept runs before the Forensics tier and the
+and the `__timing__|...` sentinel early-return for frames without attempt metadata. Numbered plugin output carrying this literal text follows normal storage. That intercept runs before the Forensics tier and the
 provenance label, so it relays only a 1 to 12 digit millisecond count to the shared stat bar
 (`is_timing_millis`); any other text after the sentinel is swallowed, neither published nor stored. The
 `test_workflow_routes.cpp:814` sibling case covers the response-store
@@ -275,10 +275,7 @@ execution must be added here and guard `notify_exec_tracker` the same way.**
 A `CommandResponse` with `status` ∈ {`SUCCESS`,`FAILURE`,`TIMEOUT`,`REJECTED`}
 and **empty output** does NOT create a new `responses` row. Both
 `Subscribe()` and `process_gateway_response()` call
-`ResponseStore::finalize_terminal_status(instr, agent, status, err, exec_id)`,
-which UPDATEs every existing RUNNING (status=0) row scoped to
-`(instruction_id, agent_id, execution_id)`. A terminal frame WITH output
-still inserts (rare; the data is the result). A terminal frame whose
+`ResponseStore::finalize_terminal_status`, scoped to instruction, device, execution and command attempt. A legacy terminal updates only legacy RUNNING rows. A numbered terminal records its expected frame count and SDK completeness on the same attempt’s rows. Conflicting terminal replays cannot establish Full. A legacy terminal frame with output still inserts (rare; the data is the result). A terminal frame whose
 finalize updates zero rows (no preceding RUNNING under that
 execution_id — typically a re-mapped command_id retry) falls through to
 insert.

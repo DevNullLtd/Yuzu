@@ -127,10 +127,9 @@ inline constexpr const char* kFacetDropBatchFailed = "batch_failed";
 /// server exports the series. Called once at startup from `ServerImpl`.
 void seed_response_facet_metrics(yuzu::MetricsRegistry& m);
 
-/// What `ResponseStore::store` did with a frame. A refusal of a TERMINAL frame by the per-pair cap
-/// is separate from a refusal of a non-terminal one: the first leaves the pair's terminal answer
-/// durable (the cap admits only while no terminal row exists), the second drops a frame whose
-/// output may carry membership.
+/// A cap-refused legacy terminal can rely on the existing terminal for its pair. A
+/// cap-refused attempt-stamped terminal returns Failed because the existing row might
+/// belong to another attempt; its evidence was not persisted.
 enum class StoreOutcome {
     Stored,         ///< the frame is persisted
     CappedTerminal, ///< a terminal frame the cap refused: the pair already holds a terminal row
@@ -138,7 +137,7 @@ enum class StoreOutcome {
     Failed          ///< not persisted (store closed, a NUL in an identity field, or the transaction)
 };
 
-/// True when nothing the frame carried is lost: it is stored, or it is a refused terminal frame.
+/// Durable for a persisted frame or a cap-refused legacy terminal whose pair already has a terminal.
 [[nodiscard]] constexpr bool store_outcome_durable(StoreOutcome o) noexcept {
     return o == StoreOutcome::Stored || o == StoreOutcome::CappedTerminal;
 }
@@ -174,6 +173,13 @@ struct StoredResponse {
     /// rows written before this column existed and for any response whose
     /// plugin never reported a typed status.
     int plugin_result_status{0};
+    /// The output ordinal survives terminal backfill. Only terminal evidence supplies a total.
+    std::string response_attempt_id;
+    uint64_t response_frame_position{0};
+    std::optional<uint64_t> response_frame_count;
+    int response_completeness{0};
+    /// The persisted output is readable, but altered bytes cannot witness a source row.
+    bool response_frame_repaired{false};
 };
 
 /// A facet value from the response_facets index.
@@ -187,6 +193,9 @@ struct FacetFilter {
     int col_idx{-1};   // column index (0-based, excl. Agent column)
     std::string value; // exact match
 };
+
+inline constexpr char kResponseIngestTruncation[] = "\n...[truncated by server ingest cap]";
+inline constexpr char kResponseRowsTruncation[] = "\n...[rows past per-agent cap dropped]";
 
 struct ResponseQuery {
     std::string agent_id;
@@ -207,7 +216,11 @@ struct ResponseQuery {
     /// tied timestamp, or a row reaped between two pages, never skips or repeats a row (an
     /// `offset` walk can do both). The other reads do not honour it.
     std::optional<std::pair<int64_t, int64_t>> continue_after;
-    /// `query_bounded` only: rank candidate rows by `id DESC` alone instead of `timestamp DESC,
+    /// An execution's frame read groups by agent, with insertion id ascending within a stream.
+    /// An empty agent with id zero starts the walk. Mutually exclusive with continue_after.
+    std::optional<std::pair<std::string, int64_t>> frames_after;
+
+    /// `query` and `query_bounded`: rank candidate rows by `id DESC` alone instead of `timestamp DESC,
     /// id DESC`. The live poll sets it because ids are the one order its reducer trusts (the
     /// stored timestamp is the server's receipt time in epoch seconds, and it can step backwards
     /// on a server clock step or across replicas), so the newest ROW (a separately inserted
@@ -389,7 +402,8 @@ public:
     /// Exact semantics: response_cap_rules.hpp.
     /// Returns the outcome (see `StoreOutcome`; `store_outcome_durable` is the one-bit view the
     /// ingest sites record as a lost answer). Callers that do not need it may ignore it.
-    StoreOutcome store(const StoredResponse& resp);
+    /// When supplied, output_repaired reports that the stored output needed a byte or size repair.
+    StoreOutcome store(const StoredResponse& resp, bool* output_repaired = nullptr);
 
     /// Tri-state outcome of `finalize_terminal_status` so callers can
     /// distinguish "we updated rows in place" from "no matching RUNNING
@@ -407,7 +421,9 @@ public:
     /// CommandResponse frame (SUCCESS / FAILURE / TIMEOUT / REJECTED)
     /// arrives carrying no output — the data already lives in the prior
     /// RUNNING row(s). Fail-hard (RETURNING, no `sqlite3_changes()`).
-    /// Scope is (instruction_id, agent_id, execution_id, status=0). The
+    /// Scope is (instruction_id, agent_id, execution_id, attempt). Legacy terminals only
+    /// backfill unstamped RUNNING rows. A modern terminal also checks finalized rows
+    /// of its own attempt on replay. The frame ordinal is never overwritten. The
     /// execution_id match preserves the PR-2 invariant that re-mapped
     /// command_ids (retry under a new execution row) don't fold a
     /// terminal frame back onto rows tagged with the old execution_id.
@@ -423,7 +439,10 @@ public:
                                             const std::string& agent_id, int terminal_status,
                                             const std::string& error_detail,
                                             const std::string& execution_id,
-                                            int plugin_result_status);
+                                            int plugin_result_status,
+                                            const std::string& response_attempt_id = {},
+                                            std::optional<uint64_t> response_frame_count = std::nullopt,
+                                            int response_completeness = 0);
 
     /// Shortens the lifetime of the rows stored for `instruction_id` from `agent_id` so they expire
     /// `keep` from now: one UPDATE of `ttl_expires_at` to the store's own clock (the source
@@ -477,8 +496,7 @@ public:
     ///      back to fetch the full columns (the first row is always kept, so a single row
     ///      larger than the cap still makes progress).
     /// Export order is `timestamp DESC, id DESC` (the id tiebreak makes the cut deterministic),
-    /// or `id DESC` alone when `q.order_by_id` is set. `query()` orders by timestamp alone, so
-    /// rows with equal timestamps can come back in a different order from the list routes.
+    /// or `id DESC` alone when `q.order_by_id` is set. `query()` uses the same ordering.
     /// With `q.with_decision_facts` (and a non-empty `q.agent_id`) the same statement also computes
     /// `BoundedResponses::facts` over all rows the WHERE admits, before the cut.
     /// `q.offset` is ignored. A

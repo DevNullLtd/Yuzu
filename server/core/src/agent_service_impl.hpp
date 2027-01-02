@@ -629,8 +629,9 @@ public:
     static std::string client_metadata_value(const grpc::ServerContext& context,
                                              std::string_view key);
 
-    void publish_output_rows(const std::string& agent_id, const std::string& plugin,
-                             const std::string& raw_output);
+    void reset_echo_header(const std::string& command_id);
+    void publish_output_rows(const std::string& command_id, const std::string& agent_id, const std::string& plugin,
+                             const std::string& raw_output) noexcept;
 
     // -- OTA Update RPCs -------------------------------------------------------
 
@@ -709,7 +710,10 @@ private:
     // mappings), closing the unbounded-growth risk the map's doc comment
     // used to flag here (sec-M1 / perf-S1).
     std::atomic<size_t> output_row_count_{0};
-    std::vector<std::string> echo_dynamic_columns_; // Echo SQL dynamic schema cache
+    void select_echo_command_locked(const std::string& command_id);
+    std::mutex echo_output_mu_;
+    std::string echo_schema_command_;
+    std::vector<std::string> echo_dynamic_columns_;
     bool require_client_identity_{false};
     bool gateway_mode_{false};
     // #1128: operator-declared multi-egress NAT/proxy ranges (see Config). Empty

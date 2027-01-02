@@ -1,0 +1,94 @@
+# K2 (UP-3) on packet 1.6 @ f6db4b2f15: adjudicated REJECT (inapplicable), with two conditions
+
+I enlisted the adjudicator through workflow-orchestrator. It is `enterprise-architect`, which appears in none of the earlier K2 material (`grep -ril enterprise-architect /private/tmp/gov-p16 .cache/reviews/` finds nothing). It is not the author, did not raise K2, and has not argued it before. No earlier advocate was reused, and nobody signed as the owner.
+
+The verdict is **REJECT as inapplicable**. This is not a downgrade, not E6, and not an acceptance of the risk: the band stays HIGH and provenance stays `introduced`. Two conditions apply before it stops gating (below).
+
+## Signed adjudication (condensed; checked against the code)
+
+**Adjudicator:** `enterprise-architect`, a governance agent spawned by workflow-orchestrator. Its independence is asserted, not enforced (governance skill ~1633-1640).
+
+**TRIGGER:** a server built before this packet (93bc3c4e5b or older) has write access to the database. That database holds a pending result set whose matcher kind is `any`, `none`, `all` or `count_where`, and the older server's 2-second tick claims the row first. This can only happen through:
+- a rollback;
+- a rolling or overlapping upgrade;
+- a stray older replica.
+
+No trigger exists in a deployment where every server writer runs this build.
+
+**IMPACT:**
+- **I3, base HIGH.** The older matcher excludes any kind it does not know. The older member read counts that as neither a member nor a failure, so the set is stored as materialised, empty, with `agents_failed=0`.
+- **Wider than the original claim.** `any` and `count_where` sets are emptied too, not only NONE/ALL. Under `NOT from_result_set:` an empty set becomes the caller's whole visible fleet.
+- **COMP-3 stays merged** as the evidence-integrity view of the same event.
+- **No I1 or I2.**
+
+**EXPOSURE:**
+- **None of E1, E2, E0 or E3 applies.** No request, actor or timer reaches it in a single-build deployment.
+- **E4 and E5 are the nearest values, and both are out of contract.** Neither lowers the band.
+- **E6 is declined.** The contract is procedural, so the wrong outcome is not proven impossible.
+- **E7 is declined.** This is production code reading production data.
+- **EXPOSURE is resolved as "out-of-contract only"**, not left `unresolved`. Releasing that sentinel is itself a guarded step, and it rests on this signature.
+
+**EPISTEMIC STATUS:** `likely`. The adjudicator read the old and new matcher, the old and new member read, the claim, the tick and the migration runner. It did not rerun the earlier reviewers' probes; their results are consistent with the code it read.
+
+**PROVENANCE:** `introduced` for this instance, because the four new kinds are new stored values an older binary misreads. Every enabling mechanism is older:
+- the unknown-kind exclusion in the matcher;
+- the unfenced claim `WHERE id = $4 AND status = 'pending'` at `result_set_store.cpp:1080`;
+- the migration runner's warn-only response to a database ahead of the binary (#3894, an owner decision).
+
+**Correction to the earlier record:** the packet does add a migration (ResponseStore v5). An older binary booting against this database therefore logs a warning, but still boots. An older replica that is already running logs nothing.
+
+**CLAUSE 8 SCOPE:** the clause is the release-wide deployment contract and defines the supported population for all server storage. It is not specific to Forensics rows, and it is not a waiver for unrelated storage.
+- **Why release-wide:** the contract paragraph (origin/dev `upgrading.md:3153`) speaks of "this release" and "every server writer and serving replica". Line 10 says it governs the whole page, about forty unrelated entries cite it, and the "database ahead of it (every Postgres store)" section (line 9108) applies it to every store. The Forensics row is also routed on `response_store.*` and `result_set_members.hpp`, which this packet edits.
+- **What "not an acceptance of any residual" forbids:**
+  - treating the contract as a risk acceptance;
+  - treating it as an E6 proof;
+  - any doc that describes mixed builds or rollback as supported.
+- **What it does not forbid:** using the contract to define the population over which reachability is judged. The paragraph does that itself ("outside the supported population").
+
+**REACHABILITY:**
+
+| Case | Wrong outcome reachable in contract? | Class |
+|---|---|---|
+| Fresh rollout | No | — |
+| Same-build cluster | No (and running more than one replica is unsupported today, `server-admin.md:1056`) | — |
+| Same-build restart | No | — |
+| Recovery: roll forward, or restore this build's own backup into a fresh deployment | No | — |
+| Rollback to an earlier server build | Yes | (2) and (3) |
+| Overlapping upgrade or stray older replica | Yes | (3) |
+| Older agents on the new server | No; K1 does not reopen (Echo completeness needs explicit OK on every frame) | — |
+| Direct SQL repair | Possible, but the hand-written-kind exclusion predates this packet | (2) |
+| Pre-release builds of this packet (5dc44af360, d4a71bb2f0) | Count as earlier binaries under line 3153 | (2) |
+| Background jobs, migrations, lease takeover, gateway or agent writers | No; `result_set_store.cpp` is the only writer | — |
+
+Classes: (1) in-contract example; (2) procedural residue, forbidden but not enforced; (3) unsupported mixed server writers. No class (1) example was found.
+
+**DERIVED BAND / GATE:** if the finding applies to this change, the earlier HIGH/BLOCKING derivation is correct. Classes (2) and (3) keep the band, because E4 and E5 don't lower it and E6 is unavailable. The finding stops gating only through Gate 7's `rejected` (inapplicable) disposition, which needs an adjudicator who is not the author, raiser or arguer (skill ~1241-1249, ~1595-1625). The grounds:
+- this build gives the correct result on every in-contract path;
+- only a different, excluded binary produces the wrong outcome;
+- the same class was handled the same way on the same store (origin/dev `upgrading.md:1271`, and lines 1083 and 2159).
+
+**VERDICT: REJECT (inapplicable), on two conditions:**
+1. **Ledger row:** `disposition: rejected`, with `adjudicated_by` and `adjudication_rationale`, band left at HIGH and provenance left `introduced`.
+2. **Doc fix, which gates on its own under clause 8:** two sentences in the packet's note (`f6db4b2f15:docs/user-manual/upgrading.md:20`) break the clause's form.
+   - "Deploy all server writers together before accepting quantified sets" reads as a rolling-upgrade step.
+   - "The hard cutover forbids rollback against a database containing these sets" implies rollback is fine when no such sets exist.
+
+   Reword them to match line 1271: mixed builds and rollback are outside the contract; if it happens anyway, an earlier server stores any `any`/`none`/`all`/`count_where` set as empty and complete with `agents_failed` 0. Name all four kinds prominently. Gate 8 then reruns docs-writer and security-guardian on that edit.
+
+**Not required, and recommended against:** the "pending status older servers won't select" change. Its only purpose is to steer excluded binaries, which makes it the new mixed-version compatibility you asked not to add. It is also new persistent state, and it would need an owner ruling that changes the contract.
+
+**Still open after this ruling, but not part of it:**
+- the class-level hazard: an unenforced contract and a warn-only boot check. It stays unaccepted and should be linked to the #3894 record or filed as an issue, so this rejection isn't read as an acceptance;
+- executing and recording the REST and MCP route cases, which no one has run yet.
+
+**DISSENT / WEAKEST POINT:**
+- **No rule says it outright.** No document states that out-of-contract hazards introduced by a later packet are non-gating; the ruling infers it from clause 8, #3894 and the merged precedents.
+- **Unmapped exposure.** The skill has no exposure value for "deployment the contract forbids", and an unmapped value is supposed to gate.
+- **Sharper than its precedents.** An empty set under `NOT` becomes the whole fleet, the only signal is a log line, and rollback is a common reflex after a bad deploy.
+
+If your 2026-10-24 decision was meant to make each packet fence its own out-of-contract hazard in code, this ruling is wrong and K2 blocks at HIGH. The question only you can answer: *"Is an earlier binary misreading data that a later packet introduced outside the supported population, like the Forensics-tier case in the contract paragraph, or must each packet fence it?"*
+
+## My checks and caveats
+- **Citations hold.** I checked `result_set_store.cpp:1077-1080` (the claim), the old matcher's unknown-kind exclusion at 93bc3c4e5b, `server-admin.md:1056` (multiple replicas not supported), and origin/dev `upgrading.md` lines 1271, 2159 and 9108. All read as the adjudicator cites them.
+- **Independence is asserted, not proven.** This session made no commits. Every commit in 93bc3c4e5b..f6db4b2f15 is under your git name, and you are the owner. The adjudicator is a subagent of this session, not of the session that wrote the packet. If you count every Claude session working on your behalf as one authoring actor, this signature does not count under the skill's rule. A non-author maintainer, such as @fjarvis, or an adjudicator launched separately would then need to sign. You can't sign this rejection yourself, as the commit author.
+- **What was not done:** nothing was written, edited, fetched or pushed, and no ledger row was recorded. `.cache/reviews/packet16-k2-adjudication-f6db4b2f15.txt` is still empty.

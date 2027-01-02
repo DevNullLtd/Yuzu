@@ -1,4 +1,5 @@
 #include "dashboard_routes.hpp"
+#include <yuzu/server/auth.hpp>
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the class behind the denied arm status (#7114)
@@ -38,6 +39,7 @@
 #include "response_templates_engine.hpp"
 #include "visualization_engine.hpp"
 #include "result_parsing.hpp"
+#include "response_query_model.hpp"
 #include "result_set_matcher.hpp" // result_schema_has_row_discriminator
 #include "tag_store.hpp"
 #include "web_utils.hpp"
@@ -2004,6 +2006,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  detail += cid_token;
                  audit_or_flag(req, res, "command.dispatch", "success", "command", command_id,
                                detail);
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
 
                  res.set_content(html, "text/html; charset=utf-8");
              });
@@ -2101,6 +2104,19 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                      return;
                  }
 
+                 // Preserve evidence of an attempted send even if the process exits
+                 // before returning its receipt. Never log the SQL or its parameters.
+                 if (!audit_attempted(req, res, "echo.sql", "command", "", "Echo SQL",
+                                      "<span id=\"result-context\" hx-swap-oob=\"true\""
+                                      " class=\"result-context is-error\" data-reason=\"audit_unavailable\">"
+                                      "Could not save the audit record. No query was sent.</span>"))
+                     return;
+                 if (!perm_fn_(req, res, "Execution", "Execute")) {
+                     audit_or_flag(req, res, "echo.sql", "failure", "command", "",
+                                   "reason=permission_revoked");
+                     return;
+                 }
+
                  std::unordered_map<std::string, std::string> params;
                  params["sql"] = sql;
                  // CDX-R7-02: same confinement as /api/dashboard/execute — narrow
@@ -2126,6 +2142,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  }
 
                  if (sent == 0) {
+                     audit_or_flag(req, res, "echo.sql", "failure", "command", command_id,
+                                   "reason=no_agents_reached");
                      res.set_content("<span id=\"result-context\" hx-swap-oob=\"true\""
                                      " class=\"result-context is-error\">"
                                      "No agents connected.</span>",
@@ -2135,19 +2153,12 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 
                  // Success: return OOB swaps for the results area
                  std::string html;
-                 html += "<thead id=\"results-thead\" hx-swap-oob=\"innerHTML\">"
-                         "<tr><th class=\"col-agent\">Agent</th>"
-                         "<th>Waiting for schema...</th></tr></thead>";
-                 html += "<tbody id=\"results-tbody\" hx-swap-oob=\"innerHTML\">"
-                         "<tr id=\"empty-row\"><td colspan=\"99\" class=\"empty-state\">"
-                         "Waiting for results...</td></tr></tbody>";
-                 html += "<span id=\"status-badge\" class=\"badge-running\""
-                         " hx-swap-oob=\"outerHTML\">RUNNING</span>";
+                 // Dispatch already reset the live table via SSE. A late POST reply must
+                 // preserve output and coverage that arrived while this request was pending.
                  html += "<span id=\"result-context\" hx-swap-oob=\"true\""
                          " class=\"result-context\">Echo SQL &rarr; " +
                          std::to_string(sent) + " agent" +
                          (sent != 1 ? "s" : "") + "</span>";
-                 html += "<strong id=\"row-count\" hx-swap-oob=\"true\">0</strong>";
                  html += "<nav id=\"result-pagination\" hx-swap-oob=\"true\"></nav>";
                  html += "<div id=\"result-summary\" hx-swap-oob=\"true\"></div>";
 
@@ -2158,6 +2169,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 
                  audit_or_flag(req, res, "echo.sql", "success", "command", command_id,
                                "Echo SQL -> " + std::to_string(sent) + " agent(s)");
+                 res.set_header("X-Yuzu-Coverage-Key", auth::AuthManager::sha256_hex(command_id));
 
                  res.set_content(html, "text/html; charset=utf-8");
              });
@@ -3621,6 +3633,9 @@ std::string DashboardRoutes::render_results(
 
     // OOB: summary with group-creation affordance
     html += "<div id=\"result-summary\" hx-swap-oob=\"true\">";
+    // Inspect only returned rows inside the operator's scope, including terminal-only rows.
+    if (std::ranges::any_of(responses, echo_row_is_partial))
+        html += "<span class=\"result-degrade-banner\">The stored Echo results include partial data.</span>";
     if (store_degraded) {
         html += "<span class=\"result-degrade-banner\">store degraded — count unavailable</span>";
     } else if (total_lines > 0) {

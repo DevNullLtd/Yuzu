@@ -315,6 +315,29 @@ TEST_CASE("GatewayBatchTally: an agent's frames past its frame budget are droppe
     CHECK(out.resolutions[0].agent_id == "mate");
 }
 
+TEST_CASE("GatewayBatchTally: plugin sentinels consume only the output budget",
+          "[gateway_forward_batch][frame_budget][response_provenance]") {
+    FrameCapLimits cap;
+    cap.output_frames = 2;
+    cap.timing_frames = 1;
+    GatewayBatchTally tally("c1", {"device"}, cap);
+    using Action = GatewayBatchTally::Action;
+    auto heartbeat = frame("device", "c1", apb::CommandResponse::RUNNING, "__keepalive__");
+    auto timing = frame("device", "c1", apb::CommandResponse::RUNNING, "__timing__|exec=12");
+    REQUIRE(tally.on_frame(heartbeat).action == Action::kApply);
+    REQUIRE(tally.on_frame(timing).action == Action::kApply);
+
+    // A numbered output and an unnumbered plugin answer can both contain these exact bytes.
+    heartbeat.mutable_response()->set_response_attempt_id("12345678-1234-4123-8123-123456789000");
+    heartbeat.mutable_response()->set_response_frame_position(1);
+    timing.mutable_response()->set_action("query");
+    CHECK(tally.on_frame(heartbeat).action == Action::kApply);
+    CHECK(tally.on_frame(timing).action == Action::kApply);
+    const auto over = tally.on_frame(heartbeat);
+    CHECK(over.action == Action::kDropCapped);
+    CHECK(over.cap == FrameCapVerdict::kDropOutput);
+}
+
 // ── Executor against an in-process fake gateway ──────────────────────────────────────────────
 
 namespace {

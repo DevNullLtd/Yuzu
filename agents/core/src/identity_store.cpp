@@ -22,6 +22,8 @@ struct SqliteStmtDeleter {
 using SqliteDb = std::unique_ptr<sqlite3, SqliteDbDeleter>;
 using SqliteStmt = std::unique_ptr<sqlite3_stmt, SqliteStmtDeleter>;
 
+} // namespace
+
 std::string generate_uuid_v4() {
     uint8_t bytes[16];
     crypto_random_bytes(bytes, sizeof(bytes));
@@ -47,8 +49,6 @@ std::string generate_uuid_v4() {
                        byte(hi, 6), byte(hi, 7), byte(lo, 0), byte(lo, 1), byte(lo, 2), byte(lo, 3),
                        byte(lo, 4), byte(lo, 5), byte(lo, 6), byte(lo, 7));
 }
-
-} // namespace
 
 auto default_data_dir() -> std::filesystem::path {
 #ifdef _WIN32

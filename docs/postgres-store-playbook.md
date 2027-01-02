@@ -603,6 +603,15 @@ rolls back and the server refuses to start; retry when writers are quiescent, or
 hand with `CREATE INDEX CONCURRENTLY` (`IF NOT EXISTS` makes the re-boot safe). It ends with the
 contract. ADR-0039's "Update (2026-11-02) — migration v4" section records the index.
 
+ResponseStore v6 also creates a plain transactional index, `idx_resp_attempt_terminal_marker`, over
+`(instruction_id, agent_id, execution_id, response_attempt_id)` for numbered terminal-marker rows.
+The checked position, count and declaration columns and this unique index install together. The
+deployment contract starts with an empty response store. On a populated table the constraint
+validation and index build hold writes until the migration transaction commits. ResponseStore v7
+adds the per-frame repair indicator and conservatively marks previously stamped Partial data rows
+before the updated readers can use them.
+
+
 A sixth entry: `SoftwareInventoryStore` v10 (`installed_software_instance_idx`, a partial
 unique index on `(agent_id, instance_key) WHERE instance_key <> ''`, and
 `installed_software_purl_idx`, a partial btree on `(purl) WHERE purl <> ''`) builds two plain

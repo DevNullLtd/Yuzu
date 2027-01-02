@@ -260,6 +260,24 @@ message CommandResponse {
     PLUGIN_RESULT_CONSTRAINED       = 4;
   }
   PluginResultStatus plugin_result_status = 10;
+
+  // A fresh UUID per actual plugin execution. Replaying an intact terminal keeps the UUID.
+  // A size-limited diagnostic replay that replaces the original payload carries no attempt.
+  string response_attempt_id = 11;
+  // Output frames are numbered from one. The terminal repeats the number of output
+  // frames produced (zero for empty output). Side-channel frames are excluded.
+  uint64 response_frame_position = 12;
+  enum ResponseCompleteness {
+    RESPONSE_COMPLETENESS_UNKNOWN = 0;
+    RESPONSE_COMPLETENESS_FULL = 1;
+    RESPONSE_COMPLETENESS_PARTIAL = 2;
+  }
+  // Terminal-only SDK declaration. A consumer must also verify the persisted frames.
+  ResponseCompleteness response_completeness = 13;
+  // The host repaired or shortened plugin output in this RUNNING frame. Keep its
+  // displayed text, but do not use the changed bytes as evidence for row matching.
+  bool response_frame_repaired = 14;
+
 }
 
 // ── Inventory ─────────────────────────────────────────────────────────────────

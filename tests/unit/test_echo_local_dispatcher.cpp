@@ -1846,6 +1846,56 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     const auto ok = d.run(desc, "sql", live);
     CHECK(ok.rc == 0);
     CHECK(row_with_prefix(rows_of(ok.captured), "__total__|0").has_value()); // empty, not an error
+    CHECK(ok.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(ok.result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
+
+    // Both replies end in the same total, but only one query reached SQLITE_DONE.
+    (void)raw_sql(dir_guard.path / "echo.db",
+                  "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 101) "
+                  "INSERT INTO echo_config(key,value) SELECT 'test-row-' || n, 'a' FROM nums");
+    const YuzuParam bad_alias[] = {{"sql", "SELECT 1 AS \"a|b\""}};
+    const auto rejected = d.run(desc, "sql", bad_alias);
+    REQUIRE(rejected.rc == 1);
+    REQUIRE(rows_of(rejected.captured) == std::vector<std::string>{"error|SQL projection cannot be represented in Echo row output"});
+    for (const char* cell : {"CAST(X'610062' AS TEXT)", "'a|b'",
+                             "CAST(X'610a62' AS TEXT)", "CAST(X'0d5f5f736368656d615f5f' AS TEXT)", "'__schema__x'", "'__total__'", "'error'"}) {
+        const auto sql = std::format("SELECT 'neighbor' AS name, 1 AS n UNION ALL SELECT {}, 2", cell);
+        const YuzuParam params[] = {{"sql", sql.c_str()}};
+        const auto reply = d.run(desc, "sql", params);
+        REQUIRE(reply.rc == 0);
+        REQUIRE(rows_of(reply.captured) == std::vector<std::string>{"__schema__|name|n", "neighbor|1", "__total__|2"});
+        CHECK(reply.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(reply.result_provenance == "echo:sql_row_unrepresentable");
+    }
+
+    const YuzuParam trailing_cr[] = {{"sql", "SELECT 'neighbor' AS name UNION ALL SELECT CAST(X'610d' AS TEXT)"}};
+    const auto partial = d.run(desc, "sql", trailing_cr);
+    REQUIRE(partial.rc == 0);
+    CHECK(rows_of(partial.captured) == std::vector<std::string>{"__schema__|name", "neighbor", "__total__|2"});
+    CHECK(partial.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+
+    // LocalDispatcher invokes the real plugin and host output callback. The repaired
+    // bytes remain readable, but the host must override the plugin's Full declaration.
+    const YuzuParam invalid_utf8[] = {{"sql", "SELECT CAST(X'ff61' AS TEXT) AS name"}};
+    const auto repaired = d.run(desc, "sql", invalid_utf8);
+    REQUIRE(repaired.rc == 0);
+    CHECK(row_with_prefix(rows_of(repaired.captured), "?a").has_value());
+    CHECK(repaired.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(repaired.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(repaired.result_provenance == "host:output_repaired");
+
+    for (const int limit : {10000, 10001}) {
+        const auto sql = std::format("SELECT a.value FROM echo_config a, echo_config b "
+                                     "WHERE a.key LIKE 'test-row-%' AND b.key LIKE 'test-row-%' LIMIT {}", limit);
+        const YuzuParam params[] = {{"sql", sql.c_str()}};
+        const auto reply = d.run(desc, "sql", params);
+        REQUIRE(reply.rc == 0);
+        CHECK(row_with_prefix(rows_of(reply.captured), "__total__|") == "__total__|10000");
+        CHECK(reply.result_status == (limit == 10000 ? YUZU_RESULT_STATUS_OK : YUZU_RESULT_STATUS_CONSTRAINED));
+        CHECK(reply.result_completeness == (limit == 10000 ? YUZU_RESULT_COMPLETENESS_FULL : YUZU_RESULT_COMPLETENESS_PARTIAL));
+        CHECK(reply.result_provenance == (limit == 10000 ? "" : "echo:sql_row_limit"));
+    }
 }
 
 // #7290: the v10 roll-up migration failed. The plugin must LOAD (init succeeds), answer `status`

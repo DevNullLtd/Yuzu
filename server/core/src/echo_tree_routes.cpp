@@ -398,9 +398,7 @@ PollResult poll_command(const EchoTreeRoutes::ResponsesFn& responses_fn, const s
     if (!frames.empty()) {
         if (!terminal)
             return pr; // still streaming
-        // The store answers newest first. Merge frames oldest first, with the frame that opens
-        // with the `__schema__` header ahead of the rest, so the parse order does not depend on
-        // how the store broke ties.
+        // The poll reads newest insertion id first. Restore receipt order before parsing.
         std::reverse(frames.begin(), frames.end());
         std::stable_partition(frames.begin(), frames.end(), [](const DexAgentResponse* f) {
             return f->output.starts_with("__schema__|");

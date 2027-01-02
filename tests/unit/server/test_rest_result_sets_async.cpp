@@ -16,7 +16,9 @@
  * row, the no-agents / no-dispatch error paths, and the re-eval sibling rule.
  */
 
+#include "../../../agents/core/src/command_frames.hpp"
 #include "agent_registry.hpp"
+#include "agent_service_impl.hpp"
 #include "command_capability.hpp"
 #include "event_bus.hpp"
 #include "execution_tracker.hpp"
@@ -31,6 +33,7 @@
 #include "rest_api_v1.hpp"
 #include "result_set_members.hpp"
 #include "result_set_store.hpp"
+#include "result_set_matcher.hpp"
 #include "scope_engine.hpp"
 #include "test_forensics_tier_fixture.hpp"
 #include "test_result_set_store_pg_helper.hpp"
@@ -43,6 +46,7 @@
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <algorithm>
 #include <expected>
@@ -499,6 +503,166 @@ TEST_CASE("from-echo-query: 202 pending, dispatch to __all__ when no parent",
     REQUIRE(row.has_value());
     REQUIRE(row->status == ResultSetStatus::Pending);
     REQUIRE(row->matcher.find("echo_rows_ge") != std::string::npos);
+}
+
+namespace {
+constexpr const char* kFirstAttempt = "9d8dd3d6-e276-4617-97e5-81e6bf09f122";
+constexpr const char* kRetryAttempt = "3996ee4d-9aba-4214-a4c9-a4d9b7e58b00";
+
+// Same RUNNING -> terminal sequence as the direct and relayed ingest paths.
+void put_echo_frame(ResponseStore& store, const std::string& exec, const std::string& agent,
+                    const std::string& output, uint64_t position,
+                    std::optional<uint64_t> terminal_count = {}, int completeness = 1,
+                    const char* attempt = kFirstAttempt) {
+    StoredResponse r;
+    r.instruction_id = "echo-1";
+    r.execution_id = exec;
+    r.agent_id = agent;
+    r.plugin = yuzu::server::test::kOrdinaryPlugin;
+    r.response_attempt_id = attempt;
+    r.response_frame_position = position;
+    r.output = output;
+    REQUIRE(store.store(r) == yuzu::server::StoreOutcome::Stored);
+    if (terminal_count) {
+        REQUIRE(store.finalize_terminal_status(r.instruction_id, agent, 1, "", exec, 1, attempt,
+                                               terminal_count, completeness) ==
+                ResponseStore::FinalizeResult::Updated);
+    }
+}
+
+void put_exec_row(ResponseStore& store, const std::string& execution_id, const std::string& agent,
+                  int status, const std::string& output, int64_t ts, int plugin_status);
+}
+
+TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
+          "[pg][result_set][async][echo][quantified]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AsyncHarness h(pool);
+    int status{};
+    const auto created = h.post("/api/v1/result-sets/from-echo-query",
+        R"({"sql":"SELECT name FROM $Process_Hourly","matcher":{"kind":"none","where":{"column":"name","op":"eq","value":"alpha"}}})", status);
+    REQUIRE(status == 202);
+    REQUIRE(h.calls.size() == 1);
+    const auto row = get_ok(*h.store, created["data"]["id"].get<std::string>());
+    REQUIRE(row.has_value());
+    const auto pending = h.store->list_pending();
+    REQUIRE(pending.size() == 1);
+    ResponseStore responses(pool);
+    REQUIRE(responses.is_open());
+    const auto& exec = pending.front().source_execution_id;
+    put_echo_frame(responses, exec, "empty", "__schema__|name", 1);
+    put_echo_frame(responses, exec, "empty", "__total__|0", 2, 2);
+    put_exec_row(responses, exec, "legacy", 1, "__schema__|name\n__total__|0", 100, 0);
+    put_echo_frame(responses, exec, "missing", "__schema__|other\nbeta\n__total__|1", 1, 1);
+    // Carry the agent's real output and final frames over protobuf to the gateway ingest
+    // entry point. All three devices claim the same total of two equal data rows.
+    yuzu::server::detail::EventBus bus;
+    yuzu::server::detail::AgentRegistry registry(bus, h.metrics);
+    yuzu::server::auth::AuthManager auth;
+    yuzu::server::auth::AutoApproveEngine approval;
+    yuzu::server::detail::AgentServiceImpl service(registry, bus, false, auth, approval, h.metrics);
+    service.set_response_store(&responses);
+    service.set_execution_tracker(h.tracker.get());
+    service.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
+    const std::string command = "cmd-1";
+    service.record_command_dispatch(command, "echo", "sql", exec);
+    using Frame = yuzu::agent::v1::CommandResponse;
+    auto deliver = [&](const std::string& device, const Frame& frame) {
+        Frame received;
+        REQUIRE(received.ParseFromString(frame.SerializeAsString()));
+        service.process_gateway_response(device, received);
+    };
+    auto make_answer = [&](const char* attempt) {
+        yuzu::agent::ResponseFrameSequence seq{attempt};
+        std::vector<Frame> frames;
+        for (auto line : {"__schema__|name", "beta", "beta", "__total__|2"}) {
+            auto frame = yuzu::agent::make_output_frame(command, "query", line);
+            seq.stamp_output(frame);
+            frames.push_back(std::move(frame));
+        }
+        auto terminal = yuzu::agent::make_final_frame(command, "query", 0);
+        terminal.set_plugin_result_status(Frame::PLUGIN_RESULT_OK);
+        seq.stamp_terminal(terminal, Frame::RESPONSE_COMPLETENESS_FULL);
+        frames.push_back(std::move(terminal));
+        return frames;
+    };
+    const auto first = make_answer(kFirstAttempt);
+    const auto retry = make_answer(kRetryAttempt);
+    for (int i : {0, 1, 1, 3, 4})
+        deliver("gap", first[i]);
+    for (int i : {0, 1})
+        deliver("mixed", first[i]);
+    for (int i : {2, 3, 4})
+        deliver("mixed", retry[i]);
+    for (int i : {0, 1, 1, 2, 3, 4, 4})
+        deliver("repeat", first[i]);
+    auto changed = first;
+    changed[1].set_output("alpha"); // replacement text displayed to the operator
+    changed[1].set_response_frame_repaired(true);
+    changed.back().set_response_completeness(Frame::RESPONSE_COMPLETENESS_PARTIAL);
+    for (const auto& frame : changed)
+        deliver("repaired", frame);
+    auto replay = changed[1];
+    replay.set_response_frame_repaired(false);
+    deliver("repaired", replay); // Replaying a repaired ordinal as clean cannot resurrect it.
+    // An incomplete retry actually saw alpha. Its witness contradicts the complete
+    // answer from the first attempt and must prevent a NONE membership.
+    put_echo_frame(responses, exec, "partial-conflict", "__schema__|name\nbeta\n__total__|1", 1, 1);
+    put_echo_frame(responses, exec, "partial-conflict", "__schema__|name\nalpha\n__total__|1",
+                   1, 1, 2, kRetryAttempt);
+    // A complete retry can resolve an incomplete predecessor. Two fully evidenced
+    // attempts with opposite verdicts leave this device unresolved.
+    put_echo_frame(responses, exec, "recover", "__schema__|name", 1);
+    put_echo_frame(responses, exec, "recover", "__schema__|name\n__total__|0", 1, 1, 1, kRetryAttempt);
+    put_echo_frame(responses, exec, "disagree", "__schema__|name\nbeta\nbeta\n__total__|2", 1, 1);
+    put_echo_frame(responses, exec, "disagree", "__schema__|name\nalpha\n__total__|1", 1, 1, 1,
+                   kRetryAttempt);
+    put_echo_frame(responses, exec, "partial", "__schema__|name\nbeta\n__total__|1", 1, 1, 2);
+    put_echo_frame(responses, exec, "no-terminal", "__schema__|name\nbeta\n__total__|1", 1);
+    put_echo_frame(responses, exec, "literal", "__schema__|name", 1);
+    put_echo_frame(responses, exec, "literal", "duplicate command still in flight", 2);
+    put_echo_frame(responses, exec, "literal", "__total__|1", 3, 3);
+    const auto members = result_set_members(
+        responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
+    REQUIRE(members);
+    CHECK(members->agents_failed == 9);
+    REQUIRE(h.store->materialize(row->id, *members, members->agents_failed).has_value());
+    const auto read = h.sink.dispatch("GET", "/api/v1/result-sets/" + row->id + "/members", "");
+    REQUIRE(read);
+    REQUIRE(read->status == 200);
+    CHECK(nlohmann::json::parse(read->body).at("data").at("device_ids") ==
+          std::vector<std::string>{"empty", "literal", "recover", "repeat"});
+    auto verify_count = [&](const char* op, std::vector<std::string> expected) {
+        auto counted = pending.front();
+        counted.matcher = nlohmann::json{{"kind", "count_where"}, {"op", op}, {"n", 2},
+                          {"where", {{"column", "name"}, {"op", "eq"}, {"value", "beta"}}}}.dump();
+        const auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                              counted, 1, 100);
+        REQUIRE(found);
+        CHECK(static_cast<const std::vector<std::string>&>(*found) == expected);
+    };
+    verify_count("eq", {"repeat"});
+    verify_count("ge", {"repeat"});
+    auto witnessed = pending.front();
+    witnessed.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"beta"}})";
+    const auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                          witnessed, 1, 100);
+    REQUIRE(found);
+    CHECK(std::ranges::find(*found, "gap") != found->end());
+    CHECK(std::ranges::find(*found, "mixed") != found->end());
+    CHECK(std::ranges::find(*found, "no-terminal") != found->end());
+    CHECK(std::ranges::find(*found, "repaired") != found->end());
+    witnessed.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+    const auto alpha = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                          witnessed, 1, 100);
+    REQUIRE(alpha);
+    CHECK(std::ranges::find(*alpha, "repaired") == alpha->end());
+    CHECK(std::ranges::find(*alpha, "partial-conflict") == alpha->end());
+    h.post("/api/v1/result-sets/from-echo-query",
+        R"({"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}})", status);
+    CHECK(status == 400);
+    CHECK(h.calls.size() == 1);
 }
 
 TEST_CASE("from-echo-query: parent_id scopes dispatch via from_result_set:",
@@ -5417,6 +5581,223 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members == std::vector<std::string>{"agent-0", "agent-1", "agent-2", "agent-3",
                                                   "agent-4", "agent-5"});
     }
+    SECTION("replayed JSON keeps a witnessed instruction result across frame pages") {
+        const std::string output = R"([{"name":"alpha"}])";
+        put_exec_row(responses, exec, "agent-json", 1, output, 100);
+        put_exec_row(responses, exec, "agent-json", 1, output, 100);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "instruction_result";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        REQUIRE(members->size() == 1);
+        CHECK(members->front() == "agent-json");
+        CHECK_FALSE(members->missing_responders(1));
+        CHECK(members->missing_responders(2)); // two frames from one device cannot cover two devices
+        CHECK(members->agents_failed == 0);
+    }
+    SECTION("a reaped responder is distinguishable from a definite non-match") {
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto* tier = &yuzu::server::test::forensics_plugin_set();
+        const auto empty = result_set_members(responses, tier, pending, 1, 10);
+        REQUIRE(empty);
+        CHECK(empty->missing_responders(1));
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        const auto known = result_set_members(responses, tier, pending, 1, 10);
+        REQUIRE(known);
+        CHECK(known->empty());
+        CHECK(known->agents_failed == 0);
+        CHECK_FALSE(known->missing_responders(1));
+    }
+    SECTION("a decisive Partial witness contradicts Full for each quantifier") {
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "agent", "__schema__|name\nalpha\n__total__|1", 1, 1, 2,
+                       kRetryAttempt);
+        put_echo_frame(responses, exec, "stripped", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_exec_row(responses, exec, "stripped", 1, "__schema__|name\nalpha\n__total__|1", 100, 0);
+        put_echo_frame(responses, exec, "full-conflict", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "full-conflict", "__schema__|name\nalpha\n__total__|1",
+                       1, 1, 1, kRetryAttempt);
+        put_echo_frame(responses, exec, "agree", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "agree", "__schema__|name\nbeta\n__total__|1",
+                       1, 1, 1, kRetryAttempt);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        for (const auto* kind : {"none", "all", "any", "count_where"}) {
+            const std::string_view k = kind;
+            nlohmann::json matcher = {{"kind", kind}, {"where", {{"column", "name"}, {"op", "eq"},
+                                                        {"value", k == "all" ? "beta" : "alpha"}}}};
+            if (k == "count_where") {
+                matcher["op"] = "eq";
+                matcher["n"] = 0;
+            }
+            pending.matcher = matcher.dump();
+            const auto found = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                                  pending, 1, 10);
+            CAPTURE(kind);
+            REQUIRE(found);
+            const auto expected = k == "any" ? std::vector<std::string>{}
+                                             : std::vector<std::string>{"agree"};
+            CHECK(static_cast<const std::vector<std::string>&>(*found) == expected);
+            CHECK(found->agents_failed == 3);
+        }
+    }
+    SECTION("a healthy multi-frame answer keeps all 10000 distinct rows") {
+        std::string first = "__schema__|name";
+        std::string second;
+        for (int i = 0; i < 10000; ++i) {
+            auto& frame = i < 5000 ? first : second;
+            if (!frame.empty())
+                frame += '\n';
+            frame += std::to_string(i);
+        }
+        second += "\n__total__|10000";
+        put_echo_frame(responses, exec, "agent", first, 1);
+        put_echo_frame(responses, exec, "agent", second, 2, 2);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"count_where","op":"eq","n":10000,"where":{"column":"name","op":"exists"}})";
+        std::atomic<bool> stopping{false};
+        const auto members = result_set_members(
+            responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10, &stopping);
+        REQUIRE(members);
+        REQUIRE(members->size() == 1);
+        CHECK(members->front() == "agent");
+        CHECK_FALSE(members->read_failed);
+    }
+    SECTION("a transient page failure recovers with complete membership") {
+        const std::string output = "__schema__|name\n__total__|0";
+        put_echo_frame(responses, exec, "alpha", output, 1, 1);
+        put_echo_frame(responses, exec, "beta", output, 1, 1);
+        // Sequences survive the deliberate statement error, unlike table writes.
+        exec_sql(db.dsn(), R"sql(
+            CREATE SEQUENCE reads_beta;
+            CREATE FUNCTION read_fixture_output(device text, answer text) RETURNS text
+            LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                IF device = 'beta' AND nextval('reads_beta') = 1 THEN
+                    RAISE EXCEPTION 'fixture: second page briefly unavailable';
+                END IF;
+                RETURN answer;
+            END $$;
+            ALTER TABLE response_store.responses RENAME TO fixture_responses;
+            CREATE VIEW response_store.responses AS
+                SELECT id, instruction_id, agent_id, timestamp, status,
+                       read_fixture_output(agent_id, output) AS output, error_detail,
+                       ttl_expires_at, plugin, execution_id, received_at_ms, plugin_result_status,
+                       response_attempt_id, response_frame_position, response_frame_count, response_completeness,
+                       response_frame_repaired
+                FROM response_store.fixture_responses;
+        )sql");
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"exists"}})";
+        std::atomic<bool> stopping{false};
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(),
+                                                pending, 1, 10, &stopping);
+        REQUIRE(members);
+        CHECK_FALSE(members->read_failed);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) ==
+              std::vector<std::string>{"alpha", "beta"});
+        PgConn connection{PQconnectdb(db.dsn().c_str())};
+        PgResult retried{PQexec(connection.get(), "SELECT last_value > 1 FROM reads_beta")};
+        REQUIRE(retried.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(retried.get()) == 1);
+        CHECK(std::string_view{PQgetvalue(retried.get(), 0, 0)} == "t");
+    }
+    SECTION("cancelled and unavailable quantified pages never return partial members") {
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"exists"}})";
+        const auto* tier = &yuzu::server::test::forensics_plugin_set();
+        std::atomic<bool> stopping{true};
+        CHECK_FALSE(result_set_members(responses, tier, pending, 1, 10, &stopping));
+        stopping = false;
+        exec_sql(db.dsn(), "ALTER TABLE response_store.responses RENAME TO unavailable_responses");
+        const auto failed = result_set_members(responses, tier, pending, 1, 10, &stopping);
+        REQUIRE(failed);
+        CHECK(failed->read_failed);
+        CHECK(failed->empty());
+    }
+    SECTION("a kindless constrained Echo SQL nonmatch leaves the device unresolved") {
+        StoredResponse row;
+        row.instruction_id = "sql-1";
+        row.execution_id = exec;
+        row.plugin = "echo";
+        row.status = 1;
+        row.plugin_result_status = 4;
+        row.agent_id = "gap";
+        row.output = "__schema__|name\nneighbor\n__total__|2";
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        row.agent_id = "witness";
+        row.output = "__schema__|name\nalpha\n__total__|2";
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        row.agent_id = "terminal-only";
+        row.output.clear();
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "instruction_result";
+        pending.matcher = R"({"column":"name","op":"eq","value":"alpha"})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) == std::vector<std::string>{"witness"});
+        CHECK(members->agents_failed == 2);
+    }
+    SECTION("an old host's scrub marker supplies no quantified witness") {
+        const std::string output = "__schema__|name\n?\n__total__|1";
+        put_exec_row(responses, exec, "unstamped", 1, output, 100, 0);
+        put_echo_frame(responses, exec, "genuine", output, 1, 1);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"?"}})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(static_cast<const std::vector<std::string>&>(*members) == std::vector<std::string>{"genuine"});
+        CHECK(members->agents_failed == 1);
+    }
+    SECTION("one undeclared terminal frame prevents an absence claim in either order") {
+        for (const std::string id : {"old-first", "old-last"}) {
+            const bool old_first = id == "old-first";
+            put_exec_row(responses, exec, id, 1, "__schema__|name\nbeta", 100, old_first ? 0 : 1);
+            put_exec_row(responses, exec, id, 1, "__total__|1", 101, old_first ? 1 : 0);
+        }
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto members = result_set_members(
+            responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(members->empty());
+        CHECK(members->agents_failed == 2);
+    }
+    SECTION("a quantifier spans all frames for a device across page boundaries") {
+        put_echo_frame(responses, exec, "alpha", "__schema__|name\nbeta", 1);
+        put_echo_frame(responses, exec, "beta", "__schema__|name\nbeta\n__total__|1", 1, 1);
+        put_echo_frame(responses, exec, "alpha", "alpha\n__total__|2", 2, 2);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        const auto* plugins = &yuzu::server::test::forensics_plugin_set();
+        for (const auto& kind : {std::string{"none"}, std::string{"any"}}) {
+            pending.matcher = nlohmann::json{{"kind",kind},{"where",{{"column","name"},{"op","eq"},{"value","alpha"}}}}.dump();
+            const auto members = result_set_members(responses, plugins, pending, 1, 10);
+            REQUIRE(members);
+            REQUIRE(members->size() == 1);
+            CHECK(members->front() == (kind == "none" ? "beta" : "alpha"));
+            CHECK(members->agents_failed == 0);
+        }
+    }
     SECTION("the read reports truncated only when rows lie past its bound") {
         for (int i = 0; i < 6; ++i)
             put_exec_row(responses, exec, "agent-" + std::to_string(i), 1, kOneRow, 100 + i);
@@ -5574,12 +5955,13 @@ TEST_CASE("materialise: the members read parses the matcher once, before the pag
     // this pins the statements. The text is read in one place, ahead of the loop over pages.
     const auto src = normalised_source("result_set_members.hpp");
     const auto parsed_at = src.find("const rs_matcher::ParsedMatcher matcher(pending.matcher);");
-    const auto loop_at = src.find("for (int read = 0;;) {");
+    const auto loop_at = src.find("for (int read = 0;;) {", parsed_at);
     REQUIRE(parsed_at != std::string::npos);
     REQUIRE(loop_at != std::string::npos);
     CHECK(parsed_at < loop_at);
     CHECK(count_in(src, "pending.matcher") == 1);
-    CHECK(count_in(src, "ParsedMatcher") == 1);
+    CHECK(count_in(src, "ParsedMatcher matcher(") == 1);
+    CHECK(src.find("const rs_matcher::ParsedMatcher& matcher") != std::string::npos);
     // The same holds for an `in` matcher's entries: the one loop over `value_set` is the parse's
     // own, and a cell is looked up in the set it fills.
     const auto matcher_src = normalised_source("result_set_matcher.cpp");
@@ -5624,7 +6006,7 @@ TEST_CASE("materialise: the maintenance tick passes agents_failed and fails a tr
     REQUIRE(retry_at != std::string::npos);
     CHECK(retry_at - skip_at < 900); // the throttled warn's arguments, nothing else, in between
     const auto unanswered_at = src.find("const int64_t agents_unanswered", retry_at);
-    const auto members_at = src.find("result_set_members(*response_store_, forensics_plugins(), p)",
+    const auto members_at = src.find("result_set_members(*response_store_, forensics_plugins(), p, kResultSetMembersPageRows, ResultSetStore::kMaxMembersPerSet, &stop_requested_)",
                                      unanswered_at);
     REQUIRE(members_at != std::string::npos);
     CHECK(members_at - unanswered_at < 2000);
@@ -5676,7 +6058,7 @@ TEST_CASE("ingest: every response-store site records a lost frame beside the age
     // upsert as the status; both terminal sites also mark a failed finalize as dropped and report
     // an earlier unverified streaming frame of the same agent.
     const auto src = normalised_source("agent_service_impl.cpp");
-    CHECK(count_in(src, "response_dropped = !store_outcome_durable(response_store_->store(sr));") ==
+    CHECK(count_in(src, "response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));") ==
           4);
     CHECK(count_in(src, "} else if (finalize_result == FR::Error) { response_dropped = true; }") ==
           2);
@@ -6347,6 +6729,34 @@ TEST_CASE("instruction-result sets: a stale-source refusal writes one denied row
         const auto id = seed_instruction_result(h, iid, nlohmann::json::object());
         refused("/api/v1/result-sets/" + id + "/re-eval", "", id);
     }
+}
+
+TEST_CASE("a busy quantified fill lets maintenance continue and joins at shutdown",
+          "[result_set][async][fill_pass]") {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> completed{0};
+    int scans = 0;
+    const auto fetch = [&] {
+        ++scans;
+        return std::vector<int>{42};
+    };
+    const auto fill = [&](const std::vector<int>& page) {
+        started.set_value();
+        if (released.wait_for(std::chrono::seconds(10)) == std::future_status::ready)
+            completed.store(page.at(0));
+    };
+    {
+        ResultSetFillPass pass;
+        pass.poll(fetch, fill);
+        REQUIRE(started.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        pass.poll(fetch, fill);
+        CHECK(scans == 1);
+        CHECK(completed == 0);
+        release.set_value();
+    }
+    CHECK(completed == 42);
 }
 
 // Kills: either REST bulk read not asking the store for the per-device limit (the heavy device is

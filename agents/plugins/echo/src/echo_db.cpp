@@ -2362,25 +2362,26 @@ EchoDatabase::execute_user_query(const std::string& sql, int max_rows,
     }
 
     int row_count = 0;
-    bool truncated = false;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         if (++row_count > max_rows) {
             spdlog::warn("execute_user_query: row limit ({}) exceeded, truncating", max_rows);
-            truncated = true;
+            result.truncated = true;
             break;
         }
         QueryRow row;
         row.reserve(col_count);
         for (int i = 0; i < col_count; ++i) {
             auto text = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), i));
-            row.emplace_back(text ? text : "");
+            if (!text && sqlite3_column_type(stmt.get(), i) != SQLITE_NULL)
+                return std::unexpected("query failed: could not read a projected value");
+            row.emplace_back(text ? text : "", static_cast<size_t>(sqlite3_column_bytes(stmt.get(), i)));
         }
         result.rows.push_back(std::move(row));
     }
 
     // Anything other than end-of-data (or the deliberate row cap) is an error: a deadline hit
     // or a step failure must not read as a short, complete result.
-    if (!truncated && rc != SQLITE_DONE) {
+    if (!result.truncated && rc != SQLITE_DONE) {
         if (rc == SQLITE_INTERRUPT)
             return deadline_exceeded();
         auto err = std::string(sqlite3_errmsg(query_db_));

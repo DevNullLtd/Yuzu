@@ -235,7 +235,8 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"resolve_forensics_visible\(\{[^}]*?(?P<k>\.metrics=&metrics_)\}",
      "the resolver needs the metrics registry (the withheld-read counter)"),
     ("materializer",
-     r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
+     r"(?P<k>result_set_members\(\*response_store_," + _FP +
+     r",p,kResultSetMembersPageRows,ResultSetStore::kMaxMembersPerSet,&stop_requested_\))",
      "the result-set materializer must read through result_set_members with the plugin set"),
     ("file-search-job-admin-read",
      r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
@@ -533,7 +534,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
         ("prov-one-record-read", r"->lookup_command_record\(", 1,
          "the dispatch record is read in exactly one place (resolve_response_provenance)"),
         ("prov-resolved-once-per-frame",
-         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,resp\.output\(\)==\"__keepalive__\")?\)", 5,
+         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,unnumbered_control_frame\(resp\)&&resp\.output\(\)==\"__keepalive__\")?\)", 5,
          "each ingest path (direct Subscribe, gateway proxy) resolves provenance once per frame: "
          "RUNNING and terminal branch, two paths, plus the one read of a frame the response "
          "ingest gate dropped (audit_registry_frame_past_gate, for its registry audit only)"),
@@ -556,7 +557,7 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
          r"audit_registry_frame\(agent_id,resp,(?:plugin|prov\.plugin)\)", 5,
          "the registry audit decides by the resolved plugin (four ingest sites and the dropped "
          "frame's audit_registry_frame_past_gate)"),
-        ("prov-live-output-by-resolved-plugin", r"publish_output_rows\(agent_id,plugin,resp\.output\(\)\)", 2,
+        ("prov-live-output-by-resolved-plugin", r"publish_output_rows\(resp\.command_id\(\),agent_id,plugin,resp\.output\(\)\)", 2,
          "the live output stream decides by the resolved plugin"),
         # #3678: the skip block carries exactly ONE extra statement between the degrade count and the
         # return -- `if (tracker) tracker->note_unrecorded_dispatch();` -- because a skipped record

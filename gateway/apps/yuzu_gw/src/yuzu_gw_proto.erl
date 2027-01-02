@@ -146,7 +146,7 @@ encode_command_request(Cmd) ->
 
 %% @doc Ensure a CommandResponse map has all required fields.
 %%
-%% NOTE: kept faithful to all ten CommandResponse fields, mirroring
+%% NOTE: kept faithful to all CommandResponse fields, mirroring
 %% encode_command_request/1 above. Fields 7-9 (`plugin`/`action`/`payload`)
 %% carry the Guardian side-channel (see agent.proto CommandResponse doc) and
 %% field 10 (`plugin_result_status`) is the CC-07 plugin->host typed
@@ -170,7 +170,16 @@ encode_command_response(Resp) ->
                              maps:get(<<"payload">>, Resp, <<>>)),
       plugin_result_status => maps:get(plugin_result_status, Resp,
                                        maps:get(<<"plugin_result_status">>, Resp,
-                                                undefined))}.
+                                                'PLUGIN_RESULT_UNDECLARED')),
+      response_attempt_id => maps:get(response_attempt_id, Resp,
+                                      maps:get(<<"response_attempt_id">>, Resp, <<>>)),
+      response_frame_position => maps:get(response_frame_position, Resp,
+                                          maps:get(<<"response_frame_position">>, Resp, 0)),
+      response_completeness => maps:get(response_completeness, Resp,
+                                        maps:get(<<"response_completeness">>, Resp,
+                                                 'RESPONSE_COMPLETENESS_UNKNOWN')),
+      response_frame_repaired => maps:get(response_frame_repaired, Resp,
+                                          maps:get(<<"response_frame_repaired">>, Resp, false))}.
 
 %% @doc Build a SendCommandResponse message.
 -spec encode_send_command_response(binary(), map()) -> map().

@@ -5231,14 +5231,35 @@ private:
         }
         auto& result = *query_result;
 
+        // The plugin ABI carries C strings and Echo SQL has no escaping for pipes or LF.
+        // Never let a display delimiter or a reserved control prefix fabricate a row or column.
+        const auto ambiguous_cell = [](const std::string& cell) {
+            return cell.find_first_of("|\r\n\0", 0, 4) != std::string::npos;
+        };
+        const auto ambiguous_row = [&](const auto& row) {
+            return std::ranges::any_of(row, ambiguous_cell) ||
+                   (!row.empty() && (row.front().starts_with("__schema__") ||
+                                     row.front().starts_with("__total__"))) ||
+                   (row.size() > 1 && row.front() == "error");
+        };
+        if (std::ranges::any_of(result.columns, ambiguous_cell)) {
+            ctx.write_output("error|SQL projection cannot be represented in Echo row output");
+            return 1;
+        }
+
         // Output schema line
         std::string schema_line = "__schema__";
         for (const auto& col : result.columns)
             schema_line += "|" + col;
         ctx.write_output(schema_line);
 
-        // Output data rows
+        // The trailer counts all observed rows, including any withheld from display.
+        bool withheld = false;
         for (const auto& row : result.rows) {
+            if (ambiguous_row(row)) {
+                withheld = true;
+                continue;
+            }
             std::string line;
             for (size_t i = 0; i < row.size(); ++i) {
                 if (i > 0)
@@ -5248,6 +5269,14 @@ private:
             ctx.write_output(line);
         }
 
+        if (withheld)
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "echo:sql_row_unrepresentable");
+        else if (result.truncated)
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "echo:sql_row_limit");
+        else
+            ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         ctx.write_output(std::format("__total__|{}", result.rows.size()));
         return 0;
     }

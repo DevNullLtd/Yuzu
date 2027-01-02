@@ -30085,7 +30085,8 @@ TEST_CASE("MCP query_responses: rows carry the widened field set (#2146 A2-R2 --
     REQUIRE(store.is_open());
     yuzu::server::StoredResponse r = mk_resp("exec-wide", "instr-wide", "agent-1", 1, "out", 500);
     r.error_detail = "boom";
-    r.plugin = "shellexec";
+    r.plugin = "echo";
+    r.plugin_result_status = 4; // CONSTRAINED
     store.store(r);
 
     McpTestServer ts;
@@ -30113,7 +30114,8 @@ TEST_CASE("MCP query_responses: rows carry the widened field set (#2146 A2-R2 --
         CHECK(row["output"] == "out");
         CHECK(row["error_detail"] == "boom");
         CHECK(row["timestamp"] == 500);
-        CHECK(row["plugin"] == "shellexec");
+        CHECK(row["plugin"] == "echo");
+        CHECK(row.at("echo_partial") == true);
         CHECK(row.contains("received_at_ms"));
     }
 }
@@ -53928,6 +53930,80 @@ TEST_CASE("MCP result-sets: a supplied-but-empty/wrong-type parent_id is refused
 // type_error on a type mismatch rather than coercing - a non-boolean
 // include_empty must be a clean kInvalidParams, never an uncaught exception
 // (matches REST's identical fix on the same field, same handler shape).
+TEST_CASE("MCP Echo quantified sets select definite members after the fill",
+          "[pg][mcp][integration][result-sets][echo][quantified]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::ResponseStore responses(rs_bundle.pool());
+    REQUIRE(responses.is_open());
+    const std::string kind = GENERATE("all", "none");
+    McpTestServer ts;
+    ts.execution_tracker_for_test = tracker_bundle.get();
+    ts.result_set_store_for_test = rs_bundle.get();
+    int calls = 0;
+    ts.start_with_dispatch([&](const std::string&, const std::string&,
+               const std::vector<std::string>&, const std::string& scope,
+               const std::unordered_map<std::string, std::string>&, const std::string&,
+               const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        CHECK(scope == "__all__");
+        ++calls;
+        return {.sent = 1, .command_id = "cmd-quantified"};
+    }, "operator");
+    nlohmann::json request = nlohmann::json::parse(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":11,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"where":{"column":"name","op":"eq","value":"alpha"}}}}})");
+    request["params"]["arguments"]["matcher"]["kind"] = kind;
+    auto reply = ts.call(request.dump());
+    REQUIRE(reply);
+    const std::string id = operator_surface_payload(reply).at("id");
+    auto pending = rs_bundle->list_pending();
+    REQUIRE(pending.size() == 1);
+    REQUIRE(pending.front().id == id);
+    REQUIRE(nlohmann::json::parse(pending.front().matcher).at("kind") == kind);
+    auto answer = [&](const char* agent, const char* output, int plugin_status = yuzu::server::rs_matcher::kPluginResultOk) {
+        yuzu::server::StoredResponse row;
+        row.agent_id = agent;
+        row.execution_id = pending.front().source_execution_id;
+        row.instruction_id = "echo-quantified";
+        row.plugin_result_status = plugin_status;
+        row.plugin = yuzu::server::test::kOrdinaryPlugin;
+        row.status = yuzu::server::rs_matcher::kStatusSuccess;
+        row.output = output;
+        row.timestamp = 100;
+        const std::string attempt = "554bfe65-fc86-474c-94c2-a11fa2d05338";
+        if (plugin_status != 0) {
+            row.status = 0;
+            row.response_attempt_id = attempt;
+            row.response_frame_position = 1;
+        }
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+        if (plugin_status != 0)
+            REQUIRE(responses.finalize_terminal_status(row.instruction_id, agent, 1, "",
+                        row.execution_id, plugin_status, attempt, 1, 1) ==
+                    yuzu::server::ResponseStore::FinalizeResult::Updated);
+    };
+    answer("device-legacy", "__schema__|name\n__total__|0", 0);
+    answer("device-empty", "__schema__|name\n__total__|0");
+    answer("device-missing", "__schema__|other\nbeta\n__total__|1");
+    answer("device-alpha", "__schema__|name\nalpha\n__total__|1");
+    const auto members = yuzu::server::result_set_members(
+        responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
+    REQUIRE(members.has_value());
+    CHECK(members->agents_failed == 2);
+    REQUIRE(rs_bundle->materialize(id, *members, members->agents_failed).has_value());
+
+    request["params"] = {{"name", "get_result_set_members"}, {"arguments", {{"id", id}}}};
+    auto read = ts.call(request.dump());
+    REQUIRE(read);
+    const std::vector<std::string> expected = kind == "none"
+        ? std::vector<std::string>{"device-empty"}
+        : std::vector<std::string>{"device-alpha", "device-empty"};
+    CHECK(operator_surface_payload(read).at("device_ids") == expected);
+    auto refusal = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":12,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}}}})");
+    REQUIRE(refusal);
+    CHECK(nlohmann::json::parse(refusal->body)["error"]["code"] == kInvalidParams);
+    CHECK(calls == 1);
+}
+
 TEST_CASE("MCP create_result_set_from_echo_query: a non-boolean include_empty is refused "
           "with kInvalidParams, never an uncaught nlohmann::json::type_error",
           "[mcp][integration][result-sets]") {

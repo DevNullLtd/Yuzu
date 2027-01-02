@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="pg-store-tests" errors="0" failures="0" skipped="0" tests="1067" hostname="tbd" time="11.405" timestamp="2026-12-05T18:17:49Z">
+    <properties>
+      <property name="random-seed" value="110568302"/>
+      <property name="filters" value="[result_set],[p16_projection],[p16_maxfill]"/>
+    </properties>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: mark_failed heals a source_payload nested past the depth limit instead of re-dumping it" time="0.271" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: pin enforces kMaxPinsPerOwner, per owner" time="0.143" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids neither appear nor consume page slots, at 1/9/10/11 visible members and page size 10 (mutation: drop the predicate and hidden ids lead the first page)" time="0.107" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids neither appear nor consume page slots, at 1/9/10/11 visible members and page size 10 (mutation: drop the predicate and hidden ids lead the first page)/an engaged-empty scope is an empty page with no cursor, not the unrestricted read" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids neither appear nor consume page slots, at 1/9/10/11 visible members and page size 10 (mutation: drop the predicate and hidden ids lead the first page)/a scope naming ids that are not members changes nothing about the members" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: a failed second insert batch rolls back and can be retried" time="0.143" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: a failed second insert batch rolls back and can be retried/ordinary creation rolls back its header and every member" time="0.028" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: a failed second insert batch rolls back and can be retried/asynchronous fill leaves the original set pending and empty" time="0.027" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: heal_poisoned_payload reports failure (not success) when the row is deleted out from under its own UPDATE" time="0.114" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: synchronous create, get, members" time="0.096" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)" time="0.083" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)/absent id -> NotFound" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)/owned, EMPTY membership -> a REAL SUCCESS (the case the pre-#4981 contract could not express)" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)/owned, non-empty membership -> the correct set" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned's four outcomes (#4981 PR-1 A1 rewrite)/exists but not owned -> NotOwner, indistinguishable from NotFound by design (the caller-facing collapse is at ScopeEvalError::Kind::OwnerCheckFailed, not here — but this method itself must still be the correct SOURCE distinction)" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: migration v4 applies on a v3 database and is a no-op on re-run" time="0.115" status="run"/>
+    <testcase classname="pg-store-tests.global" name="healthy 10000 distinct rows" time="0.357" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: lineage stops at a cross-owner ancestor" time="0.101" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: lineage terminates on a parent_id cycle" time="0.107" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep declines once on an all-expired (would_wipe) table" time="0.121" status="run"/>
+    <testcase classname="pg-store-tests.global" name="packet 1.6 membership reducer with persisted Echo frames" time="0.120" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: count_for_owner_checked fails closed (DbError) rather than reading a degraded backend as a genuinely-empty owner (#4306 finding 1)" time="0.296" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: async create -> materialize" time="0.097" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: mark_failed merges a failure reason into a healthy pending row" time="0.106" status="run"/>
+    <testcase classname="pg-store-tests.global" name="quantified failure path" time="0.122" status="run"/>
+    <testcase classname="pg-store-tests.global" name="real retry page" time="0.119" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: migration v5 applies on a v4 database and old rows read complete" time="0.125" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: materialize persists agents_failed and every read returns it" time="0.103" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPerPass" time="0.147" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one" time="0.103" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/pending -> NotReady, not an empty success" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/failed -> Failed and distinct from pending" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a non-owner of a pending set still sees NotOwner" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/materialized and complete" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a synchronous set is complete" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/materialized with a failed agent is incomplete" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/materialized with an unanswered agent is incomplete and the count is stored" time="0.001" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a child created from an incomplete parent reads incomplete" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a child created from a complete parent reads complete" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/an async child of an incomplete parent is incomplete from birth and stays so" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a parentless async set's counters are exactly the fill's own" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned refuses a set that is not materialized and flags an incomplete one/a failed set reads zero counters even when it inherited some" time="0.002" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ordered mixed declarations stay uncertain" time="0.107" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: per-owner quota enforced" time="0.094" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep removes expired unpinned sets" time="0.102" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: touch extends TTL" time="0.104" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore reports !is_open on a migration failure" time="0.111" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: list_by_owner_checked matches the plain wrapper on the healthy path, and fails closed (DbError) rather than reading a degraded backend as an empty list (#4306 finding 3 / #4307 finding 2)" time="0.296" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: pin/unpin and pinned-delete rejection" time="0.101" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: heal_poisoned_payload is a no-op on a healthy payload" time="0.104" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned reports DbError on a genuine store failure, not a silent empty set (#4981 PR-1 A1 rewrite)" time="0.210" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: heal_poisoned_payload also heals an already-failed row" time="0.110" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: concurrent bulk fills publish just the winning producer's membership" time="0.116" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: materialize dedups members and drops empty ids" time="0.073" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: lineage_checked matches the plain wrapper on the healthy path, and fails closed (DbError) on a FIRST-hop query failure rather than returning the partial chain the pre-#4306 plain lineage() used to (#4306 finding 3) -- gov-4306-S2: renamed from a prior title that claimed 'mid-walk' coverage; a table-wide lock (the fault-injection technique below) necessarily faults every hop including the first, so old and new lineage_checked() code behave IDENTICALLY here (both return empty on a first-hop failure) and this test cannot by itself distinguish them. The actual shipped semantic shift -- a failure AFTER >=1 successful hop now discards the whole accumulated chain instead of returning it partial -- has no test coverage; a genuine 2nd-hop fault would need a per-row injection (e.g. Postgres row-level security), which was attempted and dropped: the shared test DSN's role is a superuser with rolbypassrls=true, so RLS policies are unconditionally bypassed on every connection these tests can construct from it, and provisioning a dedicated non-superuser role with its own credentials/pool is materially more than a contained fix-round diff" time="0.289" status="run"/>
+    <testcase classname="pg-store-tests.global" name="build_members_page_sql: the visibility predicate precedes the keyset predicate, ORDER BY and LIMIT, and an engaged-empty scope matches nothing" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="build_members_page_sql: the visibility predicate precedes the keyset predicate, ORDER BY and LIMIT, and an engaged-empty scope matches nothing/no scope: the statement is the unrestricted keyset page" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="build_members_page_sql: the visibility predicate precedes the keyset predicate, ORDER BY and LIMIT, and an engaged-empty scope matches nothing/a scope is bound as one array and sits before the cursor, ORDER BY and LIMIT" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="build_members_page_sql: the visibility predicate precedes the keyset predicate, ORDER BY and LIMIT, and an engaged-empty scope matches nothing/an engaged but empty scope is 1=0, never the unrestricted read" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: device_count reflects distinct members" time="0.146" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: lineage walks parent chain root-first" time="0.245" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: members_checked matches the plain wrapper on the healthy path, and fails closed (DbError) rather than silently truncating on a degraded read (#4306 finding 3)" time="0.434" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure" time="0.075" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure/get reports DbError, not an empty optional" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure/contains reports DbError, not false" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure/resolve_alias reports DbError, not nullopt" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: get/contains/resolve_alias report DbError on a genuine store failure/member_set_owned reports DbError, not an empty set" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep deletes expired unpinned rows and returns the count" time="0.073" status="run"/>
+    <testcase classname="pg-store-tests.global" name="parent_may_seed admits only a materialized parent" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: members paginate past the page size" time="0.123" status="run"/>
+    <testcase classname="pg-store-tests.global" name="a busy quantified fill lets maintenance continue and joins at shutdown" time="0.000" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: per-set member cap is enforced" time="0.125" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: member_set_owned is owner-scoped" time="0.111" status="run"/>
+    <testcase classname="pg-store-tests.global" name="time-sensitive work continues during a 100000-agent quantified pass" time="2.336" status="run">
+      <system-out>
+max-fill elapsed_s=1.15635 simultaneous_gc_sweeps=38
+      </system-out>
+    </testcase>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: count_for_owner_checked's predicate matches insert_row_impl's authoritative in-txn recheck exactly -- an expired-but-unswept, unpinned row does NOT count against the quota (#4306 fold-in A, Gate 4 UP-6 parity)" time="0.108" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep skips quietly when a sibling holds the advisory lock" time="0.110" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: GC sweep declines once on a clock reading ahead of now" time="0.115" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: mark_failed is a no-op on a materialized row" time="0.104" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: alias resolution is owner-scoped" time="0.105" status="run"/>
+    <testcase classname="pg-store-tests.global" name="ResultSetStore: heal_poisoned_payload heals a materialized row's poisoned source_payload without touching status or members" time="0.103" status="run"/>
+    <system-out>
+max-fill elapsed_s=1.15635 simultaneous_gc_sweeps=38
+    </system-out>
+    <system-err/>
+  </testsuite>
+</testsuites>

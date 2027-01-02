@@ -6,6 +6,9 @@
 /// fragment rendering.
 
 #include <algorithm>
+#include <charconv>
+#include <optional>
+#include <string_view>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -25,6 +28,22 @@ inline const std::vector<std::string> kEchoDynamic{"Agent", "Output"};
 /// Check if a line is an Echo protocol line (__schema__ or __total__).
 inline bool is_echo_protocol_line(const std::string& line) {
     return line.starts_with("__schema__|") || line.starts_with("__total__|");
+}
+
+/// An Echo total refers to the whole projection. Only a complete, final protocol line
+/// can declare it. The agent observes at most 10,000 rows per SQL execution.
+inline std::optional<int> echo_trailer_total(std::string_view output) {
+    if (output.ends_with('\n')) output.remove_suffix(1);
+    const auto nl = output.rfind('\n');
+    auto tail = nl == output.npos ? output : output.substr(nl + 1);
+    if (tail.ends_with('\r')) tail.remove_suffix(1);
+    if (!tail.starts_with("__total__|")) return std::nullopt;
+    tail.remove_prefix(10);
+    int count{};
+    const auto [end, error] = std::from_chars(tail.data(), tail.data() + tail.size(), count);
+    if (error != std::errc{} || end != tail.data() + tail.size() || count < 0 || count > 10000)
+        return std::nullopt;
+    return count;
 }
 
 /// Parse column names from a __schema__|col1|col2|... line.
@@ -231,7 +250,10 @@ inline std::vector<std::string> split_output_lines(const std::string& raw_output
         std::string line = (nl == std::string::npos)
                                ? raw_output.substr(pos)
                                : raw_output.substr(pos, nl - pos);
+        // Never turn legacy data into a control frame by removing its CR bytes.
+        const bool was_control = is_echo_protocol_line(line);
         line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (!was_control && is_echo_protocol_line(line)) line.insert(0, 1, ' ');
         if (!line.empty()) lines.push_back(std::move(line));
         pos = (nl == std::string::npos) ? raw_output.size() : nl + 1;
     }

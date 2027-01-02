@@ -11,12 +11,18 @@
 // ResponseStore, ExecutionTracker, notification and analytics store, and reads the result back the
 // way each kind of reader would. Every PG case runs the same expectations through both paths: the
 // two paths share one function, and a divergence is the defect.
+#include <algorithm>
+#include <atomic>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -960,4 +966,239 @@ TEST_CASE("command_id_chars_ok accepts the minted shape and refuses anything els
     CHECK_FALSE(command_id_chars_ok("echo-p/../x"));
     CHECK_FALSE(command_id_chars_ok("echo-p\xC3\x28")); // invalid UTF-8
     CHECK_FALSE(command_id_chars_ok("echo-p\xC3\xA9")); // a valid non-ASCII byte pair is still refused
+}
+
+TEST_CASE("numbered plugin output matching control text survives both ingest paths",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    INFO((direct ? "direct Subscribe path" : "gateway path"));
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70003";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    uint64_t position = 0;
+    for (const auto* output : {"__keepalive__", "__timing__|10"}) {
+        auto data = running(id, output);
+        data.set_response_attempt_id(attempt);
+        data.set_response_frame_position(++position);
+        h.ingest(data);
+    }
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_response_attempt_id(attempt);
+    terminal.set_response_frame_position(position);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    terminal.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    h.ingest(terminal);
+    h.ingest(terminal);
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_attempt_id == attempt);
+        CHECK(row.response_frame_count == 2);
+        CHECK(row.response_completeness == 1);
+        CHECK(row.response_frame_position == (row.output == "__keepalive__" ? 1 : 2));
+        CHECK((row.output == "__keepalive__" || row.output == "__timing__|10"));
+    }
+}
+
+TEST_CASE("a failed live update preserves the only response frame and its completion",
+          "[pg][server][response_provenance][live_response_failure]") {
+    const bool direct = GENERATE(false, true);
+    const std::string event = GENERATE(as<std::string>{}, "timing", "output");
+    CAPTURE(direct, event);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = "echo-one-frame";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    const auto exec = make_execution(h, "def-prov-live-update");
+    h.dispatched(id, "echo", exec);
+    h.svc.record_send_time(id);
+    std::atomic<bool> interrupted{false};
+    const auto listener = h.bus.subscribe([&](const auto& e) {
+        if (e.event_type == event) {
+            interrupted = true;
+            throw std::bad_alloc();
+        }
+    });
+    auto data = running(id, "one witnessed row");
+    data.set_response_attempt_id(attempt);
+    data.set_response_frame_position(1);
+    h.ingest(data);
+    h.bus.unsubscribe(listener);
+    REQUIRE(interrupted.load());
+    const auto running_rows = h.all_rows(id);
+    REQUIRE(running_rows.size() == 1);
+    CHECK(running_rows[0].output == "one witnessed row");
+    auto statuses = h.tracker->get_agent_statuses(exec);
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses[0].agent_id == h.agent());
+    CHECK(statuses[0].status == "running");
+    CHECK_FALSE(statuses[0].response_dropped);
+
+    auto done = frame(id, apb::CommandResponse::SUCCESS, "");
+    done.set_response_attempt_id(attempt);
+    done.set_response_frame_position(1);
+    done.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    done.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    h.ingest(done);
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].execution_id == exec);
+    CHECK(rows[0].output == "one witnessed row");
+    CHECK(rows[0].response_attempt_id == attempt);
+    CHECK(rows[0].response_frame_position == 1);
+    CHECK(rows[0].response_frame_count == 1);
+    CHECK(rows[0].response_completeness == 1);
+    statuses = h.tracker->get_agent_statuses(exec);
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses[0].status == "success");
+    CHECK_FALSE(statuses[0].response_dropped);
+}
+
+TEST_CASE("an unverified Echo schema cannot label later rows with a previous command's columns",
+          "[pg][server][response_provenance][echo_live_header]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), false);
+    h.dispatched("old-echo", "echo");
+    h.ingest(running("old-echo", "__schema__|previous_label"));
+    // Drop the unverified command's first frame from the shared live view through
+    // the same default-deny provenance handling as a transient record lookup fault.
+    SECTION("an interrupted reset is retried before this command's first visible row") {
+        const auto listener = h.bus.subscribe([](const auto& e) {
+            if (e.event_type == "output")
+                throw std::bad_alloc();
+        });
+        CHECK_THROWS_AS(h.svc.reset_echo_header("next-echo"), std::bad_alloc);
+        h.bus.unsubscribe(listener);
+        std::lock_guard lock(h.bus_mu);
+        h.seen.clear(); // Observe what a listener missed by the interrupted publish receives next.
+    }
+    SECTION("the dispatcher publishes the reset before later rows") {
+        h.svc.reset_echo_header("next-echo");
+    }
+    h.ingest(running("next-echo", "__schema__|unverified_label"));
+    h.dispatched("next-echo", "echo");
+    h.ingest(running("next-echo", "late_value"));
+
+    std::string header;
+    std::string row;
+    for (const auto& e : h.seen) {
+        if (e.event_type == "output" && e.data.starts_with("<thead"))
+            header = e.data;
+        if (e.event_type == "output" && e.data.find("late_value") != std::string::npos)
+            row = e.data;
+    }
+    // Chromium replays these same fragments in a submitting and an observing tab.
+    const auto golden = [](const char* name) {
+        std::ifstream in(std::filesystem::path(YUZU_TEST_GOLDEN_DIR) / "echo-live-header" / name);
+        REQUIRE(in.is_open());
+        std::string html;
+        REQUIRE(std::getline(in, html).good());
+        return html;
+    };
+    CHECK(header == golden("header.html"));
+    CHECK(row == golden("row.html"));
+    CAPTURE(header, row);
+    CHECK(header.find("Waiting for schema") != std::string::npos);
+    REQUIRE_FALSE(row.empty());
+    CHECK(row.find("previous_label") == std::string::npos);
+    CHECK(row.find("unverified_label") == std::string::npos);
+
+    // A fast schema may arrive before the dispatch handler publishes its reset.
+    h.ingest(running("next-echo", "__schema__|verified_label"));
+    const auto before_reset = h.seen.size();
+    h.svc.reset_echo_header("next-echo");
+    CHECK(h.seen.size() == before_reset);
+    h.ingest(running("next-echo", "confirmed_value"));
+    REQUIRE(std::ranges::any_of(h.seen, [](const auto& e) {
+        return e.event_type == "output" && e.data.find("confirmed_value") != std::string::npos &&
+               e.data.find("verified_label</div><div class=\"detail-value\">confirmed_value") !=
+                   std::string::npos;
+    }));
+}
+
+TEST_CASE("the Echo console reports partial coverage on a successful terminal",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = "echo-1ee70006";
+    h.dispatched(id, "echo");
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_CONSTRAINED);
+    h.ingest(terminal);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    h.ingest(terminal);
+    std::lock_guard lock(h.bus_mu);
+    CHECK(std::ranges::count_if(h.seen, [&](const auto& event) {
+        return event.event_type == "echo-partial" && event.data == auth::AuthManager::sha256_hex(id);
+    }) == 1);
+    CHECK(std::ranges::any_of(h.seen, [](const auto& event) {
+        return event.event_type == "command-status" && event.data.find(">PARTIAL</span>") != std::string::npos;
+    }));
+}
+
+TEST_CASE("unindexed plugin output retains its reserved text when the dispatched action is present",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70005";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    for (const auto* output : {"__keepalive__", "__timing__|exec_ms=10"}) {
+        auto data = running(id, output);
+        data.set_action("sql");
+        h.ingest(data);
+    }
+    const auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_attempt_id.empty());
+        CHECK_FALSE(row.response_frame_count.has_value());
+        CHECK((row.output == "__keepalive__" || row.output == "__timing__|exec_ms=10"));
+    }
+}
+
+TEST_CASE("only RUNNING plugin frames can carry repaired output through either ingest path",
+          "[pg][server][response_provenance]") {
+    const bool direct = GENERATE(false, true);
+    INFO((direct ? "direct Subscribe path" : "gateway path"));
+    YUZU_REQUIRE_PG_DB_TPL(db, provenance_tpl);
+    Harness h(db.dsn(), direct);
+    const std::string id = std::string{test::kOrdinaryPlugin} + "-1ee70004";
+    const std::string attempt = "11111111-1212-4111-8111-123456789abc";
+    h.dispatched(id, test::kOrdinaryPlugin);
+    auto data = running(id, "readable");
+    data.set_response_frame_repaired(true);
+    h.ingest(data); // An agent unable to create an attempt UUID still supplies readable output.
+    data.set_response_attempt_id(attempt);
+    data.set_response_frame_position(1);
+    h.ingest(data);
+    auto terminal = frame(id, apb::CommandResponse::SUCCESS, "");
+    terminal.set_response_attempt_id(attempt);
+    terminal.set_response_frame_position(1);
+    terminal.set_plugin_result_status(apb::CommandResponse::PLUGIN_RESULT_OK);
+    terminal.set_response_completeness(apb::CommandResponse::RESPONSE_COMPLETENESS_FULL);
+    terminal.set_response_frame_repaired(true);
+    h.ingest(terminal);
+    auto rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_frame_repaired);
+        CHECK(row.output == "readable");
+        CHECK_FALSE(row.response_frame_count.has_value());
+    }
+    terminal.set_response_frame_repaired(false);
+    h.ingest(terminal);
+    h.ingest(terminal);
+    rows = h.all_rows(id);
+    REQUIRE(rows.size() == 2);
+    for (const auto& row : rows) {
+        CHECK(row.response_frame_repaired);
+        if (row.response_attempt_id == attempt) {
+            CHECK(row.response_frame_count == 1);
+            CHECK(row.response_completeness == 2);
+        }
+    }
 }

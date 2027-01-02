@@ -14,6 +14,8 @@
 
 ## How it works
 
+Echo SQL omits rows whose values collide with the pipe-delimited row format, preserves their neighbors, and reports `CONSTRAINED/PARTIAL` with `echo:sql_row_unrepresentable`. The trailer counts all observed rows. An ambiguous schema fails before output. Use a different alias or project `hex(value)` for binary and delimiter-bearing text.
+
 Echo is the agent's local telemetry warehouse. Each capture source has a collector that reads current
 OS state on a timer, compares it with the baseline saved at the previous tick and folds only the
 differences, as change events, into hourly, daily and monthly roll-up tiers in a SQLite database
@@ -613,9 +615,7 @@ interruptible, and a lost server connection is not a stop. One limit: the server
 `echo.source.purge` audit row is written at dispatch and carries no agent reply (the reply is in the command's
 response record). The routine weekly sweep backs off after a scan that does not finish: it is retried a day later
 (not at the next 15-minute pass) with the deadline doubled, 2 s, 4 s, then 8 s; a sweep an agent stop ended stamps
-nothing and counts nothing. A query over a retired `$<Source>_Live` name (`sql`) answers no rows with a
-`constrained` result status, so an empty answer is not mistaken for "nothing happened"; only the status enum reaches
-the server, and the retired table's name (`retired_table:<name>`) is in the agent's command log line.
+nothing and counts nothing. A query over a retired `$<Source>_Live` name fails with an unknown-table error.
 
 **`configure` replies and failed writes.** Every setting `configure` persists is checked. A write that fails
 (a busy database) stops the call with exit code 1 and an `error|` line. When earlier settings in the same
@@ -648,8 +648,7 @@ Echo sets a typed `plugin_result_status` in four places: `do_snapshot` calls
 collecting during a forced snapshot; `do_purge_source` sets the same status with
 `echo:purge_dictionary_pending` when the rows are gone but the dictionary sweep after them did not
 finish, or `echo:purge_wal_pending` when only the write-ahead-log checkpoint did not; `do_configure` sets it with `echo:configure_partial_commit` when a later write failed after
-earlier settings in the same call had persisted; and `do_sql` sets it with `retired_table:<name>` (several names comma-joined) when the
-translated query mentions a retired `<source>_live` shim view, whose answer is always empty. No other
+earlier settings in the same call had persisted. `do_sql` reports OK/FULL at the end of a query and CONSTRAINED/PARTIAL at its row limit. No other
 action — including `status`, `query`, `rollup`, `collect_fast`/`collect_slow`, and the early `db_`
 guard that every action shares — ever calls the setter, so the agent records the default
 `UNDECLARED` / `UNKNOWN` for everything else, exactly as every sample below shows.
@@ -660,7 +659,9 @@ guard that every action shares — ever calls the setter, so the agent records t
 | `CONSTRAINED` | `PARTIAL` | `echo:purge_dictionary_pending` | `purge_source` only, when the dictionary sweep after the row delete ran out of its deadline or failed: the rows are deleted, the strings of the purged rows stay until the weekly sweep, `dictionary_pending` is `true` in the JSON line and `dict_gc_starved_total` is incremented (not when an agent stop ended the sweep). |
 | `CONSTRAINED` | `PARTIAL` | `echo:purge_wal_pending` | `purge_source` only, when the dictionary is clean but the final `TRUNCATE` checkpoint found the write-ahead log pinned by a reader, or was skipped because the agent was stopping: the rows are deleted, `wal_checkpoint_pending` is `true` in the JSON line, and the purged pages stay in the log until a later checkpoint truncates it (a rerun of the purge does). |
 | `CONSTRAINED` | `PARTIAL` | `echo:configure_partial_commit` | `configure` only, when a write failed after at least one earlier setting in the same call persisted: the reply carries `partial\|applied\|<keys>` before the `error\|` line and exits 1; nothing persisted is the `error\|` line alone with the default status. |
-| `CONSTRAINED` | `PARTIAL` | `retired_table:<name>` | `sql` only, when the translated query names a retired `<source>_live` shim view in any spelling SQLite accepts (an empty relation kept so a stored query does not error): the rows and the `__total__\|0` line are unchanged; the status is what tells a schedule or result set that the table is retired rather than empty. Only the status enum reaches the server; the name is in the agent's command log line. |
+| `OK` | `FULL` | *(empty)* | `sql` reached the end of its result, including an exact 10,000-row answer. Historical undeclared status cannot establish complete coverage for quantified membership. |
+| `CONSTRAINED` | `PARTIAL` | `echo:sql_row_limit` | `sql` observed a row beyond its 10,000-row limit. It returns the first 10,000 rows. A query ending at exactly 10,000 rows completes without this status. Both replies carry `__total__\|10000`, which counts all observed rows including any withheld from display. |
+| `CONSTRAINED` | `PARTIAL` | `echo:sql_row_unrepresentable` | `sql` withheld data rows whose values cannot be rendered in the Echo row protocol. The reply includes representable rows and counts every observed row in its trailer. |
 | `UNDECLARED` (default) | `UNKNOWN` | *(empty)* | Every other action and every early-return path, including the `db_`-not-open guard. |
 | *(not a `set_result_status` call)* | *(n/a)* | `linux:netlink:remove:` | Not an action-level result status — the literal prefix of the per-row `evidence` column the Linux `removable` cursor-source writes on a normal `detached` device event (udev netlink), followed by the device name; the event itself is a successful capture, not a degraded read (`echo_removable_collector.cpp`). |
 | *(not a `set_result_status` call)* | *(n/a)* | `macos:diskarbitration:` | Same, on macOS: the literal prefix of `evidence` the DiskArbitration `removable` cursor-source writes on a normal `attached`/`detached` device event, followed by the BSD device name (`echo_removable_collector.cpp`). |

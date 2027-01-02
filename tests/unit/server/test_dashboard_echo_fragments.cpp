@@ -57,6 +57,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <nlohmann/json.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <cstddef>
 #include <functional>
@@ -1285,6 +1286,8 @@ TEST_CASE("echo-execute still broadcasts when scope is OMITTED entirely (CDX-R8-
     FragmentHarness h;
     auto res = h.post("/api/dashboard/echo-execute", "sql=SELECT+1");
     REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("X-Yuzu-Coverage-Key") ==
+          yuzu::server::auth::AuthManager::sha256_hex("cmd-1"));
     REQUIRE(h.calls.size() == 1);
     CHECK(h.calls[0].agent_ids.empty());
     CHECK(h.calls[0].scope_expr.empty());
@@ -1420,7 +1423,7 @@ TEST_CASE("echo-execute: an accepted query writes its success row and no denied 
 //
 // Re-enable and purge change a device's capture state (purge is Destructive), so each writes an
 // `attempted` row BEFORE the dispatch and refuses with nothing sent when that row is not
-// persisted. Their outcome and refusal rows, and the read-class Echo SQL send, proceed and mark
+// persisted. Echo SQL also requires an attempted row. Outcome and refusal rows mark
 // the response `Sec-Audit-Failed: true` instead.
 
 namespace {
@@ -1570,6 +1573,41 @@ TEST_CASE("fragment purge/reenable audit: refusal rows that are not persisted ke
             CHECK(out_of_scope->get_header_value("Sec-Audit-Failed") == "true");
             CHECK(h.calls.empty());
         }
+    }
+}
+
+TEST_CASE("echo-execute records an attempt before dispatch and rechecks the grant",
+          "[pg][server][dashboard][echo-execute][audit]") {
+    FragmentHarness h;
+    SECTION("accepted") {
+        REQUIRE(h.post("/api/dashboard/echo-execute", "sql=SELECT+123")->status == 200);
+        CHECK(h.order == std::vector<std::string>{"audit:echo.sql/attempted", "dispatch",
+                                                  "audit:echo.sql/success"});
+        CHECK(h.audit_detail("echo.sql", "attempted") == "Echo SQL");
+    }
+    SECTION("audit unavailable") {
+        h.audit_persists = fail_only("echo.sql", "attempted");
+        auto res = h.post("/api/dashboard/echo-execute", "sql=SELECT+123");
+        REQUIRE(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(contains(res->body, "audit_unavailable"));
+        CHECK(h.calls.empty());
+    }
+    SECTION("no devices reached") {
+        h.dispatch_sent = 0;
+        CHECK(h.post("/api/dashboard/echo-execute", "sql=SELECT+123")->status == 200);
+        CHECK(h.audit_detail("echo.sql", "failure") == "reason=no_agents_reached");
+        CHECK(h.audits_for("echo.sql", "success") == 0);
+    }
+    SECTION("permission withdrawn during audit") {
+        h.audit_persists = [&](const auto& row) {
+            if (row.result == "attempted")
+                h.perm_allow = false;
+            return true;
+        };
+        CHECK(h.post("/api/dashboard/echo-execute", "sql=SELECT+123")->status == 403);
+        CHECK(h.calls.empty());
+        CHECK(h.audit_detail("echo.sql", "failure") == "reason=permission_revoked");
     }
 }
 

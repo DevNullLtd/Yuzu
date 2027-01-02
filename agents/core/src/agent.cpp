@@ -19,6 +19,7 @@ __declspec(allocate(".CRT$XCB"))
 #include <yuzu/agent/dex_observer.hpp>
 #include <yuzu/agent/echo_db_legacy_rename.hpp> // tar.db -> echo.db adoption (boot, upgrade window)
 #include <yuzu/agent/guardian_engine.hpp>
+#include <yuzu/agent/identity_store.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/reconnect_backoff.hpp>
@@ -331,7 +332,7 @@ struct PluginContextImpl {
 // command to 1-per-command for most plugins.
 static constexpr size_t kOutputFlushThreshold = 64 * 1024; // 64 KB auto-flush
 
-// Commands (since process start) where a plugin output write was lost to an allocation failure.
+// Commands (since process start) where a plugin output write could not be buffered or delivered in full.
 // Process-wide so the heartbeat can carry it as `yuzu.output_dropped` (the agent exposes no
 // /metrics endpoint; yuzu_agent_plugin_output_dropped_total is agent-local).
 inline std::atomic<std::uint64_t> g_output_dropped_commands{0};
@@ -343,6 +344,7 @@ struct CommandContextImpl {
     // the dispatched action, stamped on every plugin-output flush; the final frame stamps
     // cmd.action() itself (command_frames.hpp; proto CommandResponse.action)
     std::string action;
+    ResponseFrameSequence response_frames;
     std::chrono::steady_clock::time_point start_time;
     // When the host stops waiting for this command (yuzu_ctx_time_left_ms). Set only for a call a
     // session helper runs; no daemon dispatch has one.
@@ -393,8 +395,17 @@ struct CommandContextImpl {
     // Read-time mapping: a dropped write is never reported OK/UNDECLARED. A worse reported status
     // (UNAVAILABLE / PERMISSION_DENIED) stands.
     void apply_output_drop() noexcept {
-        if (!output_dropped.load(std::memory_order_relaxed))
+        if (response_frames.any_repair)
+            result_completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        if (!output_dropped.load(std::memory_order_relaxed)) {
+            if (response_frames.any_repair && result_provenance.empty()) {
+                try {
+                    result_provenance = "host:output_repaired";
+                } catch (...) { // NOLINT(bugprone-empty-catch) -- the typed completeness survives OOM
+                }
+            }
             return;
+        }
         if (result_status == YUZU_RESULT_STATUS_UNDECLARED ||
             result_status == YUZU_RESULT_STATUS_OK)
             result_status = YUZU_RESULT_STATUS_CONSTRAINED;
@@ -448,6 +459,8 @@ struct CommandContextImpl {
                              replaced, yuzu::log_id_token(command_id), n);
         }
         std::lock_guard lock(buf_mu);
+        if (!scrubbed.empty())
+            response_frames.note_repair();
         size_t len = std::strlen(text);
         if (capture) {
             // Capture mode: append directly to the operator-owned buffer
@@ -480,6 +493,8 @@ struct CommandContextImpl {
         }
         // One plugin line is bounded so a frame never exceeds the server's receive limit.
         if (len > yuzu::agent::kMaxOutputLineBytes) {
+            response_frames.note_repair();
+            note_output_dropped();
             output_buffer.push_back(yuzu::agent::clamp_output_line(std::string_view{text, len}));
             output_buffer_bytes += output_buffer.back().size();
         } else {
@@ -526,10 +541,12 @@ private:
         output_buffer_bytes = 0;
 
         maybe_inject_alloc_failure(); // TEST SEAM: a failure AFTER the buffer was cleared
-        const auto resp = yuzu::agent::make_output_frame(command_id, action, std::move(combined));
+        auto resp = yuzu::agent::make_output_frame(command_id, action, std::move(combined));
+        response_frames.stamp_output(resp);
 
         std::lock_guard lock(*write_mu);
-        stream->Write(resp, grpc::WriteOptions());
+        if (!stream->Write(resp, grpc::WriteOptions()))
+            note_output_dropped();
     }
 };
 
@@ -1077,8 +1094,7 @@ public:
                           "counter");
         metrics_.counter("yuzu_agent_protective_commands_run_closing_total");
         metrics_.describe("yuzu_agent_plugin_output_dropped_total",
-                          "Commands where a plugin output write could not be buffered "
-                          "(allocation failure) and the result was marked constrained",
+                          "Commands where plugin output could not be buffered or streamed in full",
                           "counter");
         metrics_.describe("yuzu_agent_plugins_loaded", "Number of loaded plugins", "gauge");
         metrics_.describe(std::string{kBridgeEventsMetric},
@@ -3691,7 +3707,7 @@ public:
                                 tags["yuzu.ota_signature_refused"] =
                                     std::to_string(static_cast<int64_t>(refused));
                             }
-                            // WP07: plugin output writes lost to an allocation failure (the
+                            // WP07: plugin output writes lost during buffering or streaming (the
                             // command is reported constrained). Omitted while zero.
                             if (const auto dropped = g_output_dropped_commands.load(
                                     std::memory_order_relaxed);
@@ -5582,11 +5598,21 @@ private:
 
         metrics_.counter("yuzu_agent_commands_executed_total", {{"plugin", cmd.plugin()}})
             .increment();
+        std::string response_attempt;
+        try {
+            response_attempt = generate_uuid_v4();
+        } catch (const std::runtime_error&) {
+            // RNG unavailability must not block a dispatched command. Its unstamped
+            // output remains readable and cannot prove Full.
+            spdlog::warn("Command {} proceeding without response provenance: UUID generation failed",
+                         yuzu::log_id_token(cmd.command_id()));
+        }
         CommandContextImpl ctx_impl{
             .stream = stream,
             .write_mu = &stream_write_mu_,
             .command_id = cmd.command_id(),
             .action = cmd.action(),
+            .response_frames = {std::move(response_attempt)},
             .start_time = std::chrono::steady_clock::now(),
         };
 
@@ -5675,8 +5701,8 @@ private:
             metrics_.counter("yuzu_agent_plugin_output_dropped_total", {{"plugin", cmd.plugin()}})
                 .increment();
             // AFTER unwinding (the allocation failure is long gone): one loud line.
-            spdlog::error("Command {} plugin {}: a plugin output write was lost to an allocation "
-                          "failure; the result is reported constrained/partial",
+            spdlog::error("Command {} plugin {}: plugin output could not be buffered or streamed in full; "
+                          "the result is partial",
                           yuzu::log_id_token(cmd.command_id()), yuzu::log_id_token(cmd.plugin()));
         }
         YuzuResultStatus effective_result_status =
@@ -5702,6 +5728,12 @@ private:
             // outcome is already carried by status + exit_code. Consumers that
             // want a coarse status derive it at read time.
             final_resp.set_plugin_result_status(to_proto_result_status(ctx_impl.result_status));
+            auto completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_UNKNOWN;
+            if (ctx_impl.result_completeness == YUZU_RESULT_COMPLETENESS_FULL)
+                completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_FULL;
+            else if (ctx_impl.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
+                completeness = pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL;
+            ctx_impl.response_frames.stamp_terminal(final_resp, completeness);
 
             auto now_epoch = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())

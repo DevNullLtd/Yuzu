@@ -315,9 +315,11 @@ TEST_CASE("ResponseStore: query with limit and offset", "[pg][response_store]") 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     ResponseStore store(pool);
 
+    const auto same_second = static_cast<int64_t>(std::time(nullptr));
     for (int i = 0; i < 10; ++i) {
         StoredResponse resp;
         resp.instruction_id = "cmd-page";
+        resp.timestamp = same_second;
         resp.agent_id = "agent-1";
         resp.status = 1;
         resp.output = "row-" + std::to_string(i);
@@ -329,12 +331,29 @@ TEST_CASE("ResponseStore: query with limit and offset", "[pg][response_store]") 
     q.offset = 0;
     auto page1 = store.query("cmd-page", kAllRows, q);
     REQUIRE(page1.has_value());
-    CHECK(page1->size() == 3);
+    REQUIRE(page1->size() == 3);
 
     q.offset = 3;
     auto page2 = store.query("cmd-page", kAllRows, q);
     REQUIRE(page2.has_value());
-    CHECK(page2->size() == 3);
+    REQUIRE(page2->size() == 3);
+    CHECK(page1->front().output == "row-9");
+    CHECK(page1->back().output == "row-7");
+    CHECK(page2->front().output == "row-6");
+    CHECK(page2->back().output == "row-4");
+
+    StoredResponse late;
+    late.instruction_id = "cmd-page";
+    late.timestamp = same_second - 60;
+    late.agent_id = "agent-1";
+    late.status = 1;
+    late.output = "trailer";
+    store.store(late);
+    q.offset = 0;
+    REQUIRE(store.query("cmd-page", kAllRows, q)->front().output == "row-9");
+    q.order_by_id = true;
+    q.agent_id = late.agent_id;
+    REQUIRE(store.query("cmd-page", kAllRows, q)->front().output == "trailer");
 }
 
 // #2691 (Doomgoose finding #2): a negative limit bound raw into `LIMIT $N`
@@ -4277,6 +4296,167 @@ TEST_CASE("ResponseStore: migration v4 creates the per-pair index", "[pg][respon
                        "AND i.indrelid = 'response_store.responses'::regclass "
                        "AND i.indisvalid AND i.indpred IS NULL") ==
           "instruction_id,agent_id,status");
+}
+
+TEST_CASE("ResponseStore keeps terminal evidence scoped to one response attempt",
+          "[pg][response_store][response_provenance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    yuzu::MetricsRegistry metrics;
+    ResponseStore store{pool};
+    const std::string attempt = "12345678-1234-4123-8123-123456789000";
+    const std::string retry = "12345678-1234-4123-8123-123456789001";
+    using FR = ResponseStore::FinalizeResult;
+    using yuzu::server::StoreOutcome;
+    StoredResponse frame;
+    frame.instruction_id = "cmd";
+    frame.execution_id = "exec";
+    frame.agent_id = "device";
+    frame.output = "value";
+
+    SECTION("overlapping attempts and a legacy row retain independent evidence") {
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_attempt_id = retry;
+        frame.response_frame_position = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_attempt_id = attempt;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_position = 2;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        for (int i = 0; i < 2; ++i)
+            REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                                   attempt, 2, 1) == FR::Updated);
+        auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 4);
+        std::set<uint64_t> positions;
+        for (const auto& row : *rows) {
+            if (row.response_attempt_id == attempt) {
+                CHECK(row.status == 1);
+                CHECK(row.response_frame_count == 2);
+                CHECK(row.response_completeness == 1);
+                positions.insert(row.response_frame_position);
+            } else {
+                CHECK(row.status == 0);
+                CHECK_FALSE(row.response_frame_count);
+            }
+        }
+        CHECK(positions == std::set<uint64_t>{1, 2});
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 2, 2) == FR::Updated);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 2, 1) == FR::Updated);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1) == FR::Updated);
+        rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        for (const auto& row : *rows) {
+            if (row.response_attempt_id == attempt)
+                CHECK(row.response_completeness == 2);
+            else if (row.response_attempt_id == retry)
+                CHECK(row.status == 0);
+            else
+                CHECK(row.status == 1);
+        }
+    }
+    SECTION("zero-output terminal and its replay occupy one ordinary terminal row") {
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               0, 1) == FR::NoRow);
+        frame.response_attempt_id = attempt;
+        frame.status = 1;
+        frame.plugin_result_status = 1;
+        frame.output.clear();
+        frame.response_frame_count = 0;
+        frame.response_completeness = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               0, 1) == FR::Updated);
+        auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_frame_count == 0);
+        CHECK(rows->front().response_frame_position == 0);
+        CHECK(rows->front().response_completeness == 1);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                               2, 1) == FR::Updated);
+        rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_completeness == 0);
+    }
+    SECTION("sanitizing a stamped frame keeps its visible row and prevents a Full claim") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        frame.output = std::string("a\0b", 3);
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 1, 1) == FR::Updated);
+        const auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().output != frame.output);
+        CHECK(rows->front().response_frame_repaired);
+        CHECK(rows->front().response_completeness == 2);
+    }
+    SECTION("upgrading v6 preserves a conservative repair flag for existing partial frames") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                               attempt, 1, 2) == FR::Updated);
+        exec_sql(db.dsn(), "ALTER TABLE response_store.responses DROP COLUMN response_frame_repaired;"
+                           "UPDATE public.schema_meta SET version=6 WHERE store='response_store'");
+        ResponseStore upgraded{pool};
+        REQUIRE(upgraded.is_open());
+        const auto rows = upgraded.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().response_frame_repaired);
+        CHECK(rows->front().output == frame.output);
+    }
+    SECTION("an agent repair and a server-side byte cap remain attached to their own frames") {
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 1;
+        frame.response_frame_repaired = true;
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_repaired = false;
+        frame.response_frame_position = 2;
+        frame.output.assign(2ull * 1024 * 1024 + 1, 'x');
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        frame.response_frame_position = 3;
+        frame.output = "untouched";
+        REQUIRE(store.store(frame) == StoreOutcome::Stored);
+        for (int i = 0; i < 2; ++i)
+            REQUIRE(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1,
+                                                   attempt, 3, 1) == FR::Updated);
+        const auto rows = store.query_by_execution("exec", kAllRows);
+        REQUIRE(rows);
+        REQUIRE(rows->size() == 3);
+        for (const auto& row : *rows) {
+            CHECK(row.response_frame_repaired == (row.response_frame_position != 3));
+            CHECK(row.response_completeness == (row.response_frame_position == 3 ? 1 : 2));
+        }
+    }
+    SECTION("malformed UUIDs, zero data positions, and unrepresentable wire counters fail closed") {
+        frame.response_attempt_id = std::string(256, 'a');
+        frame.response_frame_position = 1;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_attempt_id = attempt;
+        frame.response_frame_position = 0;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_frame_position = std::numeric_limits<uint64_t>::max();
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        frame.response_frame_position = 1;
+        frame.response_completeness = 1;
+        CHECK(store.store(frame) == StoreOutcome::Failed);
+        store.set_metrics(&metrics);
+        CHECK(store.finalize_terminal_status(std::string("cmd\0x", 5), "device", 1, "", "exec", 1,
+                                             attempt, 1, 1) == FR::Error);
+        CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, "", 0, 1) == FR::Error);
+        CHECK(store.finalize_terminal_status("cmd", "device", 1, "", "exec", 1, attempt,
+                                             0, 42) == FR::Error);
+        CHECK(cap_dropped(metrics, "malformed_identity_field") == 3.0);
+    }
 }
 
 // Response ingest under pool contention (2026-12-12 load test: 641 of 1,000 answers stored at

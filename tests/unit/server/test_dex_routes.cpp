@@ -2603,7 +2603,8 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
         REQUIRE(pending);
         CHECK(pending->body.find("&amp;n=2") != std::string::npos); // re-poll bumps the attempt
 
-        fake_rows = {{"WS-1", 0,
+        fake_rows = {{"WS-1", 1, "__total__|2", ""}, {"other", 1, "__total__|999", ""},
+                     {"WS-1", 0,
                       "__schema__|hour_ts|cpu_avg|mem_avg|read_lat_us_avg|write_lat_us_avg\n"
                       "3600|33|44|0|0\n",
                       ""}};
@@ -2611,6 +2612,7 @@ TEST_CASE("DEX perf routes: dispatch, poll, degrade, and authz posture",
             sink.Get("/fragments/dex/device/perf/result?command_id=echo-deadbeef&agent_id=WS-1&n=1");
         REQUIRE(done);
         CHECK(done->body.find("<svg") != std::string::npos);
+        CHECK(done->body.find("1 row unreadable") != std::string::npos);
         CHECK(done->body.find("hx-trigger") == std::string::npos); // polling stopped
         // #4035: the poll route is where the parsed data actually reaches the
         // operator, so it must carry its own audit row (the dispatch's

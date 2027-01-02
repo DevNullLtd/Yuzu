@@ -987,7 +987,7 @@ static const ToolDef kTools[] = {
      "agent-claimed timestamp field, useful for spotting agent/server clock drift) "
      "(#2146 A2-R2).",
      R"j({"type":"object","properties":{"execution_id":{"type":"string","description":"Execution ID returned by execute_instruction; exact-correlation collect of just that dispatch. Takes precedence over instruction_id."},"instruction_id":{"type":"string","description":"Instruction ID (required when execution_id is omitted)"},"agent_id":{"type":"string"},"status":{"type":"integer","minimum":-1,"maximum":2147483647,"description":"CommandResponse status enum; omit or -1 for any. A non-integer, a value below -1 or above 2147483647 (including unsigned values beyond int64) is rejected (invalid params), never read as any"},"limit":{"type":"integer","default":100,"minimum":1,"maximum":1000,"description":"Rows to return, 1..1000 (default 100). A client that validates arguments against this schema rejects a value outside that range before sending it; the server itself clamps one that arrives (below 1 is served as 1, above 1000 as 1000) rather than rejecting it"}},"anyOf":[{"required":["execution_id"]},{"required":["instruction_id"]}]})j",
-     R"j({"type":"object","properties":{"responses":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","description":"The response row's own id"},"instruction_id":{"type":"string"},"agent_id":{"type":"string"},"execution_id":{"type":"string"},"status":{"type":"integer"},"output":{"type":"string"},"error_detail":{"type":"string"},"timestamp":{"type":"integer"},"plugin":{"type":"string"},"received_at_ms":{"type":"integer","description":"Server ingest wall-clock in epoch ms; 0 on legacy pre-v3 rows"}},"required":["id","instruction_id","agent_id","execution_id","status","output","error_detail","timestamp","plugin","received_at_ms"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) when the served row count equals the effective limit: more rows may exist past it, and a result of exactly the limit also sets it"},"retry_after_ms":{"type":"integer","description":"Present only when execution_id was supplied and its execution is confirmed non-terminal — minimum ms before polling again"}},"required":["responses"]})j"},
+     R"j({"type":"object","properties":{"responses":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","description":"The response row's own id"},"instruction_id":{"type":"string"},"agent_id":{"type":"string"},"execution_id":{"type":"string"},"status":{"type":"integer"},"output":{"type":"string"},"error_detail":{"type":"string"},"timestamp":{"type":"integer"},"plugin":{"type":"string"},"echo_partial":{"type":"boolean","description":"True on an Echo row with repaired output, constrained status or partial coverage. False does not prove a complete answer."},"received_at_ms":{"type":"integer","description":"Server ingest wall-clock in epoch ms; 0 on legacy pre-v3 rows"}},"required":["id","instruction_id","agent_id","execution_id","status","output","error_detail","timestamp","plugin","received_at_ms","echo_partial"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"},"result_truncated_by_cap":{"type":"boolean","description":"Present (true) when the served row count equals the effective limit: more rows may exist past it, and a result of exactly the limit also sets it"},"retry_after_ms":{"type":"integer","description":"Present only when execution_id was supplied and its execution is confirmed non-terminal — minimum ms before polling again"}},"required":["responses"]})j"},
 
     {"aggregate_responses",
      "Aggregate response data (COUNT, SUM, AVG, MIN, MAX) grouped by a column. `op_column` picks "
@@ -1938,7 +1938,7 @@ static const ToolDef kTools[] = {
      "RESULT_SET_STORE_FAULT_AFTER_DISPATCH (the store faulted after a real command "
      "already reached the fleet) carries no retry_after_ms and must NEVER be retried - "
      "poll executions for the outcome instead.",
-     R"j({"type":"object","properties":{"sql":{"type":"string","minLength":1,"maxLength":100000},"include_empty":{"type":"boolean","default":false,"description":"Include responders with zero matching rows in membership"},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members are the dispatch scope; omit to broadcast to every connected agent"},"name":{"type":"string","maxLength":256}},"required":["sql"]})j",
+     R"j({"type":"object","properties":{"sql":{"type":"string","minLength":1,"maxLength":100000},"matcher":{"type":"object","properties":{"kind":{"type":"string","enum":["any_response","echo_rows_ge","any","none","all","count_where"]},"where":{"type":"object","description":"Recursive row predicate, documented in docs/scope-walking-design.md under Row quantifiers on asynchronous producers. Use a column/op leaf, an and/or array of row predicates, or a not object containing one row predicate."},"n":{"type":"integer","minimum":0},"value_set":{"type":"array","items":{"type":"string"}},"column":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512}},"description":"A quantified matcher uses kind (any, none, all or count_where) and where. A row test supplies column and op: exists, eq or contains with a string value, or in with a string value_set. Compose row tests as {and:[...]}, {or:[...]} or {not:{...}}, up to 16 levels and 64 total predicates. count_where also requires comparison op eq/lt/le/gt/ge and nonnegative integer n. missing_value, malformed_value, row_bound and coverage_unproven remain unknown inside the expression. Only a final true selects the device. The legacy echo_rows_ge matcher on this producer accepts n=1. ALL and NONE match an empty Echo SQL answer only with terminal OK and Full declarations, a valid row count, and every numbered frame from one command attempt. Missing evidence leaves coverage unknown. At most 10,000 rows and 2 MiB of frames per answer. Undecidable answers are excluded and counted in agents_failed. Limit 65536 compact JSON bytes. Overrides include_empty."},"include_empty":{"type":"boolean","default":false,"description":"Include responders with zero matching rows in membership"},"parent_id":{"type":"string","maxLength":64,"description":"An owned result set whose CURRENT members are the dispatch scope; omit to broadcast to every connected agent"},"name":{"type":"string","maxLength":256}},"required":["sql"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
@@ -1988,7 +1988,7 @@ static const ToolDef kTools[] = {
      "RESULT_SET_STORE_FAULT_AFTER_DISPATCH (the store faulted after a real command "
      "already reached the fleet) carries no retry_after_ms and must NEVER be retried - "
      "poll executions for the outcome instead.",
-     R"j({"type":"object","properties":{"instruction_id":{"type":"string","minLength":1,"maxLength":256},"params":{"type":"object","additionalProperties":{"type":"string","maxLength":65536},"description":"InstructionDefinition parameters"},"matcher":{"type":"object","properties":{"column":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512}},"description":"Selects which responders join the set; omit to accept every responder. {kind:echo_rows_ge,n} needs n to be an integer from 1 to 2147483647. At most 65536 bytes as compact JSON"},"parent_id":{"type":"string","maxLength":64},"name":{"type":"string","maxLength":256}},"required":["instruction_id"]})j",
+     R"j({"type":"object","properties":{"instruction_id":{"type":"string","minLength":1,"maxLength":256},"params":{"type":"object","additionalProperties":{"type":"string","maxLength":65536},"description":"InstructionDefinition parameters"},"matcher":{"type":"object","properties":{"kind":{"type":"string","enum":["any_response","echo_rows_ge","any","none","all","count_where"]},"where":{"type":"object","description":"Recursive row predicate, documented in docs/scope-walking-design.md under Row quantifiers on asynchronous producers. Use a column/op leaf, an and/or array of row predicates, or a not object containing one row predicate."},"n":{"type":"integer","minimum":0},"value_set":{"type":"array","items":{"type":"string"}},"column":{"type":"string","maxLength":128},"op":{"type":"string","maxLength":32},"value":{"type":"string","maxLength":512}},"description":"A quantified matcher uses kind (any, none, all or count_where) and where. A row test supplies column and op: exists, eq or contains with a string value, or in with a string value_set. Compose row tests as {and:[...]}, {or:[...]} or {not:{...}}, up to 16 levels and 64 total predicates. count_where also requires comparison op eq/lt/le/gt/ge and nonnegative integer n. missing_value, malformed_value, row_bound and coverage_unproven remain unknown inside the expression. Only a final true selects the device. Ordinary instruction results do not attest complete coverage. JSON and declared-column rows can prove a witnessed match. An Echo-framed instruction result cannot establish coverage or a match through this producer. At most 10,000 rows and 2 MiB of frames per answer. Undecidable answers are excluded and counted in agents_failed. Limit 65536 compact JSON bytes. Omit to accept every responder. {kind:echo_rows_ge,n} needs n to be an integer from 1 to 2147483647. At most 65536 bytes as compact JSON"},"parent_id":{"type":"string","maxLength":64},"name":{"type":"string","maxLength":256}},"required":["instruction_id"]})j",
      R"j({"type":"object","properties":{)j" YUZU_MCP_RESULT_SET_ROW_PROPS
      R"j(},"required":[)j" YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j(]})j"},
 
@@ -21169,6 +21169,23 @@ McpServer::HandlerFn McpServer::build_handler(
                 return;
             }
 
+            const auto rs_matcher_valid = [&] {
+                if (!args.contains("matcher")) return true;
+                const auto error = tool_name == "create_result_set_from_echo_query"
+                                       ? rs_matcher::validate_echo_matcher(args.at("matcher"))
+                                       : rs_matcher::validate_matcher_object(args.at("matcher"));
+                if (!error) return true;
+                if (*error == rs_matcher::kMatcherFieldTooLargeMessage)
+                    reject_field_too_large(*error);
+                else if (*error == rs_matcher::kMatcherTooLargeMessage)
+                    reject_field_too_large("RESULT_SET_BAD_REQUEST: " + *error);
+                else
+                    res.set_content(error_response(id, kInvalidParams,
+                                                   "RESULT_SET_BAD_REQUEST: " + *error),
+                                    "application/json");
+                return false;
+            };
+
             if (tool_name == "create_result_set_from_echo_query") {
                 if (!perm_fn(req, res, "Execution", "Execute"))
                     return;
@@ -21245,6 +21262,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
+                if (!rs_matcher_valid()) return;
                 const bool include_empty = args.value("include_empty", false);
                 nlohmann::json matcher = include_empty
                                              ? nlohmann::json{{"kind", "any_response"}}
@@ -21253,6 +21271,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 nlohmann::json payload;
                 payload["sql"] = sql;
                 payload["include_empty"] = include_empty;
+                if (args.contains("matcher")) {
+                    matcher = args.at("matcher");
+                    payload["matcher"] = matcher;
+                }
                 if (args.contains("parent_id") && args["parent_id"].is_string())
                     payload["scope_input_id"] = args["parent_id"];
                 std::unordered_map<std::string, std::string> params{{"sql", sql}};
@@ -21311,27 +21333,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // anything is dispatched or stored, like the REST twin.
                     // A PRESENT matcher that is not a JSON object used to be dropped silently
                     // ("accept every responder"); it is refused now. Absent stays the default.
-                    if (args.contains("matcher")) {
-                        if (const auto bad =
-                                yuzu::server::rs_matcher::validate_matcher_object(args["matcher"])) {
-                            // A field or the whole matcher over its size bound is an input bound
-                            // like the fields above: counted and audited by the same responder.
-                            // The REST twin refuses both through this same check.
-                            if (*bad == yuzu::server::rs_matcher::kMatcherFieldTooLargeMessage) {
-                                reject_field_too_large(*bad);
-                                return;
-                            }
-                            if (*bad == yuzu::server::rs_matcher::kMatcherTooLargeMessage) {
-                                reject_field_too_large("RESULT_SET_BAD_REQUEST: " + *bad);
-                                return;
-                            }
-                            res.set_content(
-                                error_response(id, kInvalidParams,
-                                               "RESULT_SET_BAD_REQUEST: " + *bad),
-                                "application/json");
-                            return;
-                        }
-                    }
+                    if (!rs_matcher_valid()) return;
                     if (args.contains("params") && args["params"].is_object()) {
                         const auto& p = args["params"];
                         // #4353 follow-up, Gate 3 cpp-expert finding: this

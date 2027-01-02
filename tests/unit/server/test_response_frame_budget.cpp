@@ -23,15 +23,34 @@ FrameCapLimits small_limits() {
 }
 } // namespace
 
-TEST_CASE("frame budget: classify uses the status and the two agent sentinels only",
+TEST_CASE("frame budget: only agent control frames use the timing and keepalive budgets",
           "[frame_budget]") {
-    CHECK(classify_response_frame(false, "") == ResponseFrameKind::kTerminal);
-    CHECK(classify_response_frame(false, "__keepalive__") == ResponseFrameKind::kTerminal);
-    CHECK(classify_response_frame(true, "__timing__|exec=12") == ResponseFrameKind::kTiming);
-    CHECK(classify_response_frame(true, "__keepalive__") == ResponseFrameKind::kKeepalive);
-    CHECK(classify_response_frame(true, "__keepalive__ ") == ResponseFrameKind::kOutput);
-    CHECK(classify_response_frame(true, "row|1") == ResponseFrameKind::kOutput);
-    CHECK(classify_response_frame(true, "") == ResponseFrameKind::kOutput);
+    const auto classify = [](bool running, const std::string& output) {
+        using Response = ::yuzu::agent::v1::CommandResponse;
+        Response frame;
+        frame.set_status(running ? Response::RUNNING : Response::SUCCESS);
+        frame.set_output(output);
+        return classify_response_frame(frame);
+    };
+    CHECK(classify(false, "") == ResponseFrameKind::kTerminal);
+    CHECK(classify(false, "__keepalive__") == ResponseFrameKind::kTerminal);
+    CHECK(classify(true, "__timing__|exec=12") == ResponseFrameKind::kTiming);
+    CHECK(classify(true, "__keepalive__") == ResponseFrameKind::kKeepalive);
+    CHECK(classify(true, "__keepalive__ ") == ResponseFrameKind::kOutput);
+    CHECK(classify(true, "row|1") == ResponseFrameKind::kOutput);
+    CHECK(classify(true, "") == ResponseFrameKind::kOutput);
+
+    ::yuzu::agent::v1::CommandResponse frame;
+    frame.set_status(::yuzu::agent::v1::CommandResponse::RUNNING);
+    frame.set_output("__keepalive__");
+    frame.set_response_frame_position(1);
+    CHECK(classify_response_frame(frame) == ResponseFrameKind::kOutput);
+    frame.clear_response_frame_position();
+    frame.set_action("query");
+    CHECK(classify_response_frame(frame) == ResponseFrameKind::kOutput);
+    frame.clear_action();
+    frame.set_response_frame_repaired(true);
+    CHECK(classify_response_frame(frame) == ResponseFrameKind::kOutput);
 }
 
 TEST_CASE("frame budget: output frames past the budget are dropped, the first terminal never is",

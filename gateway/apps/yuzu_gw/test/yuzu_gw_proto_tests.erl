@@ -188,6 +188,24 @@ plugin_result_status_wire_roundtrip_test() ->
     ?assertEqual('PLUGIN_RESULT_PERMISSION_DENIED',
                  maps:get(plugin_result_status, Decoded)).
 
+response_provenance_wire_roundtrip_test() ->
+    Attempt = <<"ed805e86-9ed0-4948-9ad1-1e9dee0cb138">>,
+    Input = #{command_id => <<"query-1">>, status => 'SUCCESS',
+              response_attempt_id => Attempt, response_frame_position => 7,
+              response_completeness => 'RESPONSE_COMPLETENESS_FULL'},
+    Normalized = yuzu_gw_proto:encode_command_response(Input),
+    Wire = agent_pb:encode_msg(Normalized, 'yuzu.agent.v1.CommandResponse'),
+    Decoded = gateway_pb:decode_msg(Wire, 'yuzu.agent.v1.CommandResponse'),
+    ?assertEqual(Attempt, maps:get(response_attempt_id, Decoded)),
+    ?assertEqual(7, maps:get(response_frame_position, Decoded)),
+    ?assertEqual('RESPONSE_COMPLETENESS_FULL', maps:get(response_completeness, Decoded)),
+    Data = Input#{status := 'RUNNING', response_frame_repaired => true,
+                  response_completeness := 'RESPONSE_COMPLETENESS_UNKNOWN'},
+    Repaired = agent_pb:encode_msg(yuzu_gw_proto:encode_command_response(Data),
+                                   'yuzu.agent.v1.CommandResponse'),
+    ?assertEqual(true, maps:get(response_frame_repaired,
+                               gateway_pb:decode_msg(Repaired, 'yuzu.agent.v1.CommandResponse'))).
+
 encode_agent_event_connected_test() ->
     E = yuzu_gw_proto:encode_agent_event(<<"a1">>, connected, #{session_id => <<"s1">>}),
     ?assertEqual(<<"a1">>, maps:get(agent_id, E)),

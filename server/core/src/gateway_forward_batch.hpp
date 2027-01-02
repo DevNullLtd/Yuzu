@@ -308,9 +308,7 @@ public:
         // never gets here (refused above). A terminal frame is the agent's first (later ones are
         // refused above), which the budget always admits.
         const FrameCapVerdict cap = st.budget.admit(
-            terminal ? ResponseFrameKind::kTerminal
-                     : classify_response_frame(true, resp.response().output()),
-            PairFrameBudget::Clock::now(), frame_cap_);
+            classify_response_frame(resp.response()), PairFrameBudget::Clock::now(), frame_cap_);
         if (cap != FrameCapVerdict::kAdmit)
             return {Action::kDropCapped, false, false, cap, &st.budget};
         if (terminal) {

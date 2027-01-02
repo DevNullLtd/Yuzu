@@ -20,6 +20,7 @@
 -export(['enum_symbol_by_value_yuzu.gateway.v1.StreamStatusNotification.Event'/1, 'enum_value_by_symbol_yuzu.gateway.v1.StreamStatusNotification.Event'/1]).
 -export(['enum_symbol_by_value_yuzu.agent.v1.CommandResponse.Status'/1, 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.Status'/1]).
 -export(['enum_symbol_by_value_yuzu.agent.v1.CommandResponse.PluginResultStatus'/1, 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.PluginResultStatus'/1]).
+-export(['enum_symbol_by_value_yuzu.agent.v1.CommandResponse.ResponseCompleteness'/1, 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.ResponseCompleteness'/1]).
 -export(['enum_symbol_by_value_yuzu.common.v1.ScopeCombinator.Op'/1, 'enum_value_by_symbol_yuzu.common.v1.ScopeCombinator.Op'/1]).
 -export([get_service_names/0]).
 -export([get_service_def/1]).
@@ -55,8 +56,9 @@
 -type 'yuzu.gateway.v1.StreamStatusNotification.Event'() :: 'CONNECTED' | 'DISCONNECTED'.
 -type 'yuzu.agent.v1.CommandResponse.Status'() :: 'RUNNING' | 'SUCCESS' | 'FAILURE' | 'TIMEOUT' | 'REJECTED'.
 -type 'yuzu.agent.v1.CommandResponse.PluginResultStatus'() :: 'PLUGIN_RESULT_UNDECLARED' | 'PLUGIN_RESULT_OK' | 'PLUGIN_RESULT_UNAVAILABLE' | 'PLUGIN_RESULT_PERMISSION_DENIED' | 'PLUGIN_RESULT_CONSTRAINED'.
+-type 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'() :: 'RESPONSE_COMPLETENESS_UNKNOWN' | 'RESPONSE_COMPLETENESS_FULL' | 'RESPONSE_COMPLETENESS_PARTIAL'.
 -type 'yuzu.common.v1.ScopeCombinator.Op'() :: 'AND' | 'OR' | 'NOT'.
--export_type(['yuzu.gateway.v1.StreamStatusNotification.Event'/0, 'yuzu.agent.v1.CommandResponse.Status'/0, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'/0, 'yuzu.common.v1.ScopeCombinator.Op'/0]).
+-export_type(['yuzu.gateway.v1.StreamStatusNotification.Event'/0, 'yuzu.agent.v1.CommandResponse.Status'/0, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'/0, 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'/0, 'yuzu.common.v1.ScopeCombinator.Op'/0]).
 
 %% message types
 -type 'yuzu.gateway.v1.BatchHeartbeatRequest'() ::
@@ -162,7 +164,11 @@
         plugin                  => unicode:chardata(), % = 7, optional
         action                  => unicode:chardata(), % = 8, optional
         payload                 => iodata(),        % = 9, optional
-        plugin_result_status    => 'PLUGIN_RESULT_UNDECLARED' | 'PLUGIN_RESULT_OK' | 'PLUGIN_RESULT_UNAVAILABLE' | 'PLUGIN_RESULT_PERMISSION_DENIED' | 'PLUGIN_RESULT_CONSTRAINED' | integer() % = 10, optional, enum yuzu.agent.v1.CommandResponse.PluginResultStatus
+        plugin_result_status    => 'PLUGIN_RESULT_UNDECLARED' | 'PLUGIN_RESULT_OK' | 'PLUGIN_RESULT_UNAVAILABLE' | 'PLUGIN_RESULT_PERMISSION_DENIED' | 'PLUGIN_RESULT_CONSTRAINED' | integer(), % = 10, optional, enum yuzu.agent.v1.CommandResponse.PluginResultStatus
+        response_attempt_id     => unicode:chardata(), % = 11, optional
+        response_frame_position => non_neg_integer(), % = 12, optional, 64 bits
+        response_completeness   => 'RESPONSE_COMPLETENESS_UNKNOWN' | 'RESPONSE_COMPLETENESS_FULL' | 'RESPONSE_COMPLETENESS_PARTIAL' | integer(), % = 13, optional, enum yuzu.agent.v1.CommandResponse.ResponseCompleteness
+        response_frame_repaired => boolean() | 0 | 1 % = 14, optional
        }.
 
 -type 'yuzu.agent.v1.InventoryReport'() ::
@@ -1037,15 +1043,56 @@ encode_msg(Msg, MsgName, Opts) ->
                  end;
              _ -> B8
          end,
+    B10 = case M of
+              #{plugin_result_status := F10} ->
+                  begin
+                      TrF10 = id(F10, TrUserData),
+                      if TrF10 =:= 'PLUGIN_RESULT_UNDECLARED'; TrF10 =:= 0 -> B9;
+                         true -> 'e_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(TrF10, <<B9/binary, 80>>, TrUserData)
+                      end
+                  end;
+              _ -> B9
+          end,
+    B11 = case M of
+              #{response_attempt_id := F11} ->
+                  begin
+                      TrF11 = id(F11, TrUserData),
+                      case is_empty_string(TrF11) of
+                          true -> B10;
+                          false -> e_type_string(TrF11, <<B10/binary, 90>>, TrUserData)
+                      end
+                  end;
+              _ -> B10
+          end,
+    B12 = case M of
+              #{response_frame_position := F12} ->
+                  begin
+                      TrF12 = id(F12, TrUserData),
+                      if TrF12 =:= 0 -> B11;
+                         true -> e_varint(TrF12, <<B11/binary, 96>>, TrUserData)
+                      end
+                  end;
+              _ -> B11
+          end,
+    B13 = case M of
+              #{response_completeness := F13} ->
+                  begin
+                      TrF13 = id(F13, TrUserData),
+                      if TrF13 =:= 'RESPONSE_COMPLETENESS_UNKNOWN'; TrF13 =:= 0 -> B12;
+                         true -> 'e_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(TrF13, <<B12/binary, 104>>, TrUserData)
+                      end
+                  end;
+              _ -> B12
+          end,
     case M of
-        #{plugin_result_status := F10} ->
+        #{response_frame_repaired := F14} ->
             begin
-                TrF10 = id(F10, TrUserData),
-                if TrF10 =:= 'PLUGIN_RESULT_UNDECLARED'; TrF10 =:= 0 -> B9;
-                   true -> 'e_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(TrF10, <<B9/binary, 80>>, TrUserData)
+                TrF14 = id(F14, TrUserData),
+                if TrF14 =:= false -> B13;
+                   true -> e_type_bool(TrF14, <<B13/binary, 112>>, TrUserData)
                 end
             end;
-        _ -> B9
+        _ -> B13
     end.
 
 'encode_msg_yuzu.agent.v1.InventoryReport'(Msg, TrUserData) -> 'encode_msg_yuzu.agent.v1.InventoryReport'(Msg, <<>>, TrUserData).
@@ -1758,6 +1805,11 @@ encode_msg(Msg, MsgName, Opts) ->
 'e_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'('PLUGIN_RESULT_PERMISSION_DENIED', Bin, _TrUserData) -> <<Bin/binary, 3>>;
 'e_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'('PLUGIN_RESULT_CONSTRAINED', Bin, _TrUserData) -> <<Bin/binary, 4>>;
 'e_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(V, Bin, _TrUserData) -> e_varint(V, Bin).
+
+'e_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_UNKNOWN', Bin, _TrUserData) -> <<Bin/binary, 0>>;
+'e_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_FULL', Bin, _TrUserData) -> <<Bin/binary, 1>>;
+'e_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_PARTIAL', Bin, _TrUserData) -> <<Bin/binary, 2>>;
+'e_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(V, Bin, _TrUserData) -> e_varint(V, Bin).
 
 'e_enum_yuzu.common.v1.ScopeCombinator.Op'('AND', Bin, _TrUserData) -> <<Bin/binary, 0>>;
 'e_enum_yuzu.common.v1.ScopeCombinator.Op'('OR', Bin, _TrUserData) -> <<Bin/binary, 1>>;
@@ -3134,65 +3186,83 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
                                                        id(<<>>, TrUserData),
                                                        id(<<>>, TrUserData),
                                                        id('PLUGIN_RESULT_UNDECLARED', TrUserData),
+                                                       id(<<>>, TrUserData),
+                                                       id(0, TrUserData),
+                                                       id('RESPONSE_COMPLETENESS_UNKNOWN', TrUserData),
+                                                       id(false, TrUserData),
                                                        TrUserData).
 
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<42, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<58, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<66, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<74, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<80, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, _) ->
-    S1 = #{command_id => F@_1, status => F@_2, output => F@_3, exit_code => F@_4, plugin => F@_7, action => F@_8, payload => F@_9, plugin_result_status => F@_10},
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<42, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<58, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<66, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<74, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<80, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<90, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_attempt_id'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<96, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_frame_position'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<104, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_completeness'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<112, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_frame_repaired'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, _) ->
+    S1 = #{command_id => F@_1, status => F@_2, output => F@_3, exit_code => F@_4, plugin => F@_7, action => F@_8, payload => F@_9, plugin_result_status => F@_10, response_attempt_id => F@_11, response_frame_position => F@_12,
+           response_completeness => F@_13, response_frame_repaired => F@_14},
     S2 = if F@_5 == '$undef' -> S1;
             true -> S1#{error => F@_5}
          end,
     if F@_6 == '$undef' -> S2;
        true -> S2#{sent_at => F@_6}
     end;
-'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'dg_read_field_def_yuzu.agent.v1.CommandResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'dg_read_field_def_yuzu.agent.v1.CommandResponse'(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 32 - 7 ->
-    'dg_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 32 - 7 ->
+    'dg_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> 'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        16 -> 'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        26 -> 'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        32 -> 'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        42 -> 'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        50 -> 'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        58 -> 'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        66 -> 'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        74 -> 'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        80 -> 'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
+        10 -> 'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        16 -> 'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        26 -> 'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        32 -> 'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        42 -> 'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        50 -> 'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        58 -> 'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        66 -> 'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        74 -> 'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        80 -> 'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        90 -> 'd_field_yuzu.agent.v1.CommandResponse_response_attempt_id'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        96 -> 'd_field_yuzu.agent.v1.CommandResponse_response_frame_position'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        104 -> 'd_field_yuzu.agent.v1.CommandResponse_response_completeness'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+        112 -> 'd_field_yuzu.agent.v1.CommandResponse_response_frame_repaired'(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> 'skip_varint_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                1 -> 'skip_64_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                2 -> 'skip_length_delimited_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                3 -> 'skip_group_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                5 -> 'skip_32_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData)
+                0 -> 'skip_varint_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+                1 -> 'skip_64_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+                2 -> 'skip_length_delimited_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+                3 -> 'skip_group_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+                5 -> 'skip_32_yuzu.agent.v1.CommandResponse'(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData)
             end
     end;
-'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, _) ->
-    S1 = #{command_id => F@_1, status => F@_2, output => F@_3, exit_code => F@_4, plugin => F@_7, action => F@_8, payload => F@_9, plugin_result_status => F@_10},
+'dg_read_field_def_yuzu.agent.v1.CommandResponse'(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, _) ->
+    S1 = #{command_id => F@_1, status => F@_2, output => F@_3, exit_code => F@_4, plugin => F@_7, action => F@_8, payload => F@_9, plugin_result_status => F@_10, response_attempt_id => F@_11, response_frame_position => F@_12,
+           response_completeness => F@_13, response_frame_repaired => F@_14},
     S2 = if F@_5 == '$undef' -> S1;
             true -> S1#{error => F@_5}
          end,
@@ -3200,33 +3270,33 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
        true -> S2#{sent_at => F@_6}
     end.
 
-'d_field_yuzu.agent.v1.CommandResponse_command_id'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_command_id'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_command_id'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_command_id'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_command_id'(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_status'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_status'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_status'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_status'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_status'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = {id('d_enum_yuzu.agent.v1.CommandResponse.Status'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_output'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_output'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_output'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_output'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_output'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_exit_code'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_exit_code'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_exit_code'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_exit_code'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_exit_code'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = {begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end, Rest},
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_error'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_error'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, Prev, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_error'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_error'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_error'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, Prev, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id('decode_msg_yuzu.common.v1.ErrorDetail'(Bs, TrUserData), TrUserData), Rest2} end,
     'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF,
                                                        0,
@@ -3244,11 +3314,15 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
                                                        F@_8,
                                                        F@_9,
                                                        F@_10,
+                                                       F@_11,
+                                                       F@_12,
+                                                       F@_13,
+                                                       F@_14,
                                                        TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_sent_at'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_sent_at'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_sent_at'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_sent_at'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_sent_at'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id('decode_msg_yuzu.common.v1.Timestamp'(Bs, TrUserData), TrUserData), Rest2} end,
     'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF,
                                                        0,
@@ -3266,53 +3340,81 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
                                                        F@_8,
                                                        F@_9,
                                                        F@_10,
+                                                       F@_11,
+                                                       F@_12,
+                                                       F@_13,
+                                                       F@_14,
                                                        TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_plugin'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_plugin'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_plugin'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_plugin'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_plugin'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_action'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_action'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_action'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_action'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_action'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_payload'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_payload'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_payload'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_payload'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_payload'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'d_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'d_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_plugin_result_status'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {NewFValue, RestF} = {id('d_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, NewFValue, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, NewFValue, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'skip_varint_yuzu.agent.v1.CommandResponse'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'skip_varint_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'skip_varint_yuzu.agent.v1.CommandResponse'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+'d_field_yuzu.agent.v1.CommandResponse_response_attempt_id'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_attempt_id'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_response_attempt_id'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, _, F@_12, F@_13, F@_14, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, NewFValue, F@_12, F@_13, F@_14, TrUserData).
 
-'skip_length_delimited_yuzu.agent.v1.CommandResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    'skip_length_delimited_yuzu.agent.v1.CommandResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-'skip_length_delimited_yuzu.agent.v1.CommandResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'d_field_yuzu.agent.v1.CommandResponse_response_frame_position'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_frame_position'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_response_frame_position'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, _, F@_13, F@_14, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 18446744073709551615, TrUserData), Rest},
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, NewFValue, F@_13, F@_14, TrUserData).
+
+'d_field_yuzu.agent.v1.CommandResponse_response_completeness'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_completeness'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_response_completeness'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, _, F@_14, TrUserData) ->
+    {NewFValue, RestF} = {id('d_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, NewFValue, F@_14, TrUserData).
+
+'d_field_yuzu.agent.v1.CommandResponse_response_frame_repaired'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'd_field_yuzu.agent.v1.CommandResponse_response_frame_repaired'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'d_field_yuzu.agent.v1.CommandResponse_response_frame_repaired'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, _, TrUserData) ->
+    {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, NewFValue, TrUserData).
+
+'skip_varint_yuzu.agent.v1.CommandResponse'(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'skip_varint_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'skip_varint_yuzu.agent.v1.CommandResponse'(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
+
+'skip_length_delimited_yuzu.agent.v1.CommandResponse'(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) when N < 57 ->
+    'skip_length_delimited_yuzu.agent.v1.CommandResponse'(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData);
+'skip_length_delimited_yuzu.agent.v1.CommandResponse'(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'skip_group_yuzu.agent.v1.CommandResponse'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+'skip_group_yuzu.agent.v1.CommandResponse'(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'skip_32_yuzu.agent.v1.CommandResponse'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+'skip_32_yuzu.agent.v1.CommandResponse'(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
-'skip_64_yuzu.agent.v1.CommandResponse'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+'skip_64_yuzu.agent.v1.CommandResponse'(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData) ->
+    'dfp_read_field_def_yuzu.agent.v1.CommandResponse'(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, F@_12, F@_13, F@_14, TrUserData).
 
 'decode_msg_yuzu.agent.v1.InventoryReport'(Bin, TrUserData) ->
     'dfp_read_field_def_yuzu.agent.v1.InventoryReport'(Bin,
@@ -4348,6 +4450,11 @@ decode_msg_2_doit('yuzu.common.v1.ScopeCombinator', Bin, TrUserData) -> id('deco
 'd_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(4) -> 'PLUGIN_RESULT_CONSTRAINED';
 'd_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(V) -> V.
 
+'d_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(0) -> 'RESPONSE_COMPLETENESS_UNKNOWN';
+'d_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(1) -> 'RESPONSE_COMPLETENESS_FULL';
+'d_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(2) -> 'RESPONSE_COMPLETENESS_PARTIAL';
+'d_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(V) -> V.
+
 'd_enum_yuzu.common.v1.ScopeCombinator.Op'(0) -> 'AND';
 'd_enum_yuzu.common.v1.ScopeCombinator.Op'(1) -> 'OR';
 'd_enum_yuzu.common.v1.ScopeCombinator.Op'(2) -> 'NOT';
@@ -4842,10 +4949,30 @@ merge_msgs(Prev, New, MsgName, Opts) ->
               {#{payload := PFpayload}, _} -> S9#{payload => PFpayload};
               _ -> S9
           end,
+    S11 = case {PMsg, NMsg} of
+              {_, #{plugin_result_status := NFplugin_result_status}} -> S10#{plugin_result_status => NFplugin_result_status};
+              {#{plugin_result_status := PFplugin_result_status}, _} -> S10#{plugin_result_status => PFplugin_result_status};
+              _ -> S10
+          end,
+    S12 = case {PMsg, NMsg} of
+              {_, #{response_attempt_id := NFresponse_attempt_id}} -> S11#{response_attempt_id => NFresponse_attempt_id};
+              {#{response_attempt_id := PFresponse_attempt_id}, _} -> S11#{response_attempt_id => PFresponse_attempt_id};
+              _ -> S11
+          end,
+    S13 = case {PMsg, NMsg} of
+              {_, #{response_frame_position := NFresponse_frame_position}} -> S12#{response_frame_position => NFresponse_frame_position};
+              {#{response_frame_position := PFresponse_frame_position}, _} -> S12#{response_frame_position => PFresponse_frame_position};
+              _ -> S12
+          end,
+    S14 = case {PMsg, NMsg} of
+              {_, #{response_completeness := NFresponse_completeness}} -> S13#{response_completeness => NFresponse_completeness};
+              {#{response_completeness := PFresponse_completeness}, _} -> S13#{response_completeness => PFresponse_completeness};
+              _ -> S13
+          end,
     case {PMsg, NMsg} of
-        {_, #{plugin_result_status := NFplugin_result_status}} -> S10#{plugin_result_status => NFplugin_result_status};
-        {#{plugin_result_status := PFplugin_result_status}, _} -> S10#{plugin_result_status => PFplugin_result_status};
-        _ -> S10
+        {_, #{response_frame_repaired := NFresponse_frame_repaired}} -> S14#{response_frame_repaired => NFresponse_frame_repaired};
+        {#{response_frame_repaired := PFresponse_frame_repaired}, _} -> S14#{response_frame_repaired => PFresponse_frame_repaired};
+        _ -> S14
     end.
 
 -compile({nowarn_unused_function,'merge_msg_yuzu.agent.v1.InventoryReport'/3}).
@@ -5642,6 +5769,22 @@ verify_msg(Msg, MsgName, Opts) ->
         #{plugin_result_status := F10} -> 'v_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(F10, [plugin_result_status | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{response_attempt_id := F11} -> v_type_string(F11, [response_attempt_id | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{response_frame_position := F12} -> v_type_uint64(F12, [response_frame_position | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{response_completeness := F13} -> 'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(F13, [response_completeness | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{response_frame_repaired := F14} -> v_type_bool(F14, [response_frame_repaired | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (command_id) -> ok;
                       (status) -> ok;
                       (output) -> ok;
@@ -5652,6 +5795,10 @@ verify_msg(Msg, MsgName, Opts) ->
                       (action) -> ok;
                       (payload) -> ok;
                       (plugin_result_status) -> ok;
+                      (response_attempt_id) -> ok;
+                      (response_frame_position) -> ok;
+                      (response_completeness) -> ok;
+                      (response_frame_repaired) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -6066,6 +6213,14 @@ verify_msg(Msg, MsgName, Opts) ->
 'v_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
 'v_enum_yuzu.agent.v1.CommandResponse.PluginResultStatus'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, X, Path).
 
+-compile({nowarn_unused_function,'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'/3}).
+-dialyzer({nowarn_function,'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'/3}).
+'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_UNKNOWN', _Path, _TrUserData) -> ok;
+'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_FULL', _Path, _TrUserData) -> ok;
+'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_PARTIAL', _Path, _TrUserData) -> ok;
+'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
+'v_enum_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'}, X, Path).
+
 -compile({nowarn_unused_function,'v_enum_yuzu.common.v1.ScopeCombinator.Op'/3}).
 -dialyzer({nowarn_function,'v_enum_yuzu.common.v1.ScopeCombinator.Op'/3}).
 'v_enum_yuzu.common.v1.ScopeCombinator.Op'('AND', _Path, _TrUserData) -> ok;
@@ -6091,6 +6246,12 @@ v_type_int64(X, Path, _TrUserData) -> mk_type_error({bad_integer, int64, signed,
 v_type_uint32(N, _Path, _TrUserData) when is_integer(N), 0 =< N, N =< 4294967295 -> ok;
 v_type_uint32(N, Path, _TrUserData) when is_integer(N) -> mk_type_error({value_out_of_range, uint32, unsigned, 32}, N, Path);
 v_type_uint32(X, Path, _TrUserData) -> mk_type_error({bad_integer, uint32, unsigned, 32}, X, Path).
+
+-compile({nowarn_unused_function,v_type_uint64/3}).
+-dialyzer({nowarn_function,v_type_uint64/3}).
+v_type_uint64(N, _Path, _TrUserData) when is_integer(N), 0 =< N, N =< 18446744073709551615 -> ok;
+v_type_uint64(N, Path, _TrUserData) when is_integer(N) -> mk_type_error({value_out_of_range, uint64, unsigned, 64}, N, Path);
+v_type_uint64(X, Path, _TrUserData) -> mk_type_error({bad_integer, uint64, unsigned, 64}, X, Path).
 
 -compile({nowarn_unused_function,v_type_bool/3}).
 -dialyzer({nowarn_function,v_type_bool/3}).
@@ -6300,6 +6461,7 @@ get_msg_defs() ->
     [{{enum, 'yuzu.gateway.v1.StreamStatusNotification.Event'}, [{'CONNECTED', 0}, {'DISCONNECTED', 1}]},
      {{enum, 'yuzu.agent.v1.CommandResponse.Status'}, [{'RUNNING', 0}, {'SUCCESS', 1}, {'FAILURE', 2}, {'TIMEOUT', 3}, {'REJECTED', 4}]},
      {{enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, [{'PLUGIN_RESULT_UNDECLARED', 0}, {'PLUGIN_RESULT_OK', 1}, {'PLUGIN_RESULT_UNAVAILABLE', 2}, {'PLUGIN_RESULT_PERMISSION_DENIED', 3}, {'PLUGIN_RESULT_CONSTRAINED', 4}]},
+     {{enum, 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'}, [{'RESPONSE_COMPLETENESS_UNKNOWN', 0}, {'RESPONSE_COMPLETENESS_FULL', 1}, {'RESPONSE_COMPLETENESS_PARTIAL', 2}]},
      {{enum, 'yuzu.common.v1.ScopeCombinator.Op'}, [{'AND', 0}, {'OR', 1}, {'NOT', 2}]},
      {{msg, 'yuzu.gateway.v1.BatchHeartbeatRequest'},
       [#{name => heartbeats, fnum => 1, rnum => 2, type => {msg, 'yuzu.agent.v1.HeartbeatRequest'}, occurrence => repeated, opts => []}, #{name => gateway_node, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}]},
@@ -6376,7 +6538,11 @@ get_msg_defs() ->
        #{name => plugin, fnum => 7, rnum => 8, type => string, occurrence => optional, opts => []},
        #{name => action, fnum => 8, rnum => 9, type => string, occurrence => optional, opts => []},
        #{name => payload, fnum => 9, rnum => 10, type => bytes, occurrence => optional, opts => []},
-       #{name => plugin_result_status, fnum => 10, rnum => 11, type => {enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, occurrence => optional, opts => []}]},
+       #{name => plugin_result_status, fnum => 10, rnum => 11, type => {enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, occurrence => optional, opts => []},
+       #{name => response_attempt_id, fnum => 11, rnum => 12, type => string, occurrence => optional, opts => []},
+       #{name => response_frame_position, fnum => 12, rnum => 13, type => uint64, occurrence => optional, opts => []},
+       #{name => response_completeness, fnum => 13, rnum => 14, type => {enum, 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'}, occurrence => optional, opts => []},
+       #{name => response_frame_repaired, fnum => 14, rnum => 15, type => bool, occurrence => optional, opts => []}]},
      {{msg, 'yuzu.agent.v1.InventoryReport'},
       [#{name => session_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
        #{name => collected_at, fnum => 2, rnum => 3, type => {msg, 'yuzu.common.v1.Timestamp'}, occurrence => optional, opts => []},
@@ -6494,7 +6660,8 @@ get_msg_or_group_names() ->
      'yuzu.common.v1.ScopeCombinator'].
 
 
-get_enum_names() -> ['yuzu.gateway.v1.StreamStatusNotification.Event', 'yuzu.agent.v1.CommandResponse.Status', 'yuzu.agent.v1.CommandResponse.PluginResultStatus', 'yuzu.common.v1.ScopeCombinator.Op'].
+get_enum_names() ->
+    ['yuzu.gateway.v1.StreamStatusNotification.Event', 'yuzu.agent.v1.CommandResponse.Status', 'yuzu.agent.v1.CommandResponse.PluginResultStatus', 'yuzu.agent.v1.CommandResponse.ResponseCompleteness', 'yuzu.common.v1.ScopeCombinator.Op'].
 
 
 fetch_msg_def(MsgName) ->
@@ -6586,7 +6753,11 @@ find_msg_def('yuzu.agent.v1.CommandResponse') ->
      #{name => plugin, fnum => 7, rnum => 8, type => string, occurrence => optional, opts => []},
      #{name => action, fnum => 8, rnum => 9, type => string, occurrence => optional, opts => []},
      #{name => payload, fnum => 9, rnum => 10, type => bytes, occurrence => optional, opts => []},
-     #{name => plugin_result_status, fnum => 10, rnum => 11, type => {enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, occurrence => optional, opts => []}];
+     #{name => plugin_result_status, fnum => 10, rnum => 11, type => {enum, 'yuzu.agent.v1.CommandResponse.PluginResultStatus'}, occurrence => optional, opts => []},
+     #{name => response_attempt_id, fnum => 11, rnum => 12, type => string, occurrence => optional, opts => []},
+     #{name => response_frame_position, fnum => 12, rnum => 13, type => uint64, occurrence => optional, opts => []},
+     #{name => response_completeness, fnum => 13, rnum => 14, type => {enum, 'yuzu.agent.v1.CommandResponse.ResponseCompleteness'}, occurrence => optional, opts => []},
+     #{name => response_frame_repaired, fnum => 14, rnum => 15, type => bool, occurrence => optional, opts => []}];
 find_msg_def('yuzu.agent.v1.InventoryReport') ->
     [#{name => session_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
      #{name => collected_at, fnum => 2, rnum => 3, type => {msg, 'yuzu.common.v1.Timestamp'}, occurrence => optional, opts => []},
@@ -6647,6 +6818,7 @@ find_msg_def(_) -> error.
 find_enum_def('yuzu.gateway.v1.StreamStatusNotification.Event') -> [{'CONNECTED', 0}, {'DISCONNECTED', 1}];
 find_enum_def('yuzu.agent.v1.CommandResponse.Status') -> [{'RUNNING', 0}, {'SUCCESS', 1}, {'FAILURE', 2}, {'TIMEOUT', 3}, {'REJECTED', 4}];
 find_enum_def('yuzu.agent.v1.CommandResponse.PluginResultStatus') -> [{'PLUGIN_RESULT_UNDECLARED', 0}, {'PLUGIN_RESULT_OK', 1}, {'PLUGIN_RESULT_UNAVAILABLE', 2}, {'PLUGIN_RESULT_PERMISSION_DENIED', 3}, {'PLUGIN_RESULT_CONSTRAINED', 4}];
+find_enum_def('yuzu.agent.v1.CommandResponse.ResponseCompleteness') -> [{'RESPONSE_COMPLETENESS_UNKNOWN', 0}, {'RESPONSE_COMPLETENESS_FULL', 1}, {'RESPONSE_COMPLETENESS_PARTIAL', 2}];
 find_enum_def('yuzu.common.v1.ScopeCombinator.Op') -> [{'AND', 0}, {'OR', 1}, {'NOT', 2}];
 find_enum_def(_) -> error.
 
@@ -6654,12 +6826,14 @@ find_enum_def(_) -> error.
 enum_symbol_by_value('yuzu.gateway.v1.StreamStatusNotification.Event', Value) -> 'enum_symbol_by_value_yuzu.gateway.v1.StreamStatusNotification.Event'(Value);
 enum_symbol_by_value('yuzu.agent.v1.CommandResponse.Status', Value) -> 'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.Status'(Value);
 enum_symbol_by_value('yuzu.agent.v1.CommandResponse.PluginResultStatus', Value) -> 'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.PluginResultStatus'(Value);
+enum_symbol_by_value('yuzu.agent.v1.CommandResponse.ResponseCompleteness', Value) -> 'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(Value);
 enum_symbol_by_value('yuzu.common.v1.ScopeCombinator.Op', Value) -> 'enum_symbol_by_value_yuzu.common.v1.ScopeCombinator.Op'(Value).
 
 
 enum_value_by_symbol('yuzu.gateway.v1.StreamStatusNotification.Event', Sym) -> 'enum_value_by_symbol_yuzu.gateway.v1.StreamStatusNotification.Event'(Sym);
 enum_value_by_symbol('yuzu.agent.v1.CommandResponse.Status', Sym) -> 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.Status'(Sym);
 enum_value_by_symbol('yuzu.agent.v1.CommandResponse.PluginResultStatus', Sym) -> 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.PluginResultStatus'(Sym);
+enum_value_by_symbol('yuzu.agent.v1.CommandResponse.ResponseCompleteness', Sym) -> 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(Sym);
 enum_value_by_symbol('yuzu.common.v1.ScopeCombinator.Op', Sym) -> 'enum_value_by_symbol_yuzu.common.v1.ScopeCombinator.Op'(Sym).
 
 
@@ -6695,6 +6869,15 @@ enum_value_by_symbol('yuzu.common.v1.ScopeCombinator.Op', Sym) -> 'enum_value_by
 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.PluginResultStatus'('PLUGIN_RESULT_UNAVAILABLE') -> 2;
 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.PluginResultStatus'('PLUGIN_RESULT_PERMISSION_DENIED') -> 3;
 'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.PluginResultStatus'('PLUGIN_RESULT_CONSTRAINED') -> 4.
+
+'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(0) -> 'RESPONSE_COMPLETENESS_UNKNOWN';
+'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(1) -> 'RESPONSE_COMPLETENESS_FULL';
+'enum_symbol_by_value_yuzu.agent.v1.CommandResponse.ResponseCompleteness'(2) -> 'RESPONSE_COMPLETENESS_PARTIAL'.
+
+
+'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_UNKNOWN') -> 0;
+'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_FULL') -> 1;
+'enum_value_by_symbol_yuzu.agent.v1.CommandResponse.ResponseCompleteness'('RESPONSE_COMPLETENESS_PARTIAL') -> 2.
 
 'enum_symbol_by_value_yuzu.common.v1.ScopeCombinator.Op'(0) -> 'AND';
 'enum_symbol_by_value_yuzu.common.v1.ScopeCombinator.Op'(1) -> 'OR';
@@ -6876,6 +7059,7 @@ msg_name_to_fqbin(E) -> error({gpb_error, {badmsg, E}}).
 fqbin_to_enum_name(<<"yuzu.gateway.v1.StreamStatusNotification.Event">>) -> 'yuzu.gateway.v1.StreamStatusNotification.Event';
 fqbin_to_enum_name(<<"yuzu.agent.v1.CommandResponse.Status">>) -> 'yuzu.agent.v1.CommandResponse.Status';
 fqbin_to_enum_name(<<"yuzu.agent.v1.CommandResponse.PluginResultStatus">>) -> 'yuzu.agent.v1.CommandResponse.PluginResultStatus';
+fqbin_to_enum_name(<<"yuzu.agent.v1.CommandResponse.ResponseCompleteness">>) -> 'yuzu.agent.v1.CommandResponse.ResponseCompleteness';
 fqbin_to_enum_name(<<"yuzu.common.v1.ScopeCombinator.Op">>) -> 'yuzu.common.v1.ScopeCombinator.Op';
 fqbin_to_enum_name(E) -> error({gpb_error, {badenum, E}}).
 
@@ -6883,6 +7067,7 @@ fqbin_to_enum_name(E) -> error({gpb_error, {badenum, E}}).
 enum_name_to_fqbin('yuzu.gateway.v1.StreamStatusNotification.Event') -> <<"yuzu.gateway.v1.StreamStatusNotification.Event">>;
 enum_name_to_fqbin('yuzu.agent.v1.CommandResponse.Status') -> <<"yuzu.agent.v1.CommandResponse.Status">>;
 enum_name_to_fqbin('yuzu.agent.v1.CommandResponse.PluginResultStatus') -> <<"yuzu.agent.v1.CommandResponse.PluginResultStatus">>;
+enum_name_to_fqbin('yuzu.agent.v1.CommandResponse.ResponseCompleteness') -> <<"yuzu.agent.v1.CommandResponse.ResponseCompleteness">>;
 enum_name_to_fqbin('yuzu.common.v1.ScopeCombinator.Op') -> <<"yuzu.common.v1.ScopeCombinator.Op">>;
 enum_name_to_fqbin(E) -> error({gpb_error, {badenum, E}}).
 
@@ -6965,7 +7150,7 @@ get_rpc_containment(P) -> error({gpb_error, {badproto, P}}).
 
 
 get_enum_containment("gateway") -> ['yuzu.gateway.v1.StreamStatusNotification.Event'];
-get_enum_containment("agent") -> ['yuzu.agent.v1.CommandResponse.PluginResultStatus', 'yuzu.agent.v1.CommandResponse.Status'];
+get_enum_containment("agent") -> ['yuzu.agent.v1.CommandResponse.PluginResultStatus', 'yuzu.agent.v1.CommandResponse.ResponseCompleteness', 'yuzu.agent.v1.CommandResponse.Status'];
 get_enum_containment("common") -> ['yuzu.common.v1.ScopeCombinator.Op'];
 get_enum_containment(P) -> error({gpb_error, {badproto, P}}).
 
@@ -7006,6 +7191,7 @@ get_proto_by_service_name_as_fqbin(E) -> error({gpb_error, {badservice, E}}).
 
 get_proto_by_enum_name_as_fqbin(<<"yuzu.common.v1.ScopeCombinator.Op">>) -> "common";
 get_proto_by_enum_name_as_fqbin(<<"yuzu.agent.v1.CommandResponse.Status">>) -> "agent";
+get_proto_by_enum_name_as_fqbin(<<"yuzu.agent.v1.CommandResponse.ResponseCompleteness">>) -> "agent";
 get_proto_by_enum_name_as_fqbin(<<"yuzu.agent.v1.CommandResponse.PluginResultStatus">>) -> "agent";
 get_proto_by_enum_name_as_fqbin(<<"yuzu.gateway.v1.StreamStatusNotification.Event">>) -> "gateway";
 get_proto_by_enum_name_as_fqbin(E) -> error({gpb_error, {badenum, E}}).

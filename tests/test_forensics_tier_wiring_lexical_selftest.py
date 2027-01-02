@@ -304,7 +304,7 @@ def main() -> int:
         "prov-audit-by-resolved-plugin": ("agent_service_impl.cpp",
                                           "(void)audit_registry_frame(agent_id, resp, plugin);"),
         "prov-live-output-by-resolved-plugin": ("agent_service_impl.cpp",
-                                                "publish_output_rows(agent_id, plugin, resp.output());"),
+                                                "publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());"),
         "prov-chokepoint-records-once": ("server.cpp", "agent_service_.record_command_dispatch(c, p, a, e);"),
         "prov-finalize-one-caller": ("server.cpp",
                                     "auto f2 = yuzu::server::detail::finalize_classified_command(c, d);"),
@@ -318,6 +318,14 @@ def main() -> int:
         "prov-tracker-scrub-by-recorded-plugin": ("execution_tracker.cpp",
                                                   'const char* kSql = "split_part(command_id, 1)";'),
     }
+    # A numbered plugin row whose literal value resembles a keepalive must still
+    # perform the normal provenance lookup on both direct and relayed paths.
+    guard = 'resolve_response_provenance(resp.command_id(), unnumbered_control_frame(resp) && '
+    expect(asrc.count(guard) == 2, "direct and relayed lookups carry the same keepalive guard")
+    unguarded = asrc.replace(guard, 'resolve_response_provenance(resp.command_id(), ', 1)
+    expect("prov-resolved-once-per-frame" in ids(g.provenance_problems(unguarded, psources)),
+           "removing a numbered-frame guard must fail the provenance lookup pin")
+
     for rid, (fname, extra) in spell.items():
         a2, s2 = asrc, dict(psources)
         if fname == "agent_service_impl.cpp":

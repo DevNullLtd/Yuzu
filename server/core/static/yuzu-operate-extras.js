@@ -859,6 +859,60 @@
       });
     }
 
+    // Keep coverage for the command this tab submitted. Buffer early replies only while
+    // a dispatch is pending, since a fast endpoint may finish before the POST returns.
+    var coverage = $('echo-coverage');
+    var liveCoverage = $('echo-live-coverage');
+    var coverageSink = document.querySelector('[sse-swap="echo-partial"]');
+    if (coverage && coverageSink) {
+      var activeCoverage = '', pendingCoverage = new Map(), nextRun = 0, displayedRun = 0;
+      function showPartial() { coverage.textContent = 'Your submitted run has partial Echo coverage.'; }
+      body.addEventListener('htmx:beforeRequest', function (evt) {
+        var d = evt.detail;
+        var path = d && d.requestConfig && d.requestConfig.path;
+        if (path === '/api/dashboard/execute' || path === '/api/dashboard/echo-execute')
+          pendingCoverage.set(d.xhr, { run: ++nextRun, keys: new Set(), overflow: false });
+      });
+      coverageSink.addEventListener('htmx:sseMessage', function (evt) {
+        var key = evt.detail && evt.detail.data;
+        if (!key || !/^[0-9a-f]{64}$/.test(key)) return;
+        if (liveCoverage) liveCoverage.textContent = 'The live table includes partial Echo results.';
+        if (key === activeCoverage) showPartial();
+        pendingCoverage.forEach(function (p) {
+          if (p.keys.size < 64) p.keys.add(key);
+          else if (!p.keys.has(key)) p.overflow = true;
+        });
+      });
+      // This marker travels in the same SSE payload that actually replaces the rows.
+      var outputSink = document.querySelector('[sse-swap="output"]');
+      if (outputSink && liveCoverage) outputSink.addEventListener('htmx:sseMessage', function (evt) {
+        if (evt.detail && evt.detail.data && evt.detail.data.includes('data-live-table-reset="true"'))
+          liveCoverage.textContent = '';
+      });
+      body.addEventListener('htmx:afterRequest', function (evt) {
+        var xhr = evt.detail && evt.detail.xhr;
+        var p = pendingCoverage.get(xhr);
+        if (!p) return;
+        pendingCoverage.delete(xhr);
+        var key = xhr.getResponseHeader('X-Yuzu-Coverage-Key');
+        if (p.run <= displayedRun) return;
+        if (!key) {
+          // A transport or server failure may follow dispatch. Its missing receipt cannot
+          // associate the previous command's coverage with the new submission.
+          if (xhr.status === 0 || xhr.status >= 500) {
+            activeCoverage = '';
+            displayedRun = p.run;
+            coverage.textContent = 'Echo coverage could not be verified.';
+          }
+          return;
+        }
+        activeCoverage = key;
+        displayedRun = p.run;
+        coverage.textContent = p.overflow ? 'Echo coverage could not be verified.' : '';
+        if (p.keys.has(key)) showPartial();
+      });
+    }
+
     /* ---- H-16: htmx drops a 4xx body, so a 403 from Send or Run on Echo
        history used to do nothing at all. Say why in the context line. ---- */
     body.addEventListener('htmx:responseError', function (evt) {
@@ -871,7 +925,7 @@
           path.indexOf('/api/dashboard/echo-execute') !== 0) return;
       if (x.status === 403) {
         setContext('Your role may not run instructions. Ask an administrator for the Execution permission.', true);
-      } else if ((x.status === 400 || x.status === 503) && path.indexOf('/api/dashboard/execute') === 0) {
+      } else if (x.status === 400 || x.status === 503) {
         /* The route's refusal reason rides in an OOB span; read its text, never its markup. */
         var msg = '';
         try {
@@ -879,7 +933,7 @@
             .querySelector('[data-reason]');
           msg = span ? span.textContent : '';
         } catch (e) { msg = ''; }
-        setContext(msg || 'The request was refused. Nothing was sent.', true);
+        setContext(msg || 'Dispatch could not be verified. Check execution history before retrying.', true);
       }
     });
 

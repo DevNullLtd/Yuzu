@@ -12,6 +12,7 @@
 #include "../../../agents/plugins/antivirus/src/antivirus_parsers.hpp" // the rows the plugin writes
 #include "../../../agents/plugins/processes/src/processes_rows.hpp" // the rows the plugin writes
 #include "result_set_matcher.hpp"
+#include "agent.pb.h"
 #include "live_model.hpp"
 #include "result_parsing.hpp"
 #include "unverified_frame_registry.hpp"
@@ -32,6 +33,10 @@
 using namespace yuzu::server::rs_matcher;
 
 namespace {
+
+static_assert(yuzu::server::rs_matcher::kPluginResultOk == yuzu::agent::v1::CommandResponse::PLUGIN_RESULT_OK);
+static_assert(yuzu::server::rs_matcher::kPluginResultConstrained == yuzu::agent::v1::CommandResponse::PLUGIN_RESULT_CONSTRAINED);
+
 // An echo.sql response: `__schema__` header, `|`-joined rows, `__total__` trailer.
 std::string echo_rows(int n, const std::string& col = "pid") {
     std::string out = "__schema__|" + col;
@@ -87,6 +92,31 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     // No trailer → fall back to counting data lines (schema excluded).
     REQUIRE(echo_row_count("__schema__|a\nx\ny") == 2);
     REQUIRE(echo_row_count("") == 0);
+    CHECK(echo_row_count("__schema__|name\n__schema__suffix\n__total__suffix") == 2);
+    CHECK(echo_row_count("__schema__|name\ndata__total__|9999") == 1);
+    CHECK(echo_row_count("__schema__|name\n__total__|9999\nhealth") == 1);
+    CHECK_FALSE(response_matches(R"({"column":"forged","op":"eq","value":"match"})", kOk,
+                                 "__schema__|name\n__schema__|forged\nmatch\n__total__|2"));
+    const yuzu::server::rs_matcher::ParsedMatcher legacy(R"({"column":"name","op":"eq","value":"target"})");
+    CHECK(legacy.evaluate(kOk, "__schema__|name\n__schema__|other\ntarget\n__total__|2") ==
+          yuzu::server::rs_matcher::RowMatch::MalformedValue);
+    CHECK(legacy.evaluate(kOk, "__schema__|name\n__total__|99\ntarget") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    CHECK(legacy.evaluate(kOk, "__schema__|name\ntarget\n__schema__|other\nx") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    CHECK(legacy.evaluate(kOk, "__schema__|name\ntarget\n__total__|99\nx") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    const yuzu::server::rs_matcher::ParsedMatcher two(R"({"kind":"echo_rows_ge","n":2})");
+    CHECK(two.evaluate(kOk, "__schema__|name\na\nb\n__total__|99\nx") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    CHECK(two.evaluate(kOk, "__schema__|name\na\n__total__|99\nx") ==
+          yuzu::server::rs_matcher::RowMatch::True);
+    CHECK(two.evaluate(kOk, "__schema__|name\na\nb\n__schema__|other\n__total__|0") ==
+          yuzu::server::rs_matcher::RowMatch::MalformedValue);
+    const auto display = yuzu::server::split_output_lines("__schema__|real\n__sche\rma__|data");
+    REQUIRE(display.size() == 2);
+    CHECK(yuzu::server::is_echo_protocol_line(display[0]));
+    CHECK_FALSE(yuzu::server::is_echo_protocol_line(display[1]));
 }
 
 TEST_CASE("matcher: echo_row_count malformed __total__ trailer falls back to line count",
@@ -1478,6 +1508,129 @@ TEST_CASE("the three line splitters' CR handling is pinned (WP07 review)", "[res
     CHECK(yuzu::server::live::split_lines(in) == std::vector<std::string>{"a\rb", "c"});
 }
 
+TEST_CASE("Quantified matcher preserves unknown until the selection boundary",
+          "[result_set][matcher][quantified]") {
+    const nlohmann::json name = {{"column", "name"}, {"op", "eq"}, {"value", "alpha"}};
+    const nlohmann::json active = {{"column", "state"}, {"op", "eq"}, {"value", "active"}};
+    const auto make = [&](std::string_view kind, const nlohmann::json& where) {
+        return nlohmann::json{{"kind", kind}, {"where", where}}.dump();
+    };
+    const auto none = make("none", name);
+    const auto all = make("all", name);
+    const auto any = make("any", name);
+    CHECK_FALSE(validate_matcher(none).has_value());
+    CHECK(ParsedMatcher(none).evaluate(kOk, R"([{"other":"beta"}])") == RowMatch::MissingValue);
+    CHECK_FALSE(response_matches(none, kOk, R"([{"other":"beta"}])"));
+    CHECK(response_matches(none, kOk, "[]"));
+    CHECK(response_matches(all, kOk, R"({"rows":[]})"));
+    CHECK_FALSE(response_matches(any, kOk, "[]"));
+    CHECK(response_matches(any, kOk, R"([{},{"name":"alpha"}])"));
+    CHECK_FALSE(response_matches(all, kOk, R"([{},{"name":"beta"}])"));
+    CHECK(ParsedMatcher(none).evaluate(kOk, R"([{"name":{}}])") == RowMatch::MalformedValue);
+    CHECK(ParsedMatcher(none).evaluate(kOk, "error|failed") == RowMatch::MalformedValue);
+    CHECK_FALSE(response_matches(none, kFail, "[]"));
+    const auto disj = make("any", {{"or", {name, active}}});
+    CHECK(response_matches(disj, kOk, R"([{"state":"active"}])"));
+    const auto conj = make("all", {{"and", {name, active}}});
+    CHECK(ParsedMatcher(conj).evaluate(kOk, R"([{"state":"inactive"}])") == RowMatch::False);
+    const auto neg = make("none", {{"not",name}});
+    CHECK(ParsedMatcher(neg).evaluate(kOk, "[{}]") == RowMatch::MissingValue);
+    CHECK(response_matches(none, kOk, "__schema__|name\n__total__|0"));
+    for (const auto& ambiguous : {"__schema__|name|name\n|alpha\n__total__|1",
+                                  "__schema__|name|name\nbeta|alpha\n__total__|1",
+                                  "__schema__|name|\nalpha|beta\n__total__|1"}) {
+        CHECK(ParsedMatcher(any).evaluate(kOk, ambiguous) == RowMatch::MalformedValue);
+        CHECK(ParsedMatcher(none).evaluate(kOk, ambiguous) == RowMatch::MalformedValue);
+    }
+    CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\n") == RowMatch::CoverageUnproven);
+    CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\nx\n__total__|0") == RowMatch::MalformedValue);
+    CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\n__total__|0\nextra") == RowMatch::MalformedValue);
+    CHECK(ParsedMatcher(none).evaluate(kOk, "__schema__|name\nbeta\n__total__|2") == RowMatch::RowBound);
+    CHECK(response_matches(any, kOk, "__schema__|name\nalpha\n__total__|2"));
+}
+
+TEST_CASE("Count where compares the whole possible count range", "[result_set][matcher][quantified]") {
+    const nlohmann::json leaf{{"column","name"},{"op","eq"},{"value","alpha"}};
+    auto compare = [&](std::string_view op, unsigned n, std::string_view rows) {
+        nlohmann::json matcher{{"kind","count_where"},{"where",leaf},{"op",op},{"n",n}};
+        REQUIRE_FALSE(validate_matcher_object(matcher).has_value());
+        return ParsedMatcher(matcher.dump()).evaluate(kOk, rows);
+    };
+    constexpr std::string_view rows = R"([{"name":"alpha"},{},{"name":"beta"}])";
+    CHECK(compare("ge", 1, rows) == RowMatch::True);
+    CHECK(compare("gt", 2, rows) == RowMatch::False);
+    CHECK(compare("eq", 1, rows) == RowMatch::MissingValue);
+    CHECK(compare("lt", 2, rows) == RowMatch::MissingValue);
+    CHECK(compare("le", 2, rows) == RowMatch::True);
+    CHECK(compare("eq", 0, "[]") == RowMatch::True);
+    CHECK(compare("eq", 0, "__schema__|name\n__total__|10001") == RowMatch::RowBound);
+    CHECK(compare("lt", 1, "__schema__|name\nalpha\n__total__|10001") == RowMatch::False);
+    auto many = nlohmann::json::array();
+    for (std::size_t n=0; n<=kQuantifiedRowLimit; ++n) many.push_back({{"name","beta"}});
+    CHECK(compare("eq", 0, many.dump()) == RowMatch::RowBound);
+}
+
+TEST_CASE("Quantified predicates reject malformed operators and enforce nested field bounds",
+          "[result_set][matcher][quantified]") {
+    const auto validate=[](nlohmann::json where) {
+        return validate_matcher_object({{"kind","none"},{"where",std::move(where)}});
+    };
+    CHECK(validate({{"not", nlohmann::json::object()}}).has_value());
+    CHECK(validate({{"and", nlohmann::json::array()}}).has_value());
+    CHECK(validate({{"column","name"},{"op","eq"},{"value","ok"},{"plugin","forged"}}).has_value());
+    CHECK(validate({{"column","name"},{"op","eq"},{"value",std::string(513,'x')}})==kMatcherFieldTooLargeMessage);
+    CHECK(validate({{"column","name"},{"op","in"},{"value_set", {1,2}}}).has_value());
+    auto nested=nlohmann::json{{"column","name"},{"op","exists"}};
+    for (int n=0;n<17;++n) nested=nlohmann::json{{"not",std::move(nested)}};
+    CHECK(validate(nested).has_value());
+}
+
+TEST_CASE("Quantified result-set membership requires server-known source completeness",
+          "[result_set][matcher][quantified]") {
+    const auto none = ParsedMatcher(R"({"kind":"none","where":{"column":"n","op":"exists"}})");
+    CHECK(none.evaluate(kOk,"[]",0,AnswerSource::UnframedInstruction) == RowMatch::CoverageUnproven);
+    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",0,AnswerSource::UnframedInstruction) ==
+          RowMatch::CoverageUnproven);
+    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",0,AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",kPluginResultOk,AnswerSource::EchoSql) == RowMatch::True);
+    const auto any = ParsedMatcher(R"({"kind":"any","where":{"column":"n","op":"exists"}})");
+    CHECK(any.evaluate(kOk,"__schema__|n\nx",0,AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    const auto count = ParsedMatcher(R"({"kind":"count_where","op":"ge","n":2,"where":{"column":"n","op":"exists"}})");
+    CHECK(count.evaluate(kOk,R"([{"n":"x"},{"n":"x"}])",0,AnswerSource::UnframedInstruction) ==
+          RowMatch::CoverageUnproven);
+    CHECK(validate_matcher(R"({"kind":"any_response","where":{"column":"name","op":"exists"}})"));
+}
+
+TEST_CASE("Quantified predicates distinguish the exact Echo row limit from constrained results",
+          "[result_set][matcher][quantified]") {
+    std::string output = "__schema__|name\n";
+    for (std::size_t i = 0; i < kQuantifiedRowLimit; ++i) output += "alpha\n";
+    output += "__total__|10000";
+    const ParsedMatcher count(R"({"kind":"count_where","op":"eq","n":10000,"where":{"column":"name","op":"contains","value":"pha"}})");
+    CHECK(count.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(count.evaluate(kOk, output, kPluginResultOk, AnswerSource::EchoSql) == RowMatch::True);
+    CHECK(count.evaluate(kOk, output, kPluginResultConstrained, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    const ParsedMatcher every(R"({"kind":"all","where":{"column":"name","op":"in","value_set":["alpha","beta"]}})");
+    CHECK(every.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(every.evaluate(kOk, output, kPluginResultOk, AnswerSource::EchoSql) == RowMatch::True);
+    const nlohmann::json leaf{{"column","name"},{"op","exists"}};
+    auto operands = nlohmann::json::array();
+    for (unsigned i = 0; i < 64; ++i) operands.push_back(leaf);
+    CHECK(validate_matcher_object({{"kind","all"},{"where",{{"or",operands}}}}));
+    for (const auto& value : nlohmann::json::array({-1, 1.5}))
+        CHECK(validate_matcher_object({{"kind","count_where"},{"op","eq"},{"n",value},{"where",leaf}}));
+}
+
+TEST_CASE("Echo explicit legacy matchers preserve the existing one-row threshold",
+          "[result_set][matcher][quantified]") {
+    const nlohmann::json threshold{{"kind", "echo_rows_ge"}, {"n", 2}};
+    CHECK(validate_echo_matcher(threshold).has_value());
+    CHECK_FALSE(validate_matcher_object(threshold).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "echo_rows_ge"}}).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "echo_rows_ge"}, {"n", 1}}).has_value());
+    CHECK_FALSE(validate_echo_matcher({{"kind", "any_response"}}).has_value());
+}
+
 // processes.detail declares one schema for both its row kinds and opts in to the every-pipe split,
 // so a column matcher reads each declared column of a process row and of the summary row. A literal
 // copy of the names and of `partialWhenConstrained`; tests/test_processes_definition.py pins both to
@@ -1621,14 +1774,17 @@ TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin
 #include "bundled_content.hpp" // kBundledDefinitions
 
 namespace {
-std::string encryption_matcher(const std::string& column, const std::string& value) {
-    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+std::string bind_encryption_matcher(nlohmann::json m) {
     for (const auto& raw : yuzu::server::kBundledDefinitions) {
         const auto envelope = nlohmann::json::parse(raw);
         if (envelope.at("id") == "security.encryption.state")
             bind_declared_columns(m, envelope.at("result_schema").get<std::string>(), "bitlocker");
     }
     return m.dump();
+}
+
+std::string encryption_matcher(const std::string& column, const std::string& value) {
+    return bind_encryption_matcher({{"column", column}, {"op", "eq"}, {"value", value}});
 }
 } // namespace
 
@@ -1656,6 +1812,28 @@ TEST_CASE("matcher: encryption columns bind on the rows the plugin writes",
     CHECK(response_matches(encryption_matcher("volume", "E:"), kOk, "status|E:|other|-"));
     CHECK(constrained_answer_is_unresolved(encryption_matcher("state", "not_encrypted"),
                                            kPluginResultConstrained));
+}
+
+TEST_CASE("quantified matchers read only the discriminator on typed status rows",
+          "[result_set][matcher][quantified][bitlocker]") {
+    const auto any = [](const std::string& column, const std::string& value) {
+        return bind_encryption_matcher({
+            {"kind", "any"},
+            {"where", {{"column", column}, {"op", "eq"}, {"value", value}}}
+        });
+    };
+    const auto status = any("row_kind", "status");
+    const auto state = any("state", "supported");
+    CHECK(response_matches(status, kOk, "status|state|supported|-"));
+    CHECK_FALSE(response_matches(state, kOk, "status|state|supported|-"));
+    const nlohmann::json encrypted = {{"column", "state"}, {"op", "eq"}, {"value", "encrypted"}};
+    const auto negated = bind_encryption_matcher({{"kind", "any"}, {"where", {{"not", encrypted}}}});
+    CHECK_FALSE(response_matches(negated, kOk, "status|state|supported|-"));
+    CHECK_FALSE(response_matches(any("volume", "state"), kOk, "status|state|constrained|-"));
+    CHECK_FALSE(response_matches(any("method", "-"), kOk, "status|state|unsupported|-"));
+    CHECK(response_matches(any("volume", "E:"), kOk, "status|E:|other|-"));
+    CHECK(response_matches(any("state", "encrypted"), kOk,
+                           "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
 }
 
 // The shipped antivirus definitions, bound as admission binds them, over the rows the plugin writes.

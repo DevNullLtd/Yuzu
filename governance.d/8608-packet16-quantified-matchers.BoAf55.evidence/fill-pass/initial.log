@@ -1,0 +1,298 @@
+Filters: [result_set],[p16_projection],[p16_maxfill]
+Randomness seeded to: 2408071326
+[2026-12-05 10:06:38.950] [info] PgMigrationRunner: result_set_store migrated to v1
+NOTICE:  table "sqlite_backfill" does not exist, skipping
+[2026-12-05 10:06:38.950] [info] PgMigrationRunner: result_set_store migrated to v2
+[2026-12-05 10:06:38.950] [info] PgMigrationRunner: result_set_store migrated to v3
+[2026-12-05 10:06:38.951] [info] PgMigrationRunner: result_set_store migrated to v4
+[2026-12-05 10:06:38.951] [info] PgMigrationRunner: result_set_store migrated to v5
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:39.065] [info] PgMigrationRunner: result_set_store migrated to v1
+NOTICE:  table "sqlite_backfill" does not exist, skipping
+[2026-12-05 10:06:39.065] [info] PgMigrationRunner: result_set_store migrated to v2
+[2026-12-05 10:06:39.066] [info] PgMigrationRunner: result_set_store migrated to v3
+[2026-12-05 10:06:39.066] [info] PgMigrationRunner: result_set_store migrated to v4
+[2026-12-05 10:06:39.066] [info] PgMigrationRunner: result_set_store migrated to v5
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:39.113] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:39.113] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:39.114] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:39.114] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:39.114] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:39.114] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+[2026-12-05 10:06:39.118] [warning] ResponseStore::query_by_execution: query failed
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:39.623] [info] PgMigrationRunner: result_set_store migrated to v4
+NOTICE:  column "agents_unanswered" of relation "result_sets" already exists, skipping
+[2026-12-05 10:06:39.624] [info] PgMigrationRunner: result_set_store migrated to v5
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:40.073] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:40.074] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:40.074] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:40.074] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:40.074] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:40.074] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:40.128] [warning] ResultSetStore::gc_sweep: retention clock anomaly (bad-state facts=e--u) — declining this pass; an identical next pass will drain, capped
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:40.404] [error] ResultSetStore::list_by_owner_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: ...vice_count, agents_failed, agents_unanswered FROM result_set...
+                                                             ^
+
+[2026-12-05 10:06:40.506] [error] ResultSetStore::list_by_owner_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: ...vice_count, agents_failed, agents_unanswered FROM result_set...
+                                                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:40.926] [error] ResultSetStore::lineage_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: ...nd, device_count, parent_id, owner_principal FROM result_set...
+                                                             ^
+
+[2026-12-05 10:06:41.029] [error] ResultSetStore::lineage_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: ...nd, device_count, parent_id, owner_principal FROM result_set...
+                                                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:41.111] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:41.111] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:41.112] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:41.112] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:41.112] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:41.112] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:41.159] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:41.159] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:41.159] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:41.160] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:41.160] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:41.160] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:41.274] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:41.274] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:41.275] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:41.275] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:41.275] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:41.275] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:41.420] [error] ResultSetStore::members_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: SELECT device_id FROM result_set_store.result_set_members WH...
+                              ^
+
+[2026-12-05 10:06:41.522] [error] ResultSetStore::members_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: SELECT device_id FROM result_set_store.result_set_members WH...
+                              ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:41.605] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:41.605] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:41.605] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:41.606] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:41.606] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:41.606] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+max-fill elapsed_s=0.923866 simultaneous_gc_sweeps=27
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.457] [error] PgMigrationRunner: store 'result_set_store' is at version 0 in schema_meta but its schema already contains tables — schema_meta loss/poisoning or out-of-band DDL. Refusing to migrate (manual reconciliation required).
+[2026-12-05 10:06:43.457] [error] ResultSetStore: schema migration failed — result-set persistence disabled
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.601] [error] ResultSetStore::count_for_owner_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: SELECT COUNT(*) FROM result_set_store.result_sets WHERE owne...
+                             ^
+
+[2026-12-05 10:06:43.703] [error] ResultSetStore::count_for_owner_checked: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: SELECT COUNT(*) FROM result_set_store.result_sets WHERE owne...
+                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.822] [error] ResultSetStore::get: query failed: ERROR:  relation "result_set_store.result_sets" does not exist
+LINE 1: ...vice_count, agents_failed, agents_unanswered FROM result_set...
+                                                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.865] [error] ResultSetStore::contains: query failed: ERROR:  relation "result_set_store.result_set_members" does not exist
+LINE 1: SELECT 1 FROM result_set_store.result_set_members WHERE resu...
+                      ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.907] [error] ResultSetStore::resolve_alias: query failed: ERROR:  relation "result_set_store.result_sets" does not exist
+LINE 1: SELECT id FROM result_set_store.result_sets WHERE owner_prin...
+                       ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:43.949] [error] ResultSetStore::member_set_owned: query failed: ERROR:  relation "result_set_store.result_sets" does not exist
+LINE 1: ...status, r.agents_failed, r.agents_unanswered FROM result_set...
+                                                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.067] [info] PgMigrationRunner: result_set_store migrated to v1
+NOTICE:  table "sqlite_backfill" does not exist, skipping
+[2026-12-05 10:06:44.067] [info] PgMigrationRunner: result_set_store migrated to v2
+[2026-12-05 10:06:44.067] [info] PgMigrationRunner: result_set_store migrated to v3
+[2026-12-05 10:06:44.067] [info] PgMigrationRunner: result_set_store migrated to v4
+[2026-12-05 10:06:44.068] [info] PgMigrationRunner: result_set_store migrated to v5
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.075] [info] PgMigrationRunner: result_set_store migrated to v5
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.135] [error] ResultSetStore: member insert failed: ERROR:  second batch failed
+CONTEXT:  PL/pgSQL function check_batch() line 7 at RAISE
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.198] [error] ResultSetStore: member insert failed: ERROR:  second batch failed
+CONTEXT:  PL/pgSQL function check_batch() line 7 at RAISE
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.290] [warning] ResultSetStore::gc_sweep: retention clock anomaly (wipe facts=ew--) — declining this pass; an identical next pass will drain, capped
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+[2026-12-05 10:06:44.530] [error] ResultSetStore::member_set_owned: query failed: ERROR:  canceling statement due to lock timeout
+LINE 1: ...status, r.agents_failed, r.agents_unanswered FROM result_set...
+                                                             ^
+
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+NOTICE:  schema "result_set_store" already exists, skipping
+NOTICE:  relation "schema_meta" already exists, skipping
+[2026-12-05 10:06:44.683] [info] PgMigrationRunner: response_store migrated to v1
+[2026-12-05 10:06:44.683] [info] PgMigrationRunner: response_store migrated to v2
+[2026-12-05 10:06:44.684] [info] PgMigrationRunner: response_store migrated to v3
+[2026-12-05 10:06:44.684] [info] PgMigrationRunner: response_store migrated to v4
+[2026-12-05 10:06:44.684] [info] PgMigrationRunner: response_store migrated to v5
+[2026-12-05 10:06:44.684] [info] ResponseStore initialized (schema response_store, retention=90d, max_rows_per_agent=256)
+[2026-12-05 10:06:44.689] [warning] ResponseStore: response_id=1 facet count (5002) exceeds the per-response cap (5000); only the 5000 most frequent persist
+[2026-12-05 10:06:44.731] [warning] ResponseStore: response_id=2 facet count (5002) exceeds the per-response cap (5000); only the 5000 most frequent persist
+===============================================================================
+All tests passed (1056 assertions in 53 test cases)
+
+[DIAG] Catch2 Session::run() returned 0 (main about to return)

@@ -383,6 +383,8 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
         hx-post="/api/dashboard/execute" hx-swap="none">
     <div class="panel-hd hd">
       <h2>Console</h2>
+      <span id="echo-live-coverage" role="status"></span>
+      <span id="echo-coverage" role="status"></span>
       <span id="status-badge" class="badge-idle">IDLE</span>
     </div>
     <div class="instr-body">
@@ -453,6 +455,7 @@ constexpr char kDashBodyConsole[] = R"HTM(  </section>
            which breaks under the browser's table content model
            (foster parenting ejects non-table elements). -->
       <div sse-swap="output" hx-swap="none" style="display:none"></div>
+      <div sse-swap="echo-partial" hx-swap="none" style="display:none"></div>
       <div sse-swap="command-status" hx-swap="none" style="display:none"></div>
       <div sse-swap="timing" hx-swap="none" style="display:none"></div>
       <div sse-swap="heartbeat" hx-swap="none" style="display:none"></div>
@@ -755,6 +758,7 @@ constexpr char kDashJs3[] = R"HTM(
     }
 
     function clearResults() {
+      document.getElementById('echo-live-coverage').textContent = '';
       document.getElementById('results-tbody').innerHTML = '';
       document.getElementById('results-thead').innerHTML = '<tr></tr>';
       rowCount = 0;

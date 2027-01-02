@@ -10,11 +10,13 @@
 #include "ota_transfer_rules.hpp"
 
 #include <algorithm>
+#include <format>
 #include <string_view>
 
 #include <grpc/grpc_security_constants.h>
 
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 
 #include "analytics_event_store.hpp"
@@ -76,6 +78,37 @@ namespace yuzu::server::detail {
 using yuzu::server::html_escape;
 
 namespace {
+// The coverage event lets the submitting tab retain omissions across later terminal badges.
+void publish_command_status(EventBus& bus, const std::string& plugin, const pb::CommandResponse& response,
+                            bool storage_partial) {
+    const bool success = response.status() == pb::CommandResponse::SUCCESS;
+    const bool partial = plugin == "echo" && (storage_partial || (success &&
+        (response.plugin_result_status() == pb::CommandResponse::PLUGIN_RESULT_CONSTRAINED ||
+         response.response_completeness() == pb::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL)));
+    if (partial)
+        bus.publish("echo-partial", auth::AuthManager::sha256_hex(response.command_id()));
+    const char* css = !success ? "badge-error" : partial ? "badge-warning" : "badge-done";
+    const char* label = !success ? "ERROR" : partial ? "PARTIAL" : "DONE";
+    bus.publish("command-status", std::format("<span id=\"status-badge\" class=\"{}\" hx-swap-oob=\"outerHTML\">{}</span>", css, label));
+}
+
+std::optional<uint64_t> terminal_frame_count(const pb::CommandResponse& resp) {
+    if (lacks_frame_provenance(resp))
+        return std::nullopt;
+    return resp.response_frame_position();
+}
+
+void set_stored_provenance(StoredResponse& row, const pb::CommandResponse& resp) {
+    // Keep one excess byte to reject an overlong identity without copying the whole field.
+    row.response_attempt_id = resp.response_attempt_id().substr(0, 37);
+    row.response_frame_repaired = resp.response_frame_repaired();
+    row.response_completeness = static_cast<int>(resp.response_completeness());
+    if (resp.status() == pb::CommandResponse::RUNNING)
+        row.response_frame_position = resp.response_frame_position();
+    else
+        row.response_frame_count = terminal_frame_count(resp);
+}
+
 // The `__timing__|` intercept runs before the Forensics tier and the provenance label, and the
 // agent core emits the sentinel itself with a millisecond count. The stat bar is shared by every
 // dashboard session, so only a plain count (1 to 12 ASCII digits) is relayed; any other text a
@@ -1923,10 +1956,8 @@ grpc::Status AgentServiceImpl::Subscribe(
         {
             PairFrameBudget* budget = nullptr;
             const FrameCapVerdict cap = frame_budgets.admit(
-                resp.command_id(),
-                classify_response_frame(resp.status() == pb::CommandResponse::RUNNING,
-                                        resp.output()),
-                PairFrameBudget::Clock::now(), frame_cap_, &budget);
+                resp.command_id(), classify_response_frame(resp), PairFrameBudget::Clock::now(),
+                frame_cap_, &budget);
             if (cap != FrameCapVerdict::kAdmit) {
                 if (!note_capped_frame(agent_id, resp, cap, *budget) && !audit_failed_signalled) {
                     signal_grpc_audit_failed(context);
@@ -1963,7 +1994,7 @@ grpc::Status AgentServiceImpl::Subscribe(
 
         if (resp.status() == pb::CommandResponse::RUNNING) {
             // Intercept __timing__ metadata
-            if (resp.output().starts_with("__timing__|")) {
+            if (unnumbered_control_frame(resp) && resp.output().starts_with("__timing__|")) {
                 auto payload = resp.output().substr(11);
                 auto eq = payload.find('=');
                 auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
@@ -1985,8 +2016,8 @@ grpc::Status AgentServiceImpl::Subscribe(
             // record. It is resolved before the keepalive branch because the keepalive needs
             // the recorded execution id to renew its claim.
             const ResponseProvenance prov =
-                resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
-            if (resp.output() == "__keepalive__") {
+                resolve_response_provenance(resp.command_id(), unnumbered_control_frame(resp) && resp.output() == "__keepalive__");
+            if (unnumbered_control_frame(resp) && resp.output() == "__keepalive__") {
                 notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
                                     /*response_dropped=*/false);
                 continue;
@@ -1997,34 +2028,19 @@ grpc::Status AgentServiceImpl::Subscribe(
             if (prov.outcome == ProvenanceOutcome::kLookupDegraded)
                 note_unverified_frame(resp.command_id(), agent_id);
 
-            // Track first response for server-side latency
-            {
-                std::lock_guard lock(cmd_times_mu_);
-                if (!cmd_first_seen_.contains(resp.command_id())) {
-                    cmd_first_seen_.insert(resp.command_id());
-                    auto it = cmd_send_times_.find(resp.command_id());
-                    if (it != cmd_send_times_.end()) {
-                        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - it->second)
-                                           .count();
-                        bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
-                                                   std::to_string(elapsed) + " ms</strong>");
-                    }
-                }
-            }
-
             // The plugin is the one the SERVER recorded at dispatch (or the unverified label),
             // never one parsed from the command id the agent echoes (#4990).
             const std::string& plugin = prov.plugin;
 
             // Publish each row as its own SSE event
-            publish_output_rows(agent_id, plugin, resp.output());
+            publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());
 
             // Store streaming response. A frame the store did not keep (a failed write, or a cap
             // refusal) carries output no stored-response read will return: `response_dropped`
             // records it beside the agent's status (same tracker upsert), and the tracker keeps
             // it for the rest of the execution, so a result-set fill cannot read the agent as
             // having fully answered.
+            bool output_repaired = false;
             bool response_dropped = false;
             if (response_store_) {
                 StoredResponse sr;
@@ -2032,13 +2048,14 @@ grpc::Status AgentServiceImpl::Subscribe(
                 sr.agent_id = agent_id;
                 sr.status = static_cast<int>(resp.status());
                 sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                set_stored_provenance(sr, resp);
                 sr.output = resp.output();
                 sr.plugin = plugin;
                 // PR 2 / HA WS-1(1b): stamp execution_id from the PG-backed
                 // command_execution record so the executions detail drawer
                 // can correlate exactly, on any replica.
                 sr.execution_id = prov.execution_id;
-                response_dropped = !store_outcome_durable(response_store_->store(sr));
+                response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));
             }
 
             // registry.write audit rows (RUNNING frames carry the plugin output).
@@ -2051,6 +2068,8 @@ grpc::Status AgentServiceImpl::Subscribe(
             // drawer's per-agent KPI table populates and the SSE
             // `agent-transition` event fires for live updates.
             notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
+            if (prov.plugin == "echo" && (response_dropped || output_repaired || resp.response_frame_repaired()))
+                bus_.publish("echo-partial", auth::AuthManager::sha256_hex(resp.command_id()));
 
             if (auto analytics_store = analytics_store_.lock()) {
                 AnalyticsEvent ae;
@@ -2078,6 +2097,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             // Store completion response. `response_dropped` records that this terminal answer was
             // NOT persisted (a failed store or finalize); the tracker keeps it beside the agent's
             // status so a result-set fill does not count the agent as having answered.
+            bool output_repaired = false;
             bool response_dropped = false;
             if (response_store_) {
                 const std::string& plugin_name = prov.plugin;
@@ -2105,10 +2125,11 @@ grpc::Status AgentServiceImpl::Subscribe(
                 // re-creates the duplicate-row bug the fix removed.
                 using FR = ::yuzu::server::ResponseStore::FinalizeResult;
                 FR finalize_result = FR::NoRow;
-                if (resp.output().empty()) {
+                if (resp.output().empty() && !resp.response_frame_repaired()) {
                     finalize_result = response_store_->finalize_terminal_status(
                         resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
-                        current_exec, static_cast<int>(resp.plugin_result_status()));
+                        current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),
+                        terminal_frame_count(resp), static_cast<int>(resp.response_completeness()));
                 }
                 if (finalize_result == FR::NoRow) {
                     // No prior RUNNING row (terminal-only command) or the
@@ -2118,11 +2139,12 @@ grpc::Status AgentServiceImpl::Subscribe(
                     sr.agent_id = agent_id;
                     sr.status = static_cast<int>(resp.status());
                     sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                    set_stored_provenance(sr, resp);
                     sr.output = resp.output();
                     sr.plugin = plugin_name;
                     sr.error_detail = err_detail;
                     sr.execution_id = current_exec;
-                    response_dropped = !store_outcome_durable(response_store_->store(sr));
+                    response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));
                 } else if (finalize_result == FR::Error) {
                     // Already logged inside the store; do NOT insert (would re-create the
                     // sentinel). The terminal answer is not durable, so say so.
@@ -2153,13 +2175,7 @@ grpc::Status AgentServiceImpl::Subscribe(
             std::string status_str =
                 (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
             metrics_.counter("yuzu_commands_completed_total", {{"status", status_str}}).increment();
-            {
-                std::string badge_cls = (status_str == "done") ? "badge-done" : "badge-error";
-                std::string badge_text = (status_str == "done") ? "DONE" : "ERROR";
-                bus_.publish("command-status", "<span id=\"status-badge\" class=\"" + badge_cls +
-                                                   "\" hx-swap-oob=\"outerHTML\">" + badge_text +
-                                                   "</span>");
-            }
+            publish_command_status(bus_, prov.plugin, resp, response_dropped || output_repaired);
 
             if (auto analytics_store = analytics_store_.lock()) {
                 AnalyticsEvent ae;
@@ -2275,6 +2291,7 @@ void AgentServiceImpl::record_send_time(const std::string& command_id) {
 
 void AgentServiceImpl::erase_send_time_locked(
     std::unordered_map<std::string, std::chrono::steady_clock::time_point>::iterator it) {
+    cmd_first_seen_.erase(it->first);
     cmd_send_times_.erase(it);
     publish_send_times_gauge_locked();
 }
@@ -2559,7 +2576,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
     }
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
-        if (resp.output().starts_with("__timing__|")) {
+        if (unnumbered_control_frame(resp) && resp.output().starts_with("__timing__|")) {
             auto payload = resp.output().substr(11);
             auto eq = payload.find('=');
             auto ms = (eq != std::string::npos) ? payload.substr(eq + 1) : payload;
@@ -2573,8 +2590,8 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         // RUNNING" path); same sentinel, same reasoning.
         // #4990: provenance is decided ONCE for this frame (see the direct-Subscribe twin).
         const ResponseProvenance prov =
-            resolve_response_provenance(resp.command_id(), resp.output() == "__keepalive__");
-        if (resp.output() == "__keepalive__") {
+            resolve_response_provenance(resp.command_id(), unnumbered_control_frame(resp) && resp.output() == "__keepalive__");
+        if (unnumbered_control_frame(resp) && resp.output() == "__keepalive__") {
             notify_exec_tracker(resp.command_id(), agent_id, resp, prov,
                                 /*response_dropped=*/false);
             return;
@@ -2582,25 +2599,10 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         if (prov.outcome == ProvenanceOutcome::kLookupDegraded) // see the Subscribe twin
             note_unverified_frame(resp.command_id(), agent_id);
 
-        // Track first response for server-side latency
-        {
-            std::lock_guard lock(cmd_times_mu_);
-            if (!cmd_first_seen_.contains(resp.command_id())) {
-                cmd_first_seen_.insert(resp.command_id());
-                auto it = cmd_send_times_.find(resp.command_id());
-                if (it != cmd_send_times_.end()) {
-                    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - it->second)
-                                       .count();
-                    bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
-                                               std::to_string(elapsed) + " ms</strong>");
-                }
-            }
-        }
-
         const std::string& plugin = prov.plugin;
-        publish_output_rows(agent_id, plugin, resp.output());
+        publish_output_rows(resp.command_id(), agent_id, plugin, resp.output());
 
+        bool output_repaired = false;
         bool response_dropped = false; // a frame the store did not keep; see the Subscribe twin
         if (response_store_) {
             StoredResponse sr;
@@ -2608,12 +2610,13 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             sr.agent_id = agent_id;
             sr.status = static_cast<int>(resp.status());
             sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+            set_stored_provenance(sr, resp);
             sr.output = resp.output();
             sr.plugin = plugin;
             // PR 2 / HA WS-1(1b): streaming response — keep the mapping
             // until completion (PG-backed, shared across replicas).
             sr.execution_id = prov.execution_id;
-            response_dropped = !store_outcome_durable(response_store_->store(sr));
+            response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));
         }
 
         // registry.write audit rows. No gRPC context on the gateway path to carry an
@@ -2623,6 +2626,8 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
 
         // UAT 2026-05-06 #8: gateway-streamed RUNNING — notify tracker.
         notify_exec_tracker(resp.command_id(), agent_id, resp, prov, response_dropped);
+        if (prov.plugin == "echo" && (response_dropped || output_repaired || resp.response_frame_repaired()))
+            bus_.publish("echo-partial", auth::AuthManager::sha256_hex(resp.command_id()));
 
         if (auto analytics_store = analytics_store_.lock()) {
             AnalyticsEvent ae;
@@ -2642,6 +2647,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
         const ResponseProvenance prov = resolve_response_provenance(resp.command_id());
         const std::string sink_error = failure_text_for_sinks(prov.plugin, resp);
 
+        bool output_repaired = false;
         bool response_dropped = false; // see the Subscribe twin
         if (response_store_) {
             const std::string& gw_plugin = prov.plugin;
@@ -2661,10 +2667,11 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
             // result handling per UP-3 / chaos CH-1.
             using FR = ::yuzu::server::ResponseStore::FinalizeResult;
             FR finalize_result = FR::NoRow;
-            if (resp.output().empty()) {
+            if (resp.output().empty() && !resp.response_frame_repaired()) {
                 finalize_result = response_store_->finalize_terminal_status(
                     resp.command_id(), agent_id, static_cast<int>(resp.status()), err_detail,
-                    current_exec, static_cast<int>(resp.plugin_result_status()));
+                    current_exec, static_cast<int>(resp.plugin_result_status()), resp.response_attempt_id(),
+                        terminal_frame_count(resp), static_cast<int>(resp.response_completeness()));
             }
             if (finalize_result == FR::NoRow) {
                 StoredResponse sr;
@@ -2672,11 +2679,12 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
                 sr.agent_id = agent_id;
                 sr.status = static_cast<int>(resp.status());
                 sr.plugin_result_status = static_cast<int>(resp.plugin_result_status());
+                set_stored_provenance(sr, resp);
                 sr.output = resp.output();
                 sr.plugin = gw_plugin;
                 sr.error_detail = err_detail;
                 sr.execution_id = current_exec;
-                response_dropped = !store_outcome_durable(response_store_->store(sr));
+                response_dropped = !store_outcome_durable(response_store_->store(sr, &output_repaired));
             } else if (finalize_result == FR::Error) {
                 response_dropped = true;
             }
@@ -2694,13 +2702,7 @@ void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
 
         std::string status_str = (resp.status() == pb::CommandResponse::SUCCESS) ? "done" : "error";
         metrics_.counter("yuzu_commands_completed_total", {{"status", status_str}}).increment();
-        {
-            std::string badge_cls = (status_str == "done") ? "badge-done" : "badge-error";
-            std::string badge_text = (status_str == "done") ? "DONE" : "ERROR";
-            bus_.publish("command-status", "<span id=\"status-badge\" class=\"" + badge_cls +
-                                               "\" hx-swap-oob=\"outerHTML\">" + badge_text +
-                                               "</span>");
-        }
+        publish_command_status(bus_, prov.plugin, resp, response_dropped || output_repaired);
 
         if (auto analytics_store = analytics_store_.lock()) {
             AnalyticsEvent ae;
@@ -3124,8 +3126,40 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     }
 }
 
-void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const std::string& plugin,
-                                           const std::string& raw_output) {
+void AgentServiceImpl::select_echo_command_locked(const std::string& command_id) {
+    if (echo_schema_command_ == command_id)
+        return;
+    bus_.publish("output", "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
+                           "<th class=\"col-agent\">Agent</th><th>Waiting for schema...</th></tr></thead>");
+    // A failed publish can leave a listener on the old header. Selecting only
+    // after publication lets the next frame retry this idempotent reset.
+    echo_dynamic_columns_.clear();
+    echo_schema_command_ = command_id;
+}
+
+void AgentServiceImpl::reset_echo_header(const std::string& command_id) {
+    std::lock_guard lock(echo_output_mu_);
+    select_echo_command_locked(command_id);
+}
+
+void AgentServiceImpl::publish_output_rows(const std::string& command_id, const std::string& agent_id,
+                                          const std::string& plugin,
+                                           const std::string& raw_output) noexcept try {
+    // Timing and output are live dashboard observations. Either publication can
+    // throw when a listener cannot enqueue an event. It must not abort ingestion
+    // before the sole copy of the agent's frame reaches the store and tracker.
+    std::optional<std::chrono::milliseconds> elapsed;
+    {
+        std::lock_guard lock(cmd_times_mu_);
+        if (const auto it = cmd_send_times_.find(command_id);
+            it != cmd_send_times_.end() && cmd_first_seen_.insert(command_id).second) {
+            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - it->second);
+        }
+    }
+    if (elapsed)
+        bus_.publish("timing", "<strong id=\"stat-network\" hx-swap-oob=\"true\">" +
+                                   std::to_string(elapsed->count()) + " ms</strong>");
     if (raw_output.empty())
         return;
     // #4990: the "output" stream is shared by every dashboard session, with no per-subscriber
@@ -3136,6 +3170,13 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
     // cannot be told apart from an ordinary one.
     if (!forensics_plugins_ || forensics_plugins_->contains(plugin))
         return;
+    // Serialize Echo header and row publication. A late POST reset for this command
+    // preserves a verified schema already published by a fast endpoint.
+    std::unique_lock echo_lock(echo_output_mu_, std::defer_lock);
+    if (plugin == "echo") {
+        echo_lock.lock();
+        select_echo_command_locked(command_id);
+    }
     auto agent_name = registry_.display_name(agent_id);
     auto& col_names = yuzu::server::columns_for_plugin(plugin);
     auto lines = yuzu::server::split_output_lines(raw_output);
@@ -3147,11 +3188,7 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
                 // M16: Validate schema line has non-empty columns
                 if (cols.empty())
                     continue;
-                // H14: Thread-safe per-instance cache with mutex
-                {
-                    std::lock_guard lock(cmd_times_mu_);
-                    echo_dynamic_columns_ = cols;
-                }
+
                 // C1: HTML-escape column names to prevent XSS via AS aliases
                 std::string thead = "<thead id=\"results-thead\" hx-swap-oob=\"true\"><tr>"
                                     "<th class=\"col-agent\">Agent</th>";
@@ -3183,19 +3220,15 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
                     thead += "</th>";
                 }
                 thead += "</tr></thead>";
+                cols.insert(cols.begin(), "Agent");
                 bus_.publish("output", thead);
+                echo_dynamic_columns_.swap(cols);
             }
             continue;
         }
 
-        // Use dynamic columns for Echo SQL results if available (H14: lock)
-        std::vector<std::string> echo_cols_copy;
-        {
-            std::lock_guard lock(cmd_times_mu_);
-            echo_cols_copy = echo_dynamic_columns_;
-        }
-        auto& effective_cols =
-            (!echo_cols_copy.empty() && plugin == "echo") ? echo_cols_copy : col_names;
+        const auto& effective_cols =
+            plugin == "echo" && !echo_dynamic_columns_.empty() ? echo_dynamic_columns_ : col_names;
 
         auto count = output_row_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         auto row_html = render_row(agent_name, plugin, line, effective_cols);
@@ -3219,6 +3252,9 @@ void AgentServiceImpl::publish_output_rows(const std::string& agent_id, const st
             html += "<tr id=\"empty-row\" hx-swap-oob=\"delete\"></tr>";
         bus_.publish("output", html);
     }
+} catch (...) {
+    // The listener may have exhausted memory. Keep the diagnostic allocation-free.
+    std::fputs("Yuzu: live response update failed; continuing response ingestion\n", stderr);
 }
 
 // -- OTA Update RPCs ----------------------------------------------------------

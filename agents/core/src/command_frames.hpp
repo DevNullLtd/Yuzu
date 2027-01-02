@@ -5,6 +5,7 @@
 // wire: see CommandResponse.action in proto/yuzu/agent/v1/agent.proto.
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +32,37 @@ inline constexpr std::string_view kOutputLineTruncatedMarker = "...[truncated: o
     out.append(kOutputLineTruncatedMarker);
     return out;
 }
+
+/// Assigned once per plugin invocation. Replaying an encoded terminal keeps its original
+/// attempt and frame count. A genuine retry starts a new sequence.
+struct ResponseFrameSequence {
+    std::string attempt_id;
+    std::uint64_t produced{};
+    bool buffered_repair{};
+    bool any_repair{};
+
+    void note_repair() noexcept {
+        buffered_repair = true;
+        any_repair = true;
+    }
+
+    void stamp_output(::yuzu::agent::v1::CommandResponse& frame) {
+        frame.set_response_frame_repaired(std::exchange(buffered_repair, false));
+        if (!attempt_id.empty()) {
+            frame.set_response_attempt_id(attempt_id);
+            frame.set_response_frame_position(++produced);
+        }
+    }
+    void stamp_terminal(::yuzu::agent::v1::CommandResponse& frame,
+                        ::yuzu::agent::v1::CommandResponse::ResponseCompleteness completeness) const {
+        if (!attempt_id.empty()) {
+            frame.set_response_attempt_id(attempt_id);
+            frame.set_response_frame_position(produced);
+            frame.set_response_completeness(any_repair
+                ? ::yuzu::agent::v1::CommandResponse::RESPONSE_COMPLETENESS_PARTIAL : completeness);
+        }
+    }
+};
 
 /// An ordinary RUNNING output frame. An empty `action` is the proto3 default (unset on the wire).
 [[nodiscard]] inline ::yuzu::agent::v1::CommandResponse
