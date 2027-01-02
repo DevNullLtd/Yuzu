@@ -592,6 +592,59 @@ TEST_CASE("scope_refs_failing_owner_check: flags absent/unowned, not empty-but-o
     }
 }
 
+TEST_CASE("evaluate_scope: a truncated owner read aborts both scope polarities",
+          "[pg][scope][result_set][authz][membership_count]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(info("agent-win"));
+    (void)registry.register_agent(info("agent-lin"));
+
+    CreateRequest cr;
+    cr.owner_principal = "alice";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto set = store.create_materialized(cr, {"agent-win", "agent-lin", "agent-win"});
+    REQUIRE(set.has_value());
+    REQUIRE(set->device_count == 2);
+    auto before = store.member_set_owned(set->id, "alice");
+    REQUIRE(before.has_value());
+    REQUIRE(before->size() == 2);
+
+    // Simulate the rows visible through a stale index while preserving the header.
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    for (const char* device : {"agent-win", "agent-lin"}) {
+        const char* params[] = {set->id.c_str(), device};
+        PgResult removed{PQexecParams(conn.get(),
+                                      "DELETE FROM result_set_store.result_set_members "
+                                      "WHERE result_set_id = $1 AND device_id = $2 RETURNING device_id",
+                                      2, nullptr, params, nullptr, nullptr, 0)};
+        REQUIRE(removed.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(removed.get()) == 1);
+
+        auto read = store.member_set_owned(set->id, "alice");
+        REQUIRE_FALSE(read.has_value());
+        CHECK(read.error() == ResultSetError::DbError);
+        auto foreign = store.member_set_owned(set->id, "bob");
+        REQUIRE_FALSE(foreign.has_value());
+        CHECK(foreign.error() == ResultSetError::NotOwner);
+        for (const char* prefix : {"", "NOT "}) {
+            auto expr = yuzu::scope::parse(std::string(prefix) + "from_result_set:" + set->id);
+            REQUIRE(expr.has_value());
+            auto result = registry.evaluate_scope(*expr, nullptr, nullptr, &store, "alice");
+            REQUIRE_FALSE(result.has_value());
+            CHECK(result.error().kind == ScopeEvalError::Kind::StoreDegraded);
+        }
+    }
+}
+
 // ── ADR-0036 fail-closed regression: a degraded store must ABORT, never ─────
 // ── silently expand a NOT-inverted scope to the whole fleet.             ────
 //

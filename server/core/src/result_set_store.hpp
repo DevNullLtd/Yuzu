@@ -467,6 +467,8 @@ public:
     /// pending and `std::unexpected(ResultSetError::Failed)` once its fill failed: its membership
     /// says nothing about the fleet. A `materialized` set returns its members with `complete` false when any agent
     /// failed or went unanswered; the caller decides whether an incomplete set is usable.
+    /// A distinct membership count differing from the stored device_count is a DbError,
+    /// even for a set with unanswered agents. The header counts only stored members.
     std::expected<OwnedMembers, ResultSetError>
     member_set_owned(const std::string& id, const std::string& owner);
     /// Resolve an owner-scoped alias to a canonical id; `nullopt` if not
