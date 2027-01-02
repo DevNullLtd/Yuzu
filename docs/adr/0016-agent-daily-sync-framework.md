@@ -937,7 +937,8 @@ v2 parser is unchanged.
 `comp` record in a status-only section; a `-` record in a `full` section; a `+` source other
 than the facet; `+` in `components` or `comp` anywhere else; an unknown status, facet or
 record kind; a malformed row hash; an unknown `version_source`; a `+` whose slot 14 is not a
-canonical attribute field (`bad_attributes`); a repeated facet; a row over the
+canonical attribute field (`bad_attributes`); a `+` whose `install_date` is neither empty nor
+`YYYY-MM-DD` (`bad_install_date`); a repeated facet; a row over the
 per-call cap; a record holding a NUL byte; a final record with no terminator. The rest of a refused section is skipped to the next `S`, and the other sections
 still apply. A defect that cannot be attributed to a facet fails the whole blob (a record before
 any section, a header with no section after it, an `S` record whose facet is empty or outside
@@ -2376,6 +2377,18 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
 
+### 2026-12-29 -- watched services, a fourth section of `protection`
+
+The `protection` report has a fourth section, **`service`**: the running state of the services an admin lists, one `service|<name>|<state>` row per listed name, state `running`, `stopped` or `not_found`. The row schema is version 2 (`cfg|schema|2`); a report of any other version is refused. The server keeps the rows in `protection_store.watched_service`. The agent sends a row only for a listed name; the server stores the rows a valid report carries and does not compare them with the device's list. No read route ships with this change. The source has four sections and makes up to four calls of 60 seconds each (240 seconds in all), and the store has six tables.
+
+**Watch list.** `watched_services` is a field of the per-group collection settings document, resolved with the rest of the document (lists are not merged). It holds 0 to 16 names, ascending, each once; a name is 1 to 96 bytes of `[A-Za-z0-9 ._@:$-]` with no space at either end. The agent is sent one `watch.service=<name>` line per name, after the plugin lines; with no name there is no such line. A settings write through the REST route or the MCP tool must carry the field, and an empty array lists no service; both sort the names before the check; a name outside the grammar, a repeat or a 17th name is refused, and the agent also refuses a document whose watch lines are not ascending.
+
+**Collection.** With a name listed the agent calls `services.list` once, as the fourth bounded call under the same 60 s limit, and matches the names against its `svc|` rows: Windows by service name without regard to case, Linux by the unit's own name or an alias of it, with or without `.service`, macOS by exact label. The call carries the watched names as its `resolve` parameter, and on Windows the plugin opens each named service the enumeration leaves out (absent only when it does not exist or is a driver; one that cannot be read fails the read), on macOS it also lists a named label that adds only spaces (none at either end), `:` or `$` to the label character set, in at most 96 bytes, and on Linux it answers from one `systemctl show` read with a `svc|` row for each installed watched unit that `list-units` does not print, and one `alias|<name>|<unit>` row for each other name `show` gives a watched unit; a name `systemctl` cannot be asked about is compared with the listed unit names only. So an installed, disabled, stopped service is `stopped` on Linux under its own name (an alias systemd holds only for an enabled unit is `not_found` then), a socket-activated service is `stopped` until a connection starts it, and a `.socket` name is `not_found`. macOS reads `launchctl list`, which holds loaded jobs only: an installed job that is not loaded is `not_found`. A `services.list` call that gets no answer (busy, rejected or timed out), whose own bounded read did not complete, or whose typed result says its run was cut short by a deadline, a cancellation or a signal, does not skip the cycle: the other three sections are sent, and `service` is `unavailable|agent:no_answer` with no rows, so the server keeps its stored rows without confirming them. For each of the other three calls, no answer skips the whole cycle. The typed OK and FULL rule of the other sections applies: the `services` plugin declares that result on a clean, complete read, and rows are read only from such an answer. A failed read (cut `systemctl` or `launchctl` output, a damaged list row, an alias read that is not whole and a watched Windows service that cannot be read included) is `unavailable|agent:rc=1`; a list cut at the plugin's 512-row cap is `constrained|services:row_cap`; an answer over the agent's capture limit is `constrained|agent:truncated`. An answer with no `svc|` row is `unavailable|agent:empty_list` and a `svc|` or `alias|` row of the wrong shape is `unavailable|agent:rows_dropped=<n>`. While no settings document has been applied nothing is called and the section is `unavailable|agent:awaiting_settings`, so the stored rows stand; a device that holds no document and whose effective settings are the built-in fleet default is sent none. An applied document with no name listed calls nothing and gives `ok` with no rows, which clears the stored rows.
+
+**Server rules.** The rules of the 2026-12-23 entry apply to the fourth section: rows only at level `ok`, a section at any other level keeps its rows, and a name outside the grammar, a repeated name, a state outside the three or a 17th row refuses the whole report.
+
+**Kill switch.** The plugin-wide `services` switch is carried to agents with the others (`kKillCarried`); a switched-off plugin is not called and the section reads `disabled|switched_off` while a name is listed.
+
 ### 2026-12-29 — `device_ci`: OS and posture scalars
 
 **Scalars.** The scalar record has 43 positions. Positions 33 to 42 are, in this order,
@@ -2427,6 +2440,14 @@ required actions have no limit and are not in that figure. The section actions t
 single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
 `bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
 source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
+
+### 2026-12-29 -- `install_date` is `YYYY-MM-DD` or empty
+
+Every `install_date` in the `installed_software` report is a real calendar date written `YYYY-MM-DD`, with a year from 1970 to 2999, or empty.
+
+**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row is empty: `system_profiler`'s Last Modified is a modification time, not an install time. A driver row carries the driver date the `hardware` plugin reports when it is a real date from 1970 on, otherwise it is empty. Every other row is empty.
+
+**Lockstep.** The agent's writer (`v3_normal_form`) leaves an `install_date` outside this form empty before it sorts, deduplicates and hashes, so it never sends one. The server (`parse_v3_blob`) refuses a section holding a non-empty `install_date` outside this form (`bad_install_date`) and rewrites no row, so the digest it computes is over the bytes it received. The agent's `is_iso_date` (`agents/shared/iso_date.hpp`) and the server's `is_lifecycle_date` accept the same strings; change them together.
 
 ### 2026-12-30 -- row status and hardware status follow a 72 hour window
 

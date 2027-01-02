@@ -18,6 +18,8 @@
 
 #include "outbound_encoders.hpp"
 #include "outbound_test_support.hpp"
+#define YUZU_TEST_NO_OUTBOUND_ALIAS
+#include "outbound_request_support.hpp"
 #include "secure_buffer.hpp"
 
 #include "../test_log_capture.hpp"
@@ -37,6 +39,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -191,7 +194,8 @@ struct Rig {
     std::atomic<bool> open_throws{false};
     std::unique_ptr<OAuthTokenSource> source;
 
-    explicit Rig(std::chrono::milliseconds wait_timeout = 15s) {
+    explicit Rig(std::chrono::milliseconds wait_timeout = 15s,
+                 const ClientIdentitySource* identities = nullptr) {
         transport.handler = [](const PreparedRequest&) {
             return answer(200, token_json(kToken));
         };
@@ -211,7 +215,8 @@ struct Rig {
             .url_scheme = "https",
             .policy = std::nullopt,
             .fetch_deadline = 10s,
-            .wait_timeout = wait_timeout});
+            .wait_timeout = wait_timeout,
+            .client_identities = identities});
         source->seed_metrics();
     }
 
@@ -1000,10 +1005,11 @@ namespace {
                                 OAuthClientAuth style = OAuthClientAuth::Basic,
                                 std::chrono::milliseconds deadline = 10s,
                                 std::string_view id = kClientId,
-                                std::string_view secret = kClientSecret) {
+                                std::string_view secret = kClientSecret,
+                                const std::optional<TlsSettings>& tls = std::nullopt) {
     const OpenedCredential credential = opened(id, secret);
     return call_token_endpoint(transport, oauth_with(style), "https",
-                               DestinationPolicy::public_only(), credential, deadline);
+                               DestinationPolicy::public_only(), tls, credential, deadline);
 }
 
 } // namespace
@@ -1115,8 +1121,9 @@ TEST_CASE(
             return answer(200, token_json(kToken));
         };
         const OpenedCredential credential = opened(kClientId, kClientSecret);
-        const TokenCall call = call_token_endpoint(
-            transport, oauth, "https", DestinationPolicy::public_only(), credential, 10s);
+        const TokenCall call =
+            call_token_endpoint(transport, oauth, "https", DestinationPolicy::public_only(),
+                                std::nullopt, credential, 10s);
         REQUIRE(call.token.has_value());
         REQUIRE(transport.requests.size() == 1);
         const auto& sent = transport.requests[0];
@@ -1146,7 +1153,7 @@ TEST_CASE("T-TOK call: the policy and the scheme are the caller's, the deadline 
     const auto before = Clk::now();
     const TokenCall call =
         call_token_endpoint(transport, oauth_with(OAuthClientAuth::Basic), "http",
-                            DestinationPolicy::legacy_delivery(), credential, 250ms);
+                            DestinationPolicy::legacy_delivery(), std::nullopt, credential, 250ms);
     const auto after = Clk::now();
     REQUIRE(call.token.has_value());
     REQUIRE(transport.requests.size() == 1);
@@ -1660,6 +1667,26 @@ namespace {
     return out;
 }
 
+/// This server's own addresses as a test sets them; `rules()` borrows this object.
+struct OwnSet {
+    std::vector<std::string> addresses;
+    bool unknown{false}; ///< every read answers "could not be determined"
+    std::atomic<int> reads{0};
+    [[nodiscard]] std::shared_ptr<const yuzu::server::AddressRules> rules() {
+        yuzu::server::AddressRules r;
+        r.own_addresses = [this]() -> std::optional<std::set<yuzu::server::net::IpAddr>> {
+            ++reads;
+            if (unknown)
+                return std::nullopt;
+            std::set<yuzu::server::net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*yuzu::server::net::parse_ip_addr(text));
+            return out;
+        };
+        return std::make_shared<const yuzu::server::AddressRules>(std::move(r));
+    }
+};
+
 struct WireRig {
     std::unique_ptr<fv::Listener> listener;
     std::unique_ptr<HttplibOutboundTransport> transport;
@@ -1667,12 +1694,14 @@ struct WireRig {
     std::string client_id{"wire-client"};
     std::string client_secret{"Wire-Secret_9"};
 
-    explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s) {
+    explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s,
+                     std::shared_ptr<const yuzu::server::AddressRules> rules = {}) {
         listener = std::make_unique<fv::Listener>(std::move(options));
         REQUIRE(listener->ok());
+        auto config = tst::test_config();
+        config.address_rules = std::move(rules);
         transport = std::make_unique<HttplibOutboundTransport>(
-            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
-            std::make_shared<tst::net::ResolverPool>());
+            config, tst::fixed_lookup({"127.0.0.1"}), std::make_shared<tst::net::ResolverPool>());
         source = std::make_unique<OAuthTokenSource>(OAuthTokenSource::Config{
             .transport = *transport,
             .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
@@ -1905,12 +1934,14 @@ struct CallWire {
     std::unique_ptr<fv::Listener> listener;
     std::unique_ptr<HttplibOutboundTransport> transport;
 
-    explicit CallWire(fv::ListenerOptions options) {
+    explicit CallWire(fv::ListenerOptions options,
+                      std::shared_ptr<const yuzu::server::AddressRules> rules = {}) {
         listener = std::make_unique<fv::Listener>(std::move(options));
         REQUIRE(listener->ok());
+        auto config = tst::test_config();
+        config.address_rules = std::move(rules);
         transport = std::make_unique<HttplibOutboundTransport>(
-            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
-            std::make_shared<tst::net::ResolverPool>());
+            config, tst::fixed_lookup({"127.0.0.1"}), std::make_shared<tst::net::ResolverPool>());
     }
 
     [[nodiscard]] OAuthSettings oauth(OAuthClientAuth style) const {
@@ -1925,7 +1956,8 @@ struct CallWire {
     [[nodiscard]] TokenCall call(OAuthClientAuth style, const DestinationPolicy& policy,
                                  std::chrono::milliseconds deadline = 3s) const {
         const OpenedCredential credential = opened("wire-client", "Wire-Secret_9");
-        return call_token_endpoint(*transport, oauth(style), "http", policy, credential, deadline);
+        return call_token_endpoint(*transport, oauth(style), "http", policy, std::nullopt,
+                                   credential, deadline);
     }
 };
 
@@ -1991,6 +2023,59 @@ TEST_CASE("T-TOK call wire: a destination in a private range is refused and noth
     CHECK(rig.listener->accepted() == 0);
 }
 
+TEST_CASE("T-TOK call wire: this server's own address is not called, and the set is read again "
+          "on each call",
+          "[outbound_token][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    CallWire rig{answering(fv::Script::token_response("wire-token-7", 600)), own.rules()};
+    const auto refused = [](const TokenCall& call) {
+        CHECK_FALSE(call.token.has_value());
+        CHECK(call.kind == TokenFaultKind::Unavailable);
+        REQUIRE(call.note.has_value());
+        CHECK(call.note->result == "unavailable");
+        CHECK(call.note->status_class == "none");
+    };
+    // The token endpoint is on an address the server holds.
+    own.addresses = {"127.0.0.1"};
+    for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form})
+        refused(rig.call(style, DestinationPolicy::legacy_delivery()));
+    CHECK(own.reads == 2);
+    // The set cannot be read.
+    own.unknown = true;
+    refused(rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery()));
+    CHECK(own.reads == 3);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+    // Readable, and not the endpoint's address: the retry is sent.
+    own.unknown = false;
+    own.addresses = {"192.0.2.1"};
+    const TokenCall call = rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery());
+    REQUIRE(call.token.has_value());
+    CHECK(own.reads == 4);
+    CHECK(tst::settled(*rig.listener, 1).size() == 1);
+}
+
+TEST_CASE("T-TOK wire: the token source does not call this server's own address",
+          "[outbound_token][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    own.addresses = {"127.0.0.1"};
+    WireRig rig{answering(fv::Script::token_response("wire-token-8", 600)), 3s, own.rules()};
+    const auto refused = rig.source->acquire(rig.connection());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().kind == TokenFaultKind::Unavailable);
+    CHECK(own.reads == 1);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+
+    OwnSet other;
+    other.addresses = {"192.0.2.1"};
+    WireRig open{answering(fv::Script::token_response("wire-token-9", 600)), 3s, other.rules()};
+    const auto lease = open.source->acquire(open.connection());
+    REQUIRE(lease.has_value());
+    CHECK(lease_text(*lease) == "wire-token-9");
+    CHECK(other.reads == 1);
+}
+
 TEST_CASE("T-TOK call wire: a slow endpoint ends at the deadline the caller gave",
           "[outbound_token][outbound_contract]") {
     fv::Script slow = fv::Script::token_response("late", 600);
@@ -2003,4 +2088,364 @@ TEST_CASE("T-TOK call wire: a slow endpoint ends at the deadline the caller gave
     CHECK_FALSE(call.token.has_value());
     CHECK(call.kind == TokenFaultKind::Unavailable);
     CHECK(took < 2500ms);
+}
+
+// ==================================================================================================
+// The TLS trust settings of the connection reach the token request
+// ==================================================================================================
+
+namespace {
+
+constexpr std::string_view kPinZero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+constexpr std::string_view kPinOther = "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo=";
+
+/// Settings with a real CA bundle, two pins and the given floor.
+[[nodiscard]] TlsSettings trust_for_test(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string{kPinZero}, std::string{kPinOther}};
+    settings.min_version = floor;
+    return settings;
+}
+
+/// Only a floor of 1.3.
+[[nodiscard]] TlsSettings floor_only_for_test() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+/// The connection's own address is the token endpoint's.
+void same_endpoint(Connection& c) {
+    c.spec.host = c.spec.oauth.token_host;
+    c.spec.port = c.spec.oauth.token_port;
+}
+
+} // namespace
+
+TEST_CASE(
+    "T-TOK tls call: the settings the caller gives are on the one request, and none means none",
+    "[outbound_token][outbound_tls]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const TlsSettings given = trust_for_test();
+    REQUIRE(call_on(transport, OAuthClientAuth::Basic, 10s, kClientId, kClientSecret, given)
+                .token.has_value());
+    REQUIRE(call_on(transport).token.has_value());
+    REQUIRE(call_on(transport, OAuthClientAuth::Form, 10s, kClientId, kClientSecret,
+                    floor_only_for_test())
+                .token.has_value());
+    REQUIRE(transport.requests.size() == 3);
+    CHECK(transport.requests[0].tls == std::optional<TlsSettings>{given});
+    CHECK_FALSE(transport.requests[1].tls.has_value());
+    CHECK(transport.requests[2].tls == std::optional<TlsSettings>{floor_only_for_test()});
+}
+
+TEST_CASE("T-TOK tls call: a credential the style cannot send makes no call, whatever the settings",
+          "[outbound_token][outbound_tls]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const auto call = call_on(transport, OAuthClientAuth::Basic, 10s, "client:id", kClientSecret,
+                              trust_for_test());
+    CHECK(call.kind == TokenFaultKind::Refused);
+    CHECK(transport.calls == 0);
+}
+
+TEST_CASE("T-TOK tls source: the token request carries the connection's settings by its address",
+          "[outbound_token][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        std::optional<TlsSettings> expected;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own: every setting",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             same_endpoint(c);
+         },
+         trust_for_test()},
+        {"another host: the floor only", [](Connection& c) { c.spec.tls = trust_for_test(); },
+         floor_only_for_test()},
+        {"the same host and another port: the floor only",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             same_endpoint(c);
+             c.spec.oauth.token_port = 8443;
+         },
+         floor_only_for_test()},
+        {"another host and a floor that is the default: nothing",
+         [](Connection& c) { c.spec.tls = trust_for_test(TlsFloor::Tls12); }, std::nullopt},
+        {"the same host and port and a floor that is the default: the whole settings",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test(TlsFloor::Tls12);
+             same_endpoint(c);
+         },
+         trust_for_test(TlsFloor::Tls12)},
+        {"a connection with no settings: nothing", [](Connection& c) { same_endpoint(c); },
+         std::nullopt},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        Connection c = make_connection();
+        row.arrange(c);
+        REQUIRE(rig.source->acquire(c).has_value());
+        REQUIRE(rig.transport.requests.size() == 1);
+        CHECK(rig.transport.requests[0].tls == row.expected);
+    }
+}
+
+TEST_CASE("T-TOK tls source: a change to any TLS setting drops the cached token",
+          "[outbound_token][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(TlsSettings&)> change;
+    };
+    const std::vector<Row> rows{
+        {"the CA bundle removed",
+         [](TlsSettings& s) {
+             s.ca_pem.clear();
+         }},
+        {"a pin added",
+         [](TlsSettings& s) {
+             s.spki_pins.emplace_back("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzw=");
+         }},
+        {"a pin replaced",
+         [](TlsSettings& s) {
+             s.spki_pins[1] = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzw=";
+         }},
+        {"a pin removed",
+         [](TlsSettings& s) {
+             s.spki_pins.pop_back();
+         }},
+        {"the floor raised",
+         [](TlsSettings& s) {
+             s.min_version = TlsFloor::Tls13;
+         }},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        Connection base = make_connection();
+        base.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(base).has_value());
+        REQUIRE(rig.source->acquire(base).has_value());
+        CHECK(rig.transport.calls == 1);
+
+        Connection changed = base;
+        row.change(*changed.spec.tls);
+        auto lease = rig.source->acquire(changed);
+        REQUIRE(lease.has_value());
+        CHECK(lease->fetch().has_value());
+        CHECK(rig.transport.calls == 2);
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
+    SECTION("settings added to a connection that had none") {
+        Rig rig;
+        const Connection base = make_connection();
+        REQUIRE(rig.source->acquire(base).has_value());
+        Connection changed = base;
+        changed.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
+    SECTION("settings removed from a connection that had them") {
+        Rig rig;
+        Connection base = make_connection();
+        base.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(base).has_value());
+        Connection changed = base;
+        changed.spec.tls.reset();
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
+}
+
+// ==================================================================================================
+// Our client certificate on a token call
+// ==================================================================================================
+
+TEST_CASE("T-TOK client key: the identity is read for a call to the connection's own endpoint and "
+          "for no other",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        bool carries;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own", [](Connection& c) { same_endpoint(c); },
+         true},
+        {"another host", [](Connection&) {}, false},
+        {"the same host and another port",
+         [](Connection& c) {
+             same_endpoint(c);
+             c.spec.oauth.token_port = 8443;
+         },
+         false},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        yuzu::test::CountingIdentitySource counting{ids.source()};
+        Rig rig{15s, &counting};
+        Connection c = make_connection();
+        TlsSettings settings = ids.settings();
+        settings.min_version = TlsFloor::Tls13;
+        c.spec.tls = settings;
+        row.arrange(c);
+        REQUIRE(rig.source->acquire(c).has_value());
+        REQUIRE(rig.transport.requests.size() == 1);
+        CHECK((rig.transport.requests[0].client_identity != nullptr) == row.carries);
+        CHECK(counting.loads() == (row.carries ? 1 : 0));
+        if (row.carries) {
+            CHECK(rig.transport.requests[0].tls == std::optional<TlsSettings>{settings});
+        } else {
+            CHECK(rig.transport.requests[0].tls == std::optional<TlsSettings>{floor_only_for_test()});
+        }
+    }
+}
+
+TEST_CASE("T-TOK client key: a connection that names no client certificate never reads a key",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource counting{ids.source()};
+    Rig rig{15s, &counting};
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = trust_for_test();
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(counting.loads() == 0);
+    REQUIRE(rig.transport.requests.size() == 1);
+    CHECK(rig.transport.requests[0].client_identity == nullptr);
+}
+
+TEST_CASE("T-TOK client key: a fault reading the key ends the fetch with no call, no note and no "
+          "wait, and the next caller reads the key again",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Row {
+        const char* name;
+        ClientIdentityFault fault;
+        TokenFaultKind kind;
+    };
+    const std::vector<Row> rows{
+        {"key unavailable", ClientIdentityFault::KeyUnavailable,
+         TokenFaultKind::ClientKeyUnavailable},
+        {"certificate expired", ClientIdentityFault::CertificateExpired,
+         TokenFaultKind::ClientCertificateExpired},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        yuzu::test::ClientIdentityFixture ids;
+        yuzu::test::CountingIdentitySource counting{ids.source()};
+        Rig rig{15s, &counting};
+        Connection c = make_connection();
+        same_endpoint(c);
+        c.spec.tls = ids.settings();
+        counting.fail_with(row.fault);
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto lease = rig.source->acquire(c);
+            REQUIRE_FALSE(lease.has_value());
+            const TokenFault& fault = lease.error();
+            CHECK(fault.kind == row.kind);
+            CHECK_FALSE(fault.fetch.has_value());
+            CHECK(fault.retry_in == 0s);
+            CHECK(counting.loads() == attempt);
+        }
+        CHECK(rig.transport.calls == 0);
+        for (const char* result : {"ok", "refused", "unavailable", "invalid_response"})
+            CHECK(rig.fetches(result) == 0.0);
+        // Fixed: the very next caller fetches, with the identity.
+        counting.fail_with(std::nullopt);
+        REQUIRE(rig.source->acquire(c).has_value());
+        CHECK(rig.transport.calls == 1);
+        REQUIRE(rig.transport.requests.size() == 1);
+        CHECK(rig.transport.requests[0].client_identity != nullptr);
+    }
+    CHECK(token_fault_kind_name(TokenFaultKind::ClientKeyUnavailable) == "client_key_unavailable");
+    CHECK(token_fault_kind_name(TokenFaultKind::ClientCertificateExpired) ==
+          "client_certificate_expired");
+}
+
+TEST_CASE("T-TOK client key: a key file that is gone or a clock past the certificate gives the "
+          "same faults through the real source",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig{15s, &ids.source()};
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = ids.settings();
+    ids.remove_key();
+    auto missing = rig.source->acquire(c);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().kind == TokenFaultKind::ClientKeyUnavailable);
+    ids.write_key();
+    ids.expire();
+    auto expired = rig.source->acquire(c);
+    REQUIRE_FALSE(expired.has_value());
+    CHECK(expired.error().kind == TokenFaultKind::ClientCertificateExpired);
+    ids.unexpire();
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 1);
+    for (const auto& secret : ids.secrets()) {
+        CHECK(fault_text(missing.error()).find(secret) == std::string::npos);
+        CHECK(rig.metrics.serialize().find(secret) == std::string::npos);
+    }
+}
+
+TEST_CASE("T-TOK client key: with no source a call that names a certificate is never made",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = ids.settings();
+    auto lease = rig.source->acquire(c);
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::ClientKeyUnavailable);
+    CHECK(rig.transport.calls == 0);
+
+    // The shared helper: no settings and no certificate need no source; a certificate does.
+    const auto none = load_client_identity(nullptr, std::nullopt);
+    REQUIRE(none.has_value());
+    CHECK(*none == nullptr);
+    const auto floor = load_client_identity(nullptr, std::optional<TlsSettings>{floor_only_for_test()});
+    REQUIRE(floor.has_value());
+    CHECK(*floor == nullptr);
+    const auto named = load_client_identity(nullptr, std::optional<TlsSettings>{ids.settings()});
+    REQUIRE_FALSE(named.has_value());
+    CHECK(named.error() == ClientIdentityFault::KeyUnavailable);
+}
+
+TEST_CASE("T-TOK client key: a direct call puts the identity it is given on its one request",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const auto loaded = ids.source().load(ids.settings());
+    REQUIRE(loaded.has_value());
+    const OpenedCredential credential = opened(kClientId, kClientSecret);
+    const auto call = call_token_endpoint(transport, oauth_with(OAuthClientAuth::Basic), "https",
+                                          DestinationPolicy::public_only(),
+                                          std::optional<TlsSettings>{ids.settings()}, credential,
+                                          10s, *loaded);
+    REQUIRE(call.token.has_value());
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].client_identity == *loaded);
 }

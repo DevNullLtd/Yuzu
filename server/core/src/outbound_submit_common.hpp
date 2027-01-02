@@ -168,13 +168,16 @@ struct SubmitRefusal {
     case RequestError::ConnectionPaused:
         return fault(409, "resume the connection, then submit again");
     case RequestError::DefinitionNotAllowed:
-        // Also the answer for a check request (a read with `matches`), which no connection setting
-        // makes submittable.
-        return fault(409, "a check request (a read with `matches`) cannot be submitted; "
-                          "otherwise add the definition to the connection's allowed "
-                          "definitions, then submit again");
+        // Also the answer for a check request (a read with `matches`) and for a job poll (a read
+        // that holds a job reference), which no connection setting makes submittable.
+        return fault(409, "a check request (a read with `matches`) or a job poll (a read that "
+                          "holds a job reference) cannot be submitted; otherwise add the "
+                          "definition to the connection's allowed definitions, then submit "
+                          "again");
     case RequestError::KeyConflict:
-        return fault(409, "use a new caller key for a different request");
+        return fault(409, "read the stored request first: it can be this one, stored under another "
+                          "version of its pack. A new caller key is for a different request, or for "
+                          "this one after it ended without being delivered");
     case RequestError::NotFound:
         return fault(404);
     case RequestError::OutcomeUnknown:

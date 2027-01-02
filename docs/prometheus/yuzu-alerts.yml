@@ -9466,9 +9466,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 58 ordinary step-up routes, and also lets SAML sessions through
+      # on the 59 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 58, and the central
+      # 503 still apply; approve and reject are two of the 59, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9482,11 +9482,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 58 ordinary
+            so the stale-proof requirement is disabled on the 59 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 58:
+            and are recorded. Approval approve and reject are two of the 59:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -10541,13 +10541,18 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/authentication.md#oidc-sign-in-fails"
 
   - name: yuzu-crl-source
-    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host,
-    # and each listen-host name of this server, through a resolver pool that holds at most 16
-    # lookups. When the pool is at its cap, or a lookup worker could not be started, a lookup is
-    # refused and not started; the request is answered with a retryable 503 and
-    # yuzu_server_revocation_source_degrade_total{reason="dns_busy"} is incremented once. All six reasons (own_addresses_unavailable, dns_unavailable, dns_timeout,
-    # dns_busy, dns_budget_exhausted, validation_busy) are zero-seeded at boot. Only dns_busy is
-    # alerted: the others are outcomes of a single request that the caller sees in its own 503.
+    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host
+    # through a resolver pool that holds at most 16 lookups. When the pool is at its cap, or a
+    # lookup worker could not be started, a lookup is refused and not started. The request is
+    # answered with a retryable 503, and
+    # yuzu_server_revocation_source_degrade_total{reason="dns_busy"} is incremented once.
+    # All six reasons (own_addresses_unavailable, dns_unavailable, dns_timeout, dns_busy,
+    # dns_budget_exhausted, validation_busy) are zero-seeded at boot. Only dns_busy is alerted:
+    # the others are outcomes of a single request that the caller sees in its own 503.
+    #
+    # No shipped alert names own_addresses_unavailable. It counts a failed read of this server's
+    # network interfaces, which looks up no name and never counts as dns_busy. The same read also
+    # holds back outbound connection sends, and nothing here covers that.
     #
     # Only registration resolves names today: no CRL fetcher exists yet, so a refused fetch cannot
     # be counted here. When one lands, its lookups must reach this same counter under dns_busy
@@ -11218,6 +11223,35 @@ groups:
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
+
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old
         # requests and dedup tombstones are then not removed or deleted until a pass succeeds;
@@ -11303,3 +11337,28 @@ groups:
             nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundStoredPackMismatch
+        # On one server, the database has no stored version equal to the server's copy of at least
+        # one shipped pack: the row of that name and version holds other bytes, or the server's
+        # bytes are stored under another entry. The gauge is set once, when that server starts, so
+        # it clears only on a restart that finds none. Each replica is read on its own, so the
+        # alert names the replica that still holds the value. The stored row changes no send: the
+        # sender, the connection checks and the replay preview use the server's copy. A pack whose
+        # bytes changed does end the requests to be sent for it (`pack_changed`). The server log names
+        # each pack, its version and both digests.
+        expr: |
+          max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
+          description: >-
+            On {{ $labels.instance }}, shipped outbound packs with no stored version equal to the
+            server's copy, as found when it started: {{ $value | printf "%.0f" }}. The stored row
+            changes no send. A pack with changed bytes ends the requests still to be sent for it
+            (`pack_changed`), so let those requests finish before installing a build that changes a pack.
+            The server log names each pack, its version and both digests; the runbook says what to
+            do. The value clears when that server restarts and finds none.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

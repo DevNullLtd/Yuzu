@@ -25,6 +25,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -1465,6 +1467,236 @@ TEST_CASE("T-SHP extraction: no credential-bearing response header and no root p
 }
 
 // ---------------------------------------------------------------------------------------------
+// Response conditions (registry version 7)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+Condition on(std::string_view pointer, ConditionOp op, std::vector<RuleLiteral> values) {
+    Condition c;
+    c.pointer = ptr(pointer);
+    c.op = op;
+    c.values = std::move(values);
+    return c;
+}
+Condition count_of_failed(ConditionOp op, std::vector<RuleLiteral> values) {
+    Condition c;
+    c.count = ElementMatch{ptr("/items"), ptr("/state"), "failed"s};
+    c.op = op;
+    c.values = std::move(values);
+    return c;
+}
+RuleLiteral num(std::int64_t n) {
+    return n;
+}
+const RuleLiteral kNull = std::monostate{};
+
+/// The fault of a mutation whose one rule has `when`.
+std::optional<Code> code_when(std::vector<Condition> when,
+                              RuleOutcome outcome = RuleOutcome::Delivered) {
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{200, 200, std::nullopt, std::nullopt, outcome, std::move(when)}};
+    return code_of(d);
+}
+
+ExtractionSpec first_spec(std::string name) {
+    ExtractionSpec e;
+    e.name = std::move(name);
+    e.source = ExtractionSource::FirstElement;
+    e.pointer = ptr("/id");
+    e.first = ElementMatch{ptr("/items"), ptr("/state"), "new"s};
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("condition: each operator takes its own literals", "[outbound_definition]") {
+    using Op = ConditionOp;
+    const std::optional<Code> ok;
+    const std::optional<Code> bad = Code::ConditionFault;
+    for (const auto op : {Op::Equal, Op::NotEqual}) {
+        INFO(name(op));
+        for (const auto& v :
+             {RuleLiteral{"x"s}, RuleLiteral{""s}, num(-1), RuleLiteral{true}, kNull})
+            CHECK(code_when({on("/s", op, {v})}) == ok);
+        CHECK(code_when({on("/s", op, {})}) == bad);
+        CHECK(code_when({on("/s", op, {num(1), num(2)})}) == bad);
+        CHECK(code_when({count_of_failed(op, {num(0)})}) == ok);
+        for (const auto& v : {RuleLiteral{"0"s}, RuleLiteral{false}, kNull})
+            CHECK(code_when({count_of_failed(op, {v})}) == bad);
+    }
+    for (const auto op : {Op::Less, Op::LessOrEqual, Op::Greater, Op::GreaterOrEqual}) {
+        INFO(name(op));
+        CHECK(code_when({on("/n", op, {num(5)})}) == ok);
+        CHECK(code_when({count_of_failed(op, {num(5)})}) == ok);
+        CHECK(code_when({on("/n", op, {})}) == bad);
+        CHECK(code_when({on("/n", op, {num(5), num(6)})}) == bad);
+        for (const auto& v : {RuleLiteral{"5"s}, RuleLiteral{true}, kNull})
+            CHECK(code_when({on("/n", op, {v})}) == bad);
+    }
+    CHECK(code_when({on("/s", Op::InSet, {"a"s})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, "b"s})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {num(1), num(2)})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {true})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, num(1)})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, kNull})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {kNull})}) == bad);
+    CHECK(code_when({count_of_failed(Op::InSet, {num(0), num(1)})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, std::vector<RuleLiteral>(32, num(1)))}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, std::vector<RuleLiteral>(33, num(1)))}) == bad);
+    for (const auto op : {Op::kCount, static_cast<Op>(200)})
+        CHECK(code_when({on("/s", op, {num(1)})}) == bad);
+}
+
+TEST_CASE("condition: one subject, sound pointers and clean literals", "[outbound_definition]") {
+    using Op = ConditionOp;
+    const std::optional<Code> bad = Code::ConditionFault;
+    auto both = on("/s", Op::Equal, {num(1)});
+    both.count = ElementMatch{ptr("/items"), ptr("/state"), "x"s};
+    CHECK(code_when({both}) == bad);
+    auto neither = on("/s", Op::Equal, {num(1)});
+    neither.pointer.reset();
+    CHECK(code_when({neither}) == bad);
+
+    // The two halves of a pointer built by hand disagree.
+    auto forged = on("/s", Op::Equal, {num(1)});
+    forged.pointer->text = "/t";
+    CHECK(code_when({forged}) == bad);
+    const auto with_match = [](auto edit) {
+        auto c = count_of_failed(Op::Equal, {num(0)});
+        edit(*c.count);
+        return code_when({c});
+    };
+    CHECK(with_match([](ElementMatch& m) { m.list = ptr(""); }) == std::nullopt);
+    CHECK(with_match([](ElementMatch& m) { m.field = ptr(""); }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.list.text = "/other"; }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.field.text = "/other"; }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.equals = kNull; }) == std::nullopt);
+    CHECK(with_match([](ElementMatch& m) { m.equals = "a\nb"s; }) == bad);
+
+    const std::string longest(kMaxConstantBytes, 'a');
+    CHECK(code_when({on("/s", Op::Equal, {longest})}) == std::nullopt);
+    CHECK(code_when({on("/s", Op::Equal, {longest + "a"})}) == bad);
+    CHECK(code_when({on("/s", Op::Equal, {"a\x01"s})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, "b\x7f"s})}) == bad);
+}
+
+TEST_CASE("condition: four to a rule, ten lists to a definition, and the fault's place",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    const auto one = on("/s", Op::Equal, {num(1)});
+    const auto list = count_of_failed(Op::Equal, {num(0)});
+    CHECK(code_when(std::vector(4, one)) == std::nullopt);
+    CHECK(code_when(std::vector(5, one)) == Code::ConditionFault);
+
+    auto d = mutation_d();
+    const auto rule = [](std::vector<Condition> when) {
+        return OutcomeRule{
+            200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered, std::move(when)};
+    };
+    d.rules = {rule(std::vector(5, one))};
+    CHECK(where_of(d) == "rules[0].when");
+    auto wrong = one;
+    wrong.values.clear();
+    d.rules = {rule({one}), rule({one, wrong})};
+    CHECK(where_of(d) == "rules[1].when[1]");
+
+    // Rules and extractions share the count of lists.
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    d.rules = {rule(std::vector(4, list)), rule(std::vector(4, list)), rule({list, one, one})};
+    CHECK(code_of(d) == std::nullopt);
+    d.extraction = {first_spec("a")};
+    CHECK(code_of(d) == std::nullopt);
+    d.extraction.push_back(first_spec("b"));
+    CHECK(code_of(d) == Code::ConditionFault);
+    CHECK(where_of(d) == "extraction");
+    d.extraction.clear();
+    d.rules[2].when = std::vector(3, list);
+    CHECK(where_of(d) == "rules");
+    CHECK(definition_fault_name(Code::ConditionFault) == "condition_fault");
+}
+
+TEST_CASE("condition: a success read as rejected needs a condition that names a value",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    constexpr auto kRejected = RuleOutcome::Rejected;
+    CHECK(code_when({on("/s", Op::Equal, {"failed"s})}, kRejected) == std::nullopt);
+    CHECK(code_when({on("/s", Op::InSet, {"failed"s, "void"s})}, kRejected) == std::nullopt);
+    // The null literal is a value, as it is for the rule's own pointer and literal.
+    CHECK(code_when({on("/s", Op::Equal, {kNull})}, kRejected) == std::nullopt);
+    const std::optional<Code> bad = Code::RejectedOn2xxNeedsPointer;
+    CHECK(code_when({}, kRejected) == bad);
+    CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kRejected) == bad);
+    CHECK(code_when({on("/n", Op::Greater, {num(0)})}, kRejected) == bad);
+    CHECK(code_when({count_of_failed(Op::Equal, {num(0)})}, kRejected) == bad);
+    // Beside one that does, or beside the rule's own pointer, any other condition may stand.
+    CHECK(code_when({on("/n", Op::Greater, {num(0)}), on("/s", Op::Equal, {"failed"s})},
+                    kRejected) == std::nullopt);
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{
+        200, 200, ptr("/error"), std::nullopt, kRejected, {on("/s", Op::NotEqual, {"ok"s})}}};
+    CHECK(code_of(d) == std::nullopt);
+    // A condition does not lift what a status forbids.
+    d.rules = {OutcomeRule{
+        500, 500, std::nullopt, std::nullopt, kRejected, {on("/s", Op::Equal, {"failed"s})}}};
+    CHECK(code_of(d) == Code::RuleOnAmbiguousOnlyStatus);
+}
+
+TEST_CASE("condition: a success may be called ambiguous only under a condition",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    constexpr auto kAmbiguous = RuleOutcome::Ambiguous;
+    const std::optional<Code> bad = Code::RuleOutcomeNotAllowed;
+    CHECK(code_when({count_of_failed(Op::Greater, {num(0)})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({}, kAmbiguous) == bad);
+    // The rule's own pointer is not a condition.
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{200, 200, ptr("/error"), std::nullopt, kAmbiguous}};
+    CHECK(code_of(d) == bad);
+    // The other outcomes are refused on a 2xx with a condition too, and a read has no ambiguous
+    // answer.
+    for (const auto o :
+         {RuleOutcome::EffectAssumed, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+        INFO(name(o));
+        CHECK(code_when({on("/s", Op::Equal, {"x"s})}, o).has_value());
+    }
+    auto r = read_plain();
+    r.rules = {OutcomeRule{
+        200, 200, std::nullopt, std::nullopt, kAmbiguous, {on("/s", Op::Equal, {"x"s})}}};
+    CHECK(code_of(r) == bad);
+}
+
+TEST_CASE("T-SHP extraction: a first element needs its list, field and pointer, and no header",
+          "[outbound_definition]") {
+    const auto code_with = [](auto edit) {
+        auto d = mutation_d();
+        d.extraction = {first_spec("got")};
+        edit(d.extraction[0]);
+        return code_of(d);
+    };
+    const std::optional<Code> bad = Code::ExtractionFault;
+    CHECK(code_with([](ExtractionSpec&) {}) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.is_reference = true; }) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.first.reset(); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer.reset(); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer = ptr(""); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer->text = "/other"; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.header = "Location"; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->field = ptr(""); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->list = ptr(""); }) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->equals = "a\nb"s; }) == bad);
+    // The other two sources take no list.
+    CHECK(code_with([](ExtractionSpec& e) { e.source = ExtractionSource::JsonPointer; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) {
+              e.source = ExtractionSource::ResponseHeader;
+              e.pointer.reset();
+              e.header = "Location";
+          }) == bad);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Sets of definitions, and what a fault says
 // ---------------------------------------------------------------------------------------------
 
@@ -2292,4 +2524,656 @@ TEST_CASE("definition fault names: the three probe codes have their own stable n
     CHECK(definition_fault_name(Code::ProbeMatchFault) == "probe_match_fault");
     CHECK(definition_fault_name(Code::KeyFilterFault) == "key_filter_fault");
     CHECK(definition_fault_name(Code::ProbeReferenceFault) == "probe_reference_fault");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs (registry version 8)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+Condition state_is(std::string_view value) {
+    return on("/state", ConditionOp::Equal, {std::string{value}});
+}
+
+JobDecl job_decl() {
+    JobDecl j;
+    j.reference = ptr("/job/id");
+    j.poll = "poll_export";
+    j.interval = std::chrono::seconds{30};
+    j.max_wait = std::chrono::hours{1};
+    j.succeeded = {state_is("done")};
+    j.failed = {state_is("failed")};
+    j.running = {state_is("running")};
+    return j;
+}
+
+OutcomeRule job_started_rule(std::uint16_t lo = 202, std::uint16_t hi = 202) {
+    return OutcomeRule{lo, hi, std::nullopt, std::nullopt, RuleOutcome::JobStarted};
+}
+
+/// `d` as a job start: one job_started rule on 202 and the job block.
+RequestDefinition with_job(RequestDefinition d) {
+    d.rules = {job_started_rule()};
+    d.job = job_decl();
+    return d;
+}
+
+/// A valid class D job start: POST /records/{item}, answered 202.
+RequestDefinition job_start() {
+    auto d = with_job(mutation_d());
+    d.id = "start_export";
+    return d;
+}
+
+/// A valid job poll: GET /exports/<job reference>.
+RequestDefinition job_poll() {
+    RequestDefinition d;
+    d.id = "poll_export";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"exports"}, JobRef{}};
+    d.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    return d;
+}
+
+void expect_fault(const RequestDefinition& d, Code code, std::string_view where) {
+    const auto f = validate_definition(d);
+    REQUIRE(f.has_value());
+    CHECK(f->code == code);
+    CHECK(f->where == where);
+}
+
+using JobSet = std::vector<Condition> JobDecl::*;
+struct NamedSet {
+    const char* name;
+    JobSet set;
+    std::size_t least; ///< the fewest conditions the set may hold
+};
+const NamedSet kJobSets[] = {{"succeeded", &JobDecl::succeeded, 1},
+                             {"failed", &JobDecl::failed, 1},
+                             {"running", &JobDecl::running, 1},
+                             {"partial", &JobDecl::partial, 0}};
+
+/// A start whose job reads `n` lists in all, spread over its four sets.
+RequestDefinition start_reading(std::size_t n) {
+    auto d = job_start();
+    const auto list = count_of_failed(ConditionOp::Equal, {num(0)});
+    for (const auto& s : kJobSets) {
+        auto& set = d.job.value().*s.set;
+        set.clear();
+        const std::size_t here = std::min<std::size_t>(n, kMaxConditionsPerRule);
+        set.assign(here, list);
+        n -= here;
+        if (set.empty() && s.least > 0)
+            set.push_back(state_is("x"));
+    }
+    return d;
+}
+
+/// A poll whose own rules read `n` lists, at most four to a rule.
+RequestDefinition poll_reading(std::size_t n) {
+    auto d = job_poll();
+    d.rules.clear();
+    const auto list = count_of_failed(ConditionOp::Equal, {num(0)});
+    while (n > 0) {
+        const std::size_t here = std::min<std::size_t>(n, kMaxConditionsPerRule);
+        d.rules.push_back(OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered,
+                                      std::vector<Condition>(here, list)});
+        n -= here;
+    }
+    if (d.rules.empty())
+        d.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("job: a start of class None or ReceiverDedup and its poll validate",
+          "[outbound_definition]") {
+    CHECK(code_of(job_start()) == std::nullopt);
+    CHECK(code_of(with_job(mutation_a_body())) == std::nullopt);
+    CHECK(code_of(with_job(mutation_a_header())) == std::nullopt);
+    CHECK(code_of(job_poll()) == std::nullopt);
+    CHECK_FALSE(validate_definitions(std::vector{job_start(), job_poll()}).has_value());
+    CHECK_FALSE(validate_definitions(std::vector{job_poll(), job_start()}).has_value());
+
+    // A delivered rule may stand beside job_started, and the reference may be a one-token pointer
+    // to an empty key.
+    auto d = job_start();
+    d.rules.push_back(rule(200, 201, RuleOutcome::Delivered));
+    CHECK(code_of(d) == std::nullopt);
+    d.job->reference = ptr("/");
+    CHECK(code_of(d) == std::nullopt);
+}
+
+TEST_CASE("job: a repeat-safe mutation, class C and a read may not carry one",
+          "[outbound_definition]") {
+    auto repeat_safe = job_start();
+    repeat_safe.guarantee.reset();
+    repeat_safe.repeat_safe = true;
+    expect_fault(repeat_safe, Code::JobFault, "job");
+
+    auto probed = with_job(mutation_c());
+    expect_fault(probed, Code::JobFault, "job");
+
+    auto read = read_plain();
+    read.job = job_decl();
+    expect_fault(read, Code::JobFault, "job");
+    auto poll = job_poll();
+    poll.job = job_decl();
+    expect_fault(poll, Code::JobFault, "job");
+
+    // Without the job block the same definitions are valid.
+    CHECK(code_of(mutation_c()) == std::nullopt);
+    CHECK(code_of(read_plain()) == std::nullopt);
+}
+
+TEST_CASE("job: the reference is a pointer that is not the root", "[outbound_definition]") {
+    auto root = job_start();
+    root.job->reference = ptr("");
+    expect_fault(root, Code::JobFault, "job.reference");
+
+    // A pointer built by hand whose two halves disagree, or whose text is over 256 bytes.
+    auto forged = job_start();
+    forged.job->reference.text = "/other";
+    expect_fault(forged, Code::JobFault, "job.reference");
+    auto long_text = job_start();
+    long_text.job->reference.text = "/" + std::string(kMaxConstantBytes, 'a');
+    expect_fault(long_text, Code::JobFault, "job.reference");
+    auto longest = job_start();
+    longest.job->reference = ptr("/" + std::string(kMaxConstantBytes - 1, 'a'));
+    CHECK(code_of(longest) == std::nullopt);
+}
+
+TEST_CASE("job: the poll is an identifier", "[outbound_definition]") {
+    for (const auto* bad : {"", "Poll", "1poll", "po ll", "po-ll", "po/ll"}) {
+        auto d = job_start();
+        d.job->poll = bad;
+        INFO(bad);
+        expect_fault(d, Code::JobFault, "job.poll");
+    }
+    auto too_long = job_start();
+    too_long.job->poll = "p" + std::string(64, 'a');
+    expect_fault(too_long, Code::JobFault, "job.poll");
+    auto longest = job_start();
+    longest.job->poll = "p" + std::string(63, 'a');
+    CHECK(code_of(longest) == std::nullopt);
+}
+
+TEST_CASE("job: the interval and the longest wait hold both sides of their bounds",
+          "[outbound_definition]") {
+    using std::chrono::seconds;
+    const auto with = [](seconds interval, seconds max_wait) {
+        auto d = job_start();
+        d.job->interval = interval;
+        d.job->max_wait = max_wait;
+        return d;
+    };
+    const auto bad = Code::BoundOutOfRange;
+    CHECK(code_of(with(kMinJobInterval, kMinJobMaxWait)) == std::nullopt);
+    CHECK(code_of(with(kMaxJobInterval, kMaxJobMaxWait)) == std::nullopt);
+    CHECK(code_of(with(kMinJobInterval, kMaxJobMaxWait)) == std::nullopt);
+    expect_fault(with(kMinJobInterval - seconds{1}, kMinJobMaxWait), bad, "job.interval_seconds");
+    expect_fault(with(seconds{0}, kMinJobMaxWait), bad, "job.interval_seconds");
+    expect_fault(with(seconds{-10}, kMinJobMaxWait), bad, "job.interval_seconds");
+    expect_fault(with(kMaxJobInterval + seconds{1}, kMaxJobMaxWait), bad, "job.interval_seconds");
+    expect_fault(with(kMinJobInterval, kMinJobMaxWait - seconds{1}), bad, "job.max_wait_seconds");
+    expect_fault(with(kMinJobInterval, seconds{0}), bad, "job.max_wait_seconds");
+    expect_fault(with(kMinJobInterval, kMaxJobMaxWait + seconds{1}), bad, "job.max_wait_seconds");
+    // The interval may equal the longest wait and may not pass it.
+    CHECK(code_of(with(seconds{60}, seconds{60})) == std::nullopt);
+    CHECK(code_of(with(seconds{3600}, seconds{3600})) == std::nullopt);
+    expect_fault(with(seconds{61}, seconds{60}), bad, "job.interval_seconds");
+    expect_fault(with(kMaxJobInterval, kMinJobMaxWait), bad, "job.interval_seconds");
+    // A default block (both zero) is out of bounds, the interval first.
+    auto zero = job_start();
+    zero.job->interval = {};
+    zero.job->max_wait = {};
+    expect_fault(zero, Code::BoundOutOfRange, "job.interval_seconds");
+}
+
+TEST_CASE("job: each condition set holds its own count and only sound conditions",
+          "[outbound_definition]") {
+    const auto bad = Code::ConditionFault;
+    for (const auto& s : kJobSets) {
+        const auto where = std::string{"job."} + s.name;
+        INFO(s.name);
+        for (std::size_t n = 0; n <= kMaxConditionsPerRule + 1; ++n) {
+            auto d = job_start();
+            (*d.job).*s.set = std::vector(n, state_is("x"));
+            INFO("conditions " << n);
+            if (n < s.least || n > kMaxConditionsPerRule)
+                expect_fault(d, bad, where);
+            else
+                CHECK(code_of(d) == std::nullopt);
+        }
+        // A wrong condition is named by its place in the set.
+        auto wrong = state_is("x");
+        wrong.values.clear();
+        auto d = job_start();
+        (*d.job).*s.set = {state_is("x"), wrong};
+        expect_fault(d, bad, where + "[1]");
+        // A count condition is as good as a pointer one.
+        (*d.job).*s.set = {count_of_failed(ConditionOp::Greater, {num(0)})};
+        CHECK(code_of(d) == std::nullopt);
+        // A condition with neither a pointer nor a count, or with both.
+        Condition neither = state_is("x");
+        neither.pointer.reset();
+        (*d.job).*s.set = {neither};
+        expect_fault(d, bad, where + "[0]");
+        Condition both = state_is("x");
+        both.count = ElementMatch{ptr("/items"), ptr("/state"), "x"s};
+        (*d.job).*s.set = {both};
+        expect_fault(d, bad, where + "[0]");
+    }
+    // The first fault in the fixed order: succeeded, failed, running, partial.
+    auto d = job_start();
+    d.job->partial = std::vector(5, state_is("x"));
+    d.job->failed.clear();
+    expect_fault(d, bad, "job.failed");
+}
+
+TEST_CASE("job: a definition with a job has a job_started rule", "[outbound_definition]") {
+    auto none = job_start();
+    none.rules = {rule(200, 299, RuleOutcome::Delivered)};
+    expect_fault(none, Code::JobFault, "rules");
+    none.rules.clear();
+    expect_fault(none, Code::JobFault, "rules");
+    // A rule of another outcome on the answer, or a refusal, does not stand in for it.
+    none.rules = {rule(400, 400, RuleOutcome::Rejected, true),
+                  rule(500, 599, RuleOutcome::Ambiguous)};
+    expect_fault(none, Code::JobFault, "rules");
+    // One is enough, wherever it stands.
+    auto late = job_start();
+    late.rules = {rule(400, 400, RuleOutcome::Rejected, true), job_started_rule(201, 201)};
+    CHECK(code_of(late) == std::nullopt);
+}
+
+TEST_CASE("job: job_started stands only on 200 to 202 of a mutation with a job",
+          "[outbound_definition]") {
+    const auto bad = Code::RuleOutcomeNotAllowed;
+    struct Range {
+        std::uint16_t lo, hi;
+        bool ok;
+    };
+    for (const auto& r : {Range{200, 200, true}, Range{201, 201, true}, Range{202, 202, true},
+                          Range{200, 202, true}, Range{199, 202, false}, Range{200, 203, false},
+                          Range{203, 203, false}, Range{204, 204, false}, Range{100, 100, false},
+                          Range{300, 302, false}, Range{400, 400, false}, Range{500, 500, false},
+                          Range{200, 299, false}}) {
+        auto d = job_start();
+        d.rules = {job_started_rule(r.lo, r.hi)};
+        INFO(r.lo << "-" << r.hi);
+        if (r.ok)
+            CHECK(code_of(d) == std::nullopt);
+        else
+            expect_fault(d, bad, "rules[0]");
+    }
+    // Conditions on it are as for any rule.
+    auto when = job_start();
+    when.rules = {OutcomeRule{
+        202, 202, std::nullopt, std::nullopt, RuleOutcome::JobStarted, {state_is("queued")}}};
+    CHECK(code_of(when) == std::nullopt);
+    when.rules[0].when = std::vector(5, state_is("queued"));
+    expect_fault(when, Code::ConditionFault, "rules[0].when");
+
+    // Without a job block, on a plain mutation and on a read.
+    auto no_job = job_start();
+    no_job.job.reset();
+    expect_fault(no_job, bad, "rules[0]");
+    auto plain = mutation_d();
+    plain.rules = {job_started_rule()};
+    expect_fault(plain, bad, "rules[0]");
+    auto read = read_plain();
+    read.rules = {job_started_rule()};
+    expect_fault(read, bad, "rules[0]");
+    auto poll = job_poll();
+    poll.rules = {job_started_rule()};
+    expect_fault(poll, bad, "rules[0]");
+    // An outcome past the last one is still refused.
+    auto past = job_start();
+    past.rules = {OutcomeRule{202, 202, std::nullopt, std::nullopt, RuleOutcome::kCount}};
+    expect_fault(past, bad, "rules[0]");
+}
+
+namespace {
+
+/// A job start whose rules are `extra` and the job_started rule on 202, in both orders.
+std::vector<RequestDefinition> job_starts_with(const OutcomeRule& extra) {
+    auto first = job_start();
+    first.rules = {extra, job_started_rule()};
+    auto last = job_start();
+    last.rules = {job_started_rule(), extra};
+    return {first, last};
+}
+
+/// `r` with one condition and no pointer or literal of its own.
+OutcomeRule with_when(OutcomeRule r, Condition c) {
+    r.when = {std::move(c)};
+    return r;
+}
+
+/// A rule of `outcome` on `lo` to `hi` that holds these conditions and nothing else.
+OutcomeRule when_rule(RuleOutcome outcome, std::uint16_t lo, std::uint16_t hi,
+                      std::vector<Condition> when) {
+    return OutcomeRule{lo, hi, std::nullopt, std::nullopt, outcome, std::move(when)};
+}
+
+} // namespace
+
+TEST_CASE("job: a delivered rule that meets the job start and a rejected rule on 2xx pin a value",
+          "[outbound_definition]") {
+    const auto bad = Code::RuleOutcomeNotAllowed;
+    const OutcomeRule delivered{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered};
+    const OutcomeRule rejected{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Rejected};
+    // Rules that name no value: no condition, a bare pointer, a null literal, `ne`, an ordered
+    // comparison, `eq` null and a count.
+    const auto refused_delivered = {
+        delivered,
+        OutcomeRule{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{200, 299, ptr("/status"), kNull, RuleOutcome::Delivered},
+        with_when(delivered, on("/state", ConditionOp::NotEqual, {std::string{"failed"}})),
+        with_when(delivered, on("/n", ConditionOp::Greater, {num(0)})),
+        with_when(delivered, on("/n", ConditionOp::LessOrEqual, {num(9)})),
+        with_when(delivered, on("/state", ConditionOp::Equal, {kNull})),
+        with_when(delivered, count_of_failed(ConditionOp::Equal, {num(0)})),
+        with_when(delivered, count_of_failed(ConditionOp::Greater, {num(0)}))};
+    std::size_t n = 0;
+    for (const auto& rule_under_test : refused_delivered) {
+        INFO("delivered form " << n++);
+        const auto defs = job_starts_with(rule_under_test);
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // A delivered rule that only meets 202 is the same, and so is one that meets 201 to 202.
+    for (const auto& range : {std::pair{202, 202}, std::pair{201, 202}, std::pair{202, 299}}) {
+        INFO(range.first << "-" << range.second);
+        const auto defs = job_starts_with(OutcomeRule{
+            static_cast<std::uint16_t>(range.first), static_cast<std::uint16_t>(range.second),
+            std::nullopt, std::nullopt, RuleOutcome::Delivered});
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // A job_started rule anywhere in the list counts, and the fault names the delivered rule.
+    auto two_starts = job_start();
+    two_starts.rules = {job_started_rule(201, 201), delivered, job_started_rule(202, 202)};
+    expect_fault(two_starts, bad, "rules[1]");
+
+    // Delivered rules that pin a value the vendor sent are allowed, in both orders.
+    const auto allowed_delivered = {
+        OutcomeRule{200, 299, ptr("/status"), RuleLiteral{"done"s}, RuleOutcome::Delivered},
+        OutcomeRule{200, 299, ptr("/flag"), RuleLiteral{true}, RuleOutcome::Delivered},
+        with_when(delivered, state_is("done")),
+        with_when(delivered, on("/state", ConditionOp::InSet, {"done"s, "ok"s})),
+        // One pinning condition among ones that do not pin is enough.
+        when_rule(RuleOutcome::Delivered, 200, 299,
+                  {on("/n", ConditionOp::Greater, {num(0)}), state_is("done")}),
+        // A delivered rule on 202 with `state eq "done"`.
+        when_rule(RuleOutcome::Delivered, 202, 202, {state_is("done")}),
+        // A delivered rule that meets no job_started status needs nothing.
+        OutcomeRule{200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{200, 201, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{203, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    n = 0;
+    for (const auto& rule_under_test : allowed_delivered) {
+        INFO("allowed delivered form " << n++);
+        for (const auto& d : job_starts_with(rule_under_test))
+            CHECK(code_of(d) == std::nullopt);
+    }
+    // A delivered rule is judged against the job_started ranges of the definition: one on 201
+    // alone leaves 200 free, and a delivered rule that reaches 201 is refused.
+    auto narrow = job_start();
+    narrow.rules = {job_started_rule(201, 201),
+                    OutcomeRule{200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    CHECK(code_of(narrow) == std::nullopt);
+    narrow.rules[1].status_hi = 201;
+    expect_fault(narrow, bad, "rules[1]");
+
+    // A rejected rule that meets 200 to 299 pins a value too, whatever the job_started range.
+    const auto refused_rejected = {
+        rejected,
+        OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected},
+        OutcomeRule{200, 299, ptr("/status"), kNull, RuleOutcome::Rejected},
+        OutcomeRule{250, 250, ptr("/status"), std::nullopt, RuleOutcome::Rejected},
+        with_when(rejected, on("/state", ConditionOp::NotEqual, {std::string{"ok"}})),
+        with_when(rejected, on("/n", ConditionOp::Less, {num(3)})),
+        with_when(rejected, on("/state", ConditionOp::Equal, {kNull})),
+        with_when(rejected, count_of_failed(ConditionOp::Greater, {num(0)}))};
+    n = 0;
+    for (const auto& rule_under_test : refused_rejected) {
+        INFO("rejected form " << n++);
+        const auto defs = job_starts_with(rule_under_test);
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // It is the rejected rule's own range that matters: job_started on 202 alone does not excuse a
+    // pointer-only rejection on 200.
+    auto only_202 = job_start();
+    only_202.rules = {job_started_rule(202, 202),
+                      OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected}};
+    expect_fault(only_202, bad, "rules[1]");
+
+    const auto allowed_rejected = {
+        OutcomeRule{200, 299, ptr("/status"), RuleLiteral{"error"s}, RuleOutcome::Rejected},
+        with_when(rejected, on("/status", ConditionOp::Equal, {std::string{"refused"}})),
+        with_when(rejected, on("/code", ConditionOp::InSet, {num(4), num(5)})),
+        // A status outside 200 to 299 needs nothing, 422 among them.
+        OutcomeRule{422, 422, std::nullopt, std::nullopt, RuleOutcome::Rejected},
+        OutcomeRule{400, 400, std::nullopt, std::nullopt, RuleOutcome::Rejected}};
+    n = 0;
+    for (const auto& rule_under_test : allowed_rejected) {
+        INFO("allowed rejected form " << n++);
+        for (const auto& d : job_starts_with(rule_under_test))
+            CHECK(code_of(d) == std::nullopt);
+    }
+
+    // The same rules in a definition with no job are accepted: a delivered rule of 200 to 299
+    // needs nothing, and a rejected rule on 2xx needs a pointer.
+    auto plain = mutation_d();
+    plain.rules = {delivered,
+                   OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected}};
+    CHECK(code_of(plain) == std::nullopt);
+    plain.rules = {with_when(delivered, on("/state", ConditionOp::NotEqual, {std::string{"x"}})),
+                   with_when(rejected, state_is("failed"))};
+    CHECK(code_of(plain) == std::nullopt);
+    auto no_pointer = mutation_d();
+    no_pointer.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Rejected}};
+    expect_fault(no_pointer, Code::RejectedOn2xxNeedsPointer, "rules[0]");
+    // A poll is a read with no job of its own: its delivered rule reads the poll's answer.
+    CHECK(code_of(job_poll()) == std::nullopt);
+}
+
+TEST_CASE("job: a job reference stands once, as a whole path segment or query value of a GET read",
+          "[outbound_definition]") {
+    const auto bad = Code::JobRefFault;
+    // The two places it may stand, beside constants.
+    CHECK(code_of(job_poll()) == std::nullopt);
+    auto first = job_poll();
+    first.path_segments = {JobRef{}, Constant{"status"}};
+    CHECK(code_of(first) == std::nullopt);
+    auto query = job_poll();
+    query.path_segments = {Constant{"exports"}};
+    query.query = {QueryParam{"limit", Constant{"1"}}, QueryParam{"job", JobRef{}}};
+    CHECK(code_of(query) == std::nullopt);
+    // A read with none is an ordinary read.
+    CHECK(code_of(read_plain()) == std::nullopt);
+
+    // Twice: two segments, a segment and a value, two values.
+    auto two_segments = job_poll();
+    two_segments.path_segments.push_back(JobRef{});
+    expect_fault(two_segments, bad, "path_segments[2]");
+    auto both = job_poll();
+    both.query = {QueryParam{"job", JobRef{}}};
+    expect_fault(both, bad, "query[0].value");
+    auto two_values = query;
+    two_values.query.push_back(QueryParam{"again", JobRef{}});
+    expect_fault(two_values, bad, "query[2].value");
+
+    // Never a header part, even beside a good one.
+    auto header = job_poll();
+    header.headers = {HeaderTemplate{"X-Job", {Constant{"job-"}, JobRef{}}}};
+    expect_fault(header, bad, "headers[0].value[1]");
+
+    // Never in a mutation, in a path, a query or a header.
+    auto in_path = job_start();
+    in_path.path_segments = {Constant{"records"}, JobRef{}};
+    expect_fault(in_path, bad, "path_segments[1]");
+    auto in_query = job_start();
+    in_query.query = {QueryParam{"job", JobRef{}}};
+    expect_fault(in_query, bad, "query[0].value");
+    auto in_header = job_start();
+    in_header.headers = {HeaderTemplate{"X-Job", {JobRef{}}}};
+    expect_fault(in_header, bad, "headers[0].value[0]");
+
+    // Never a body leaf, whatever the value beside the key.
+    for (const char* leaf : {R"({"x":{"$job_ref":true}})", R"({"x":{"$job_ref":false}})",
+                             R"({"x":{"$job_ref":"a"}})", R"({"$job_ref":true})"}) {
+        auto body = job_start();
+        body.body_template = json::parse(leaf);
+        INFO(leaf);
+        expect_fault(body, bad, "body_template");
+    }
+
+    // A read with a variable, a probe read, and a read that is not a GET.
+    auto with_var = job_poll();
+    with_var.variables = {string_var("x")};
+    with_var.headers = {HeaderTemplate{"X-A", {VariableRef{"x"}}}};
+    expect_fault(with_var, bad, "path_segments[1]");
+    auto probe = probe_read();
+    probe.path_segments.push_back(JobRef{});
+    expect_fault(probe, bad, "path_segments[1]");
+    auto head = job_poll();
+    head.method = HttpMethod::Head;
+    expect_fault(head, bad, "path_segments[1]");
+    auto head_plain = read_plain();
+    head_plain.method = HttpMethod::Head;
+    CHECK(code_of(head_plain) == std::nullopt);
+}
+
+TEST_CASE("job: is_job_poll is true for a path segment or a query value that holds the reference",
+          "[outbound_definition]") {
+    CHECK(is_job_poll(job_poll()));
+    auto query = job_poll();
+    query.path_segments = {Constant{"exports"}};
+    query.query = {QueryParam{"job", JobRef{}}};
+    CHECK(is_job_poll(query));
+    CHECK_FALSE(is_job_poll(read_plain()));
+    CHECK_FALSE(is_job_poll(probe_read()));
+    CHECK_FALSE(is_job_poll(mutation_d()));
+    CHECK_FALSE(is_job_poll(job_start()));
+    CHECK_FALSE(is_job_poll(RequestDefinition{}));
+    // It says nothing about validity: a header part alone is not a poll, and a poll that holds
+    // the reference twice still is one.
+    auto header = read_plain();
+    header.headers = {HeaderTemplate{"X-Job", {JobRef{}}}};
+    CHECK_FALSE(is_job_poll(header));
+    auto twice = job_poll();
+    twice.path_segments.push_back(JobRef{});
+    CHECK(is_job_poll(twice));
+    CHECK(code_of(twice) == Code::JobRefFault);
+}
+
+TEST_CASE("job: validate_definitions needs the poll to be a member that holds the reference",
+          "[outbound_definition]") {
+    const auto start = job_start();
+    const auto poll = job_poll();
+
+    auto f = validate_definitions(std::vector{start});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::JobFault);
+    CHECK(f->where == "job.poll");
+    CHECK(f->definition_id == "start_export");
+    CHECK(f->index == std::optional<std::size_t>{0});
+
+    // A member of that id with no reference, a probe read, and the start itself.
+    auto plain = read_plain();
+    plain.id = "poll_export";
+    f = validate_definitions(std::vector{start, plain});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::JobFault);
+    CHECK(f->index == std::optional<std::size_t>{0});
+    auto to_probe = start;
+    to_probe.job->poll = "find_record";
+    f = validate_definitions(std::vector{to_probe, probe_read()});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::JobFault);
+    auto to_self = start;
+    to_self.job->poll = to_self.id;
+    f = validate_definitions(std::vector{to_self});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::JobFault);
+    CHECK(f->where == "job.poll");
+
+    // Two starts may share a poll; the one that names nothing is the fault.
+    auto second = start;
+    second.id = "start_export_two";
+    CHECK_FALSE(validate_definitions(std::vector{start, second, poll}).has_value());
+    second.job->poll = "missing";
+    f = validate_definitions(std::vector{start, second, poll});
+    REQUIRE(f.has_value());
+    CHECK(f->definition_id == "start_export_two");
+    CHECK(f->index == std::optional<std::size_t>{1});
+
+    // A poll nobody names is allowed, and a job beside a class C member and its probe is too.
+    CHECK_FALSE(validate_definitions(std::vector{poll}).has_value());
+    CHECK_FALSE(
+        validate_definitions(std::vector{mutation_c(), probe_read(), start, poll}).has_value());
+    // A member invalid on its own, and a repeated id, are reported before the set rule.
+    auto twice = poll;
+    twice.path_segments.push_back(JobRef{});
+    f = validate_definitions(std::vector{start, twice});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::JobRefFault);
+    CHECK(f->index == std::optional<std::size_t>{1});
+    f = validate_definitions(std::vector{start, poll, poll});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::DuplicateId);
+}
+
+TEST_CASE("job: the lists the poll's rules and the four sets read stay within ten",
+          "[outbound_definition]") {
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    const auto set_lists = [](const RequestDefinition& d) {
+        std::size_t n = 0;
+        for (const auto& s : kJobSets) {
+            for (const auto& c : (*d.job).*s.set)
+                n += c.count.has_value() ? 1 : 0;
+        }
+        return n;
+    };
+    for (std::size_t in_sets = 0; in_sets <= 10; ++in_sets) {
+        const auto start = start_reading(in_sets);
+        REQUIRE(set_lists(start) == in_sets);
+        for (std::size_t in_poll :
+             {std::size_t{0}, std::size_t{1}, std::size_t{4}, std::size_t{10}}) {
+            const auto poll = poll_reading(in_poll);
+            INFO("sets " << in_sets << " poll " << in_poll);
+            REQUIRE(code_of(poll) == std::nullopt);
+            const auto f = validate_definitions(std::vector{start, poll});
+            if (in_sets + in_poll <= kMaxConditionListsPerDefinition) {
+                CHECK_FALSE(f.has_value());
+            } else {
+                REQUIRE(f.has_value());
+                CHECK(f->code == Code::ConditionFault);
+                CHECK(f->where == "job");
+                CHECK(f->definition_id == "start_export");
+                CHECK(f->index == std::optional<std::size_t>{0});
+            }
+        }
+    }
+    // A condition on a pointer reads no list, so any number of them stand.
+    auto pointers = job_start();
+    for (const auto& s : kJobSets)
+        (*pointers.job).*s.set = std::vector(4, state_is("x"));
+    auto busy_poll = poll_reading(10);
+    CHECK_FALSE(validate_definitions(std::vector{pointers, busy_poll}).has_value());
+}
+
+TEST_CASE("job: the fault codes have their own stable names", "[outbound_definition]") {
+    CHECK(definition_fault_name(Code::JobFault) == "job_fault");
+    CHECK(definition_fault_name(Code::JobRefFault) == "job_ref_fault");
+    CHECK(Code::JobRefFault < Code::Unimplemented);
+    CHECK(Code::JobFault < Code::JobRefFault);
+    CHECK(Code::ConditionFault < Code::JobFault);
 }

@@ -11,6 +11,7 @@
 #include "outbound_registry.hpp"
 
 #include "outbound_header_names.hpp"
+#include "outbound_request.hpp" // kMaxExternalRefBytes
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -57,9 +58,12 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 6 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 8 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 6);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 8);
+    STATIC_REQUIRE(kMinOutboundRegistryVersion == 6);
+    STATIC_REQUIRE(kConditionsRegistryVersion == 7);
+    STATIC_REQUIRE(kJobsRegistryVersion == 8);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 5);
@@ -69,8 +73,9 @@ TEST_CASE("registry: the version is 6 and every enum is closed at its pinned siz
     STATIC_REQUIRE(count_of<KeyCarrier>() == 2);
     STATIC_REQUIRE(count_of<DedupScope>() == 3);
     STATIC_REQUIRE(count_of<SameKeyDifferentPayload>() == 3);
-    STATIC_REQUIRE(count_of<RuleOutcome>() == 6);
-    STATIC_REQUIRE(count_of<ExtractionSource>() == 2);
+    STATIC_REQUIRE(count_of<RuleOutcome>() == 7);
+    STATIC_REQUIRE(count_of<ExtractionSource>() == 3);
+    STATIC_REQUIRE(count_of<ConditionOp>() == 7);
     STATIC_REQUIRE(count_of<ThrottleSource>() == 1);
     STATIC_REQUIRE(count_of<ResetForm>() == 3);
     STATIC_REQUIRE(count_of<ThrottleScope>() == 2);
@@ -91,9 +96,10 @@ TEST_CASE("registry: every enumerator has one stable snake_case name", "[outboun
     check_names<KeyCarrier>({"header", "body_pointer"});
     check_names<DedupScope>({"credential", "account", "endpoint"});
     check_names<SameKeyDifferentPayload>({"refused", "returns_original", "undocumented"});
-    check_names<RuleOutcome>(
-        {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"});
-    check_names<ExtractionSource>({"json_pointer", "response_header"});
+    check_names<RuleOutcome>({"delivered", "rejected", "auth_failed", "throttled", "ambiguous",
+                              "effect_assumed", "job_started"});
+    check_names<ExtractionSource>({"json_pointer", "response_header", "first_element"});
+    check_names<ConditionOp>({"eq", "ne", "lt", "le", "gt", "ge", "in"});
     check_names<ThrottleSource>({"retry_after"});
     check_names<ResetForm>({"epoch_seconds", "delta_seconds", "http_date"});
     check_names<ThrottleScope>({"group", "definition"});
@@ -235,4 +241,75 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMinProbeSettleDelay == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxProbeSettleDelay == std::chrono::seconds{3600});
     STATIC_REQUIRE(kMinProbeSettleDelay < kMaxProbeSettleDelay);
+    // Registry version 7 includes the condition bounds.
+    STATIC_REQUIRE(kMaxConditionsPerRule == 4);
+    STATIC_REQUIRE(kMaxConditionSetLiterals == 32);
+    STATIC_REQUIRE(kMaxConditionListElements == 1'000);
+    STATIC_REQUIRE(kMaxConditionVisits == 10'000);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition * kMaxConditionListElements ==
+                   kMaxConditionVisits);
+}
+
+TEST_CASE("registry: the job bounds are the pinned numbers", "[outbound_registry]") {
+    // Registry version 8 includes the job bounds.
+    STATIC_REQUIRE(kMinJobInterval == std::chrono::seconds{10});
+    STATIC_REQUIRE(kMaxJobInterval == std::chrono::seconds{3600});
+    STATIC_REQUIRE(kMinJobMaxWait == std::chrono::seconds{60});
+    STATIC_REQUIRE(kMaxJobMaxWait == std::chrono::seconds{7LL * 24 * 3600});
+    STATIC_REQUIRE(kMinJobInterval < kMaxJobInterval);
+    STATIC_REQUIRE(kMinJobMaxWait < kMaxJobMaxWait);
+    // The longest interval is longer than the shortest total wait: the validator relates the two.
+    STATIC_REQUIRE(kMaxJobInterval > kMinJobMaxWait);
+    STATIC_REQUIRE(kMaxJobReferenceBytes == 256);
+    // The server keeps no job reference; the cap equals the one on an external reference, so a
+    // reference a pack reads is never longer than one an operator may record.
+    STATIC_REQUIRE(kMaxJobReferenceBytes == kMaxExternalRefBytes);
+}
+
+TEST_CASE("registry: is_job_reference accepts a plain reference and refuses every other byte",
+          "[outbound_registry]") {
+    for (const std::string_view ok :
+         {"a", "J-1", "job_0001", "3f2a9c10-77aa-4b1e-9c00-5e5e5e5e5e5e", "A.b", ".a", "a.",
+          "a.b.c", ".a.", "~", "!", "x:y", "a+b=c"}) {
+        INFO(ok);
+        CHECK(is_job_reference(ok));
+    }
+    // Empty, the two names that are a dot segment on their own, and any value with two dots in a
+    // row, wherever they stand: every reference accepted encodes in a path segment and a query
+    // value.
+    for (const std::string_view bad :
+         {"", ".", "..", "..a", "a..", "a..b", "...", "....", "a...b", "..a..", "a/..", "../a"}) {
+        INFO(bad);
+        CHECK_FALSE(is_job_reference(bad));
+    }
+    // Every byte that is not visible ASCII, and each of the five that are refused by name. A single
+    // such byte anywhere (first, middle, last) refuses the reference.
+    for (int b = 0; b < 256; ++b) {
+        const char c = static_cast<char>(b);
+        const bool allowed =
+            b >= 0x21 && b <= 0x7E && c != '/' && c != '\\' && c != '%' && c != '?' && c != '#';
+        INFO("byte " << b);
+        const std::string alone(1, c);
+        CHECK(is_job_reference(alone) == (allowed && c != '.')); // "." alone is a dot segment
+        CHECK(is_job_reference("a" + alone + "b") == allowed);
+        CHECK(is_job_reference(alone + "b") == allowed);
+        CHECK(is_job_reference("a" + alone) == allowed);
+    }
+    for (const std::string_view bad : {"a b", " a", "a ", "a/b", "a\\b", "a%2Fb", "a?b=1", "a#f",
+                                       "a\tb", "a\nb", "a\x7f", "caf\xc3\xa9"}) {
+        INFO(bad);
+        CHECK_FALSE(is_job_reference(bad));
+    }
+}
+
+TEST_CASE("registry: is_job_reference holds the length bound on both sides",
+          "[outbound_registry]") {
+    CHECK(is_job_reference(std::string(kMaxJobReferenceBytes - 1, 'a')));
+    CHECK(is_job_reference(std::string(kMaxJobReferenceBytes, 'a')));
+    CHECK_FALSE(is_job_reference(std::string(kMaxJobReferenceBytes + 1, 'a')));
+    CHECK_FALSE(is_job_reference(std::string(kMaxJobReferenceBytes, 'a') + "/"));
+    STATIC_REQUIRE(is_job_reference("job-1"));
+    STATIC_REQUIRE_FALSE(is_job_reference("job/1"));
+    STATIC_REQUIRE_FALSE(is_job_reference("job..1"));
 }

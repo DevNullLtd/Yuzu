@@ -3,8 +3,8 @@
 Status: **PR 1 + PR 2 + PR 3 of 3 shipped (v0.13+), plus the at-rest
 encryption follow-up SHIPPED (2026-07-16)** — self-service
 enrollment, login challenge, recovery codes (PR 1); step-up on 11
-high-risk REST + Settings surfaces (PR 2; since extended to 63 mutating
-routes, 60 enforced at one chokepoint and three by their own JIT-elevation gate, see "Step-up chokepoint" below); OIDC `amr` short-circuit plus
+high-risk REST + Settings surfaces (PR 2; since extended to 64 mutating
+routes, 61 enforced at one chokepoint and three by their own JIT-elevation gate, see "Step-up chokepoint" below); OIDC `amr` short-circuit plus
 enforcement modes (`admin-only` / `required`) with login-time enrollment
 bootstrap (PR 3). The MFA ladder is complete. `mfa_totp_secret` at-rest
 encryption landed as part of the `AuthDB`/`ScimStore` ADR-0006 Postgres
@@ -72,7 +72,7 @@ cutover changed.**
 | Schema migration v2 (SQLite era) | `server/core/src/auth_db.cpp` (`kMigrations`) | `users.mfa_*`, `sessions.mfa_verified_at`, `mfa_recovery_codes`, `auth_kv` — `sessions`/`auth_kv` were **dropped** (not carried) into the single Postgres `auth` migration; see "Schema" below |
 | MFA accessors on `AuthDB` | `server/core/{src,include}/yuzu/server/auth_db.{cpp,hpp}` | `mfa_init_enrollment` / `mfa_verify_enrollment` / `mfa_verify_login_code` / `mfa_consume_recovery_code` / `mfa_regenerate_recovery_codes` / `mfa_disable` / `mfa_status` still exist on the Postgres-backed `AuthDB`; **`mfa_mark_session_stepup` was removed** in the Postgres cutover along with `AuthDB`'s session surface (step-up state is `Session::mfa_verified_at`, now a durable `mfa_verified_ms` column on the `SessionStore` row for Postgres deployments — HA WS-1/1a) |
 | AuthManager glue | `server/core/{src,include}/yuzu/server/auth.{cpp,hpp}` | `verify_password`, `create_local_session(user, role, mfa_verified)`, `mark_session_mfa_verified`, `auth_db_ptr()` |
-| `Session::mfa_verified_at` | `server/core/include/yuzu/server/auth.hpp` | `system_clock::time_point` (wall-clock since HA WS-1/1a, ADR-2002 §4 — see invariant #5); default-constructed = not verified |
+| `Session::mfa_verified_at` | `server/core/include/yuzu/server/auth_types.hpp` | `system_clock::time_point` (wall-clock since HA WS-1/1a, ADR-2002 §4 — see invariant #5); default-constructed = not verified |
 | Login flow | `server/core/src/auth_routes.{cpp,hpp}` | `POST /login` returns 202 + pending token on MFA-enrolled users; new `POST /login/mfa` route; `MfaPending` map with TTL reaper |
 | Login page | `server/core/src/login_ui.cpp` | Hidden MFA form revealed on 202 response |
 | Settings panel | `server/core/src/settings_routes.{cpp,hpp}`, `settings_ui.cpp` | `render_mfa_fragment` + four `/api/settings/mfa/*` POST routes; new "Multi-Factor Authentication" section |
@@ -373,7 +373,7 @@ destructive as updating one), keeping the count at eleven.
 The eleven-site count above describes PR 2. The gated set has since grown
 (engine-principal, RBAC assignment and enforcement toggle, password reset,
 unlock, Guardian guard update / delete, Guardian Baseline create / update / deploy / delete, MFA recovery-code regeneration and
-MFA disable, and others) to 63 mutating routes, 60 enforced by one
+MFA disable, and others) to 64 mutating routes, 61 enforced by one
 chokepoint and three, the JIT-elevation routes, by their own stricter
 handler gate. Other mutating routes (73 REST rows are still
 `kPendingRuling`) and all MCP tools are not MFA-step-up gated in this
@@ -781,7 +781,7 @@ regress:
    reads the MFA store). The order is: after the pre-routing
    gates, a null auth store answers `503` for every caller class first, then an engine is `403` with no
    store read, ahead of the window-disabled hatch, which in turn precedes the
-   SAML denial and the store read (so a window of 0 or less lets SAML through the 58 `kRequired` rows). A `kFactorCredential` row takes a different order: after the engine denial its window becomes the approver window, so the hatch is unreachable for it, and any non-local session is refused `403` before the store read;
+   SAML denial and the store read (so a window of 0 or less lets SAML through the 59 `kRequired` rows). A `kFactorCredential` row takes a different order: after the engine denial its window becomes the approver window, so the hatch is unreachable for it, and any non-local session is refused `403` before the store read;
    (g) a gated request authorised by a principal other than the one the check passed:
    the request credential pin removed or bypassed. One credential per request
    (`request_credential_pin.hpp`, `docs/auth-architecture.md` "One credential per

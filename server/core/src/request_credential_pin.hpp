@@ -25,7 +25,7 @@
 
 #include "stream_attach.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <spdlog/spdlog.h>
 

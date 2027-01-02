@@ -42,7 +42,7 @@
 /// only (`PluginConfigStore::SecretMeta` — no value field), which is the
 /// surface a caller uses to learn "was my secret accepted, and when".
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "auth_routes.hpp" // ListReadGate
 #include "http_route_sink.hpp"

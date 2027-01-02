@@ -175,3 +175,35 @@ TEST_CASE("agent destination policy: IPv4-mapped IPv6 answers are judged by the 
     CHECK(ob::vet_sockaddrs(kLoop, {mapped(169, 254, 169, 254)}).status == ob::DestStatus::refused);
     CHECK(ob::vet_sockaddrs(kStrict, {mapped(10, 0, 0, 1)}).status == ob::DestStatus::ok);
 }
+
+TEST_CASE(
+    "agent destination policy: the added cloud metadata addresses are refused under every policy",
+    "[agent][outbound][destination][security][8277]") {
+#ifdef _WIN32
+    const WinsockForTest winsock;
+#endif
+    // 192.0.0.192 and the three IPv6 forms: refused with and without the loopback opt-in.
+    for (const char* host : {"192.0.0.192", "fd00:ec2::", "fd00:ec2::253", "fd00:ec2::254",
+                             "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff", "fd20:ce::254",
+                             "fd00:c1::a9fe:a9fe", "::ffff:192.0.0.192", "::ffff:0:c000:c0",
+                             "::c000:c0", "64:ff9b::c000:c0", "2002:c000:c0::1"}) {
+        CAPTURE(host);
+        CHECK(ob::vet_destination(host, kStrict).status == ob::DestStatus::refused);
+        CHECK(ob::vet_destination(host, kLoop).status == ob::DestStatus::refused);
+    }
+    // The neighbours on both sides keep their class: accepted, as internal destinations are.
+    for (const char* host :
+         {"192.0.0.191", "192.0.0.193", "fd00:ec1:ffff:ffff:ffff:ffff:ffff:ffff",
+          "fd00:ec3::", "fd20:ce::253", "fd20:ce::255", "fd00:c1::a9fe:a9fd", "fd00:c1::a9fe:a9ff",
+          "::ffff:192.0.0.191", "::ffff:192.0.0.193", "64:ff9b::c000:bf", "2002:c000:c1::1"}) {
+        CAPTURE(host);
+        CHECK(ob::vet_destination(host, kStrict).status == ob::DestStatus::ok);
+    }
+    // A mixed answer is refused as a whole, whichever position the metadata address takes.
+    CHECK(ob::vet_sockaddrs(kLoop, {v4(8, 8, 8, 8), v4(192, 0, 0, 192)}).status ==
+          ob::DestStatus::refused);
+    CHECK(ob::vet_sockaddrs(kLoop, {v4(192, 0, 0, 192), v4(8, 8, 8, 8)}).status ==
+          ob::DestStatus::refused);
+    CHECK(ob::vet_sockaddrs(kLoop, {v4(192, 0, 0, 191), v4(192, 0, 0, 193)}).status ==
+          ob::DestStatus::ok);
+}

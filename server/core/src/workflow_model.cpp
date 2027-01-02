@@ -3,7 +3,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "sha256_hex.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <algorithm>
 #include <string_view>

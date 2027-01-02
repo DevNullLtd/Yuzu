@@ -9,7 +9,7 @@
 // session_sql::bump_generation_in_txn (deactivate_account, LAST)
 #include "session_store_sql_helpers.hpp"
 
-#include <yuzu/server/auth.hpp>    // resolve_role_from_groups: the sign-in's group match rule
+#include <yuzu/server/auth_types.hpp> // resolve_role_from_groups: the sign-in's group match rule
 #include <yuzu/server/auth_db.hpp> // is_valid_username — provision_first_admin's own
                                     // pre-INSERT guard (rbac_admin_predicate.hpp already
                                     // establishes this cross-inclusion is sanctioned for

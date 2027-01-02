@@ -57,7 +57,7 @@
 #include "file_search_job_store.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

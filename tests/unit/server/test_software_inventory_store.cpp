@@ -4561,11 +4561,12 @@ std::string w_sec(const std::string& facet, const std::string& status, const std
     return w_rec({"S", facet, status, base, token, dur, bytes});
 }
 // A `+` record matching v3_entry(name, source, "1.0", loc) slot for slot (slot 14, the attribute
-// field, empty unless given).
+// field, empty unless given; `date` other than the default departs from it).
 std::string w_plus(const std::string& name, const std::string& source,
-                   const std::string& loc = "", const std::string& slot14 = "") {
-    return w_rec({"+", name, "1.0", "Pub", "2026-01-01", "app", "windows", "", "", "x64", "", "",
-                  "", loc, slot14, "pkg-" + name, source});
+                   const std::string& loc = "", const std::string& slot14 = "",
+                   const std::string& date = "2026-01-01") {
+    return w_rec({"+", name, "1.0", "Pub", date, "app", "windows", "", "", "x64", "", "", "", loc,
+                  slot14, "pkg-" + name, source});
 }
 
 } // namespace
@@ -7082,6 +7083,36 @@ TEST_CASE("ingest_inventory_report v3: slot 14 rides the wire as the attribute f
     CHECK(metrics
               .counter("yuzu_inventory_section_ingest_total",
                        {{"facet", kV3Pkgs}, {"outcome", "rejected"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("ingest_inventory_report v3: a date that is not YYYY-MM-DD refuses the section and the "
+          "stored rows stay",
+          "[pg][software_inventory][seam][v3]") {
+    SWINV_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    const auto ingest = [&](const std::string& blob) {
+        agentpb::InventoryReport rep;
+        (*rep.mutable_content_hashes())["installed_software"] = "claimed-and-ignored";
+        (*rep.mutable_plugin_data())["installed_software"] = blob;
+        agentpb::InventoryAck ack;
+        yuzu::server::ingest_inventory_report(store, "agent-date", rep, ack, &metrics);
+        return std::vector<std::string>(ack.need_full().begin(), ack.need_full().end());
+    };
+    const std::string stored = "SELECT name, install_date FROM "
+                               "software_inventory_store.installed_software "
+                               "WHERE agent_id = 'agent-date'";
+    CHECK(ingest(w_hdr() + w_sec(kV3Apps, "full") + w_plus("Alpha", kV3Apps)).empty());
+
+    CHECK(ingest(w_hdr() + w_sec(kV3Apps, "full") +
+                 w_plus("Beta", kV3Apps, "", "", "21/05/2026, 10:04")) ==
+          std::vector<std::string>{"installed_software:installed_apps.list_inventory"});
+    CHECK(sql_rows(pool, stored) == SqlTable{{"Alpha", "2026-01-01"}});
+    CHECK(facet_status(pool, "agent-date", kV3Apps) ==
+          "full/" + section_hash_of({v3_entry("Alpha", kV3Apps)}));
+    CHECK(metrics
+              .counter("yuzu_inventory_section_ingest_total",
+                       {{"facet", kV3Apps}, {"outcome", "rejected"}})
               .value() == 1.0);
 }
 

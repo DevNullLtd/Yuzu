@@ -163,6 +163,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun no_custody_ttl_end_balances/0}},
       {"#10803: the held entry carries its session's id and peer, and the give-up of it uses them",
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
+      {"#11101: frames marked ack1 fill at most half the hold: a further one is returned and owed, and an unmarked report is still accepted",
+       {timeout, 30, fun marked_frames_leave_room_for_agents_with_no_copy/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
       {"#10803 (sec-4, erl-5): the restart index rebuild reads no frame body: it never calls scan/0, and every entry is indexed again",
@@ -1515,8 +1517,8 @@ a_reindexed_frame_extends_the_replay_deadline() ->
         AgedAsk = now_ms() - 59900,
         {ok, _} = yuzu_gw_guardian_store:release_ask(A, AskId, undefined),
         {ok, _} = yuzu_gw_guardian_store:ask(A, AskId, AgedAsk),
-        {sig, _Frames, Absent, ProbeMs} = up_get(gsig),
-        up_set(gsig, {sig, #{A => AgedAsk}, Absent, ProbeMs}),
+        {sig, _Frames, Absent, ProbeMs, _Acks, _AckCount} = up_get(gsig),
+        up_set(gsig, {sig, #{A => AgedAsk}, Absent, ProbeMs, #{}, 0}),
         _ = drain_signals(),
         {_, Ref} = spawn_monitor(
                      fun() ->
@@ -1799,6 +1801,28 @@ refusals_are_lost_not_accepted() ->
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
     ?assertEqual(1, c(forward_returned, bytes_full)).
 
+%% #11101: with the hold half full of frames from agents that keep a copy, a further one is
+%% returned (the agent is owed and asked to send it again), never lost, and a report of an agent
+%% that keeps none is still held.
+marked_frames_leave_room_for_agents_with_no_copy() ->
+    block_workers(),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    trip_open(),
+    Marked = (frame(1))#{output => <<"ack1">>},
+    [ok = yuzu_gw_upstream:forward_guardian_message(agent(I rem 10), Marked)
+     || I <- lists:seq(1, 500)],
+    ok = yuzu_gw_upstream:forward_guardian_message(<<"keeper">>, Marked),
+    fwd(<<"no-copy">>, 1),
+    barrier(),
+    ?assertEqual(501, c(forward_accepted)),
+    ?assertEqual(1, c(forward_returned, queue_full)),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertMatch(#{state := owed}, owed(<<"keeper">>)),
+    ?assertEqual(1, yuzu_gw_guardian_store:agent_count(<<"no-copy">>)),
+    assert_balanced().
+
 %% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
 %% agent of 100 KiB frames takes only its own byte share (1/16 of the budget, never below
 %% 1 MiB); ten agents of small frames are all accepted; every refusal is agent_full and
@@ -2064,7 +2088,7 @@ give_up_follows_the_table() ->
 %% an agent with none at that instant may be inside an owner restart (the registry has dropped
 %% the session, the stream is alive, the agent will not resend), so it is marked all the same,
 %% with the origin's session and peer. A row of an agent that never gets a session is ended by
-%% the signal tick after 120 s (yuzu_gw_guardian_signal_tests). The name is the old one.
+%% the signal tick after 600 s (yuzu_gw_guardian_signal_tests). The name is the old one.
 no_session_no_owed_row() ->
     with_sessions([agent(1)], fun() ->
         ok = yuzu_gw_guardian:give_up(agent(2), ttl),
@@ -2155,8 +2179,8 @@ no_custody_ttl_end_balances() ->
 
 %% Rows 1 and 1a of the plan: a give-up of an entry of the row's own session raises the row; an
 %% entry of ANOTHER session, given up by the upstream process while the registry names a live
-%% session that is not the entry's, leaves the row (it is counted returned all the same: the newer
-%% session's reconnect resent it); the same holds for the refusal at admission of a session the
+%% session that is not the entry's, leaves the row (it is counted returned all the same: the live
+%% session's replay covers it); the same holds for the refusal at admission of a session the
 %% registry does not name (COD-04: it may be one a newer session superseded), while the refusal of the
 %% session the registry names replaces the row of an older session by one of its own
 %% (yuzu_gw_agent_tests). Where the registry names NO session (an owner mid-restart, UP-15) the row is kept
@@ -2987,7 +3011,7 @@ a_wake_after_the_replay_answers_it() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
         FrameAt = fun() ->
-                      {sig, Frames, _Absent, _ProbeMs} = up_get(gsig),
+                      {sig, Frames, _Absent, _ProbeMs, _Acks, _AckCount} = up_get(gsig),
                       maps:get(agent(1), Frames, none)
                   end,
         Asked = FrameAt(),

@@ -33,6 +33,8 @@ namespace {
         return "invalid_response";
     case TokenFaultKind::Credential:
     case TokenFaultKind::Unavailable:
+    case TokenFaultKind::ClientKeyUnavailable:
+    case TokenFaultKind::ClientCertificateExpired:
     case TokenFaultKind::kCount:
         break;
     }
@@ -159,6 +161,18 @@ CredentialTrial::run(Permit permit, std::int64_t revision, std::int64_t next_rev
             ? *cfg_.deadline
             : std::chrono::duration_cast<std::chrono::milliseconds>(kTokenFetchDeadline);
 
+    // The key is read as a send would read it, for the token endpoint this connection names. A
+    // fault ends the test before the call, so nobody is contacted and the interval is not used.
+    const auto identity = load_token_identity(cfg_.client_identities, next->connection.spec);
+    if (!identity) {
+        if (identity.error() == ClientIdentityFault::CertificateExpired) {
+            log_finished(id, connection_error_name(ConnectionError::ClientCertificateExpired));
+            return std::unexpected(ConnectionError::ClientCertificateExpired);
+        }
+        log_finished(id, connection_error_name(ConnectionError::ClientKeyUnavailable));
+        return std::unexpected(ConnectionError::ClientKeyUnavailable);
+    }
+
     // The second check of the server's state, as late as it can be made.
     if (cfg_.stopping && cfg_.stopping())
         return std::unexpected(ConnectionError::StoreUnavailable);
@@ -175,8 +189,10 @@ CredentialTrial::run(Permit permit, std::int64_t revision, std::int64_t next_rev
         it->second.called_at = started;
     }
 
-    const TokenCall call = call_token_endpoint(*cfg_.transport, next->connection.spec.oauth,
-                                               cfg_.url_scheme, policy, next->credential, deadline);
+    const TokenCall call =
+        call_token_endpoint(*cfg_.transport, next->connection.spec.oauth, cfg_.url_scheme, policy,
+                            token_endpoint_tls(next->connection.spec), next->credential, deadline,
+                            *identity);
 
     if (!call.note.has_value()) {
         // The credential cannot be sent under the connection's client authentication: no call was

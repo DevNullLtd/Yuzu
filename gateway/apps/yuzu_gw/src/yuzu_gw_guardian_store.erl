@@ -43,6 +43,9 @@
 %%%   unparseable address, which is not bounded). The order is agent, peer, node; a refusal gives
 %%%   back every earlier reservation, and `delete/1' gives the share back by the key of the entry's
 %%%   own stored peer. Divisor 1 turns it off and takes no peer counter at all.
+%%%   A frame marked `output' = `ack1' (its agent keeps a copy, #11101) is admitted only
+%%%   while the node's and its peer's totals stay within HALF of those bounds (entries and
+%%%   bytes, held frames of both kinds counted); the per agent bounds are not halved.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
@@ -167,11 +170,11 @@
 
 -export([settle/0, settle_marked/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, admit_with/5, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
+         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, rebind/4, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
-         scan/0, scan_index/0, scan_index/1, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         frame/1, scan/0, scan_index/0, scan_index/1, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
@@ -474,6 +477,10 @@ admit_with(AgentId, Frame, Origin, NowMs, Held)
     end.
 
 do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
+    %% A frame whose agent keeps a copy (`ack1', #11101) may fill only half of the node's and the
+    %% peer's bounds: it can be sent again, so its resends never take the room of a report from an
+    %% agent that keeps none. The agent's own bounds are not halved.
+    Share = share_of(Frame),
     Bytes = frame_bytes(Frame),
     AgentKey = {agent, AgentId},
     %% The agent's entry count and byte total move in ONE atomic update, so a
@@ -489,15 +496,27 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
         false ->
             %% The order of the bounds is agent, peer, node: a refusal names the first one the
             %% frame is over and gives back every reservation made before it.
-            case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes) of
+            case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes, Share) of
                 refused ->
                     fault(admit_refused),
                     agent_release(AgentId, Bytes),
                     {error, peer_full};
                 {ok, PeerKey} ->
                     fault(admit_peer),
-                    do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs)
+                    do_admit_node(A, Max div Share, MaxBytes div Share, AgentId, PeerKey, Bytes,
+                                  Frame, Origin, NowMs)
             end
+    end.
+
+%% 2 for a frame marked for acknowledgement (either key shape), else 1.
+share_of(#{output := Output}) -> share_of_marker(Output);
+share_of(#{<<"output">> := Output}) -> share_of_marker(Output);
+share_of(_Frame) -> 1.
+
+share_of_marker(Output) ->
+    case Output =:= yuzu_gw_guardian_constants:ack_marker() of
+        true  -> 2;
+        false -> 1
     end.
 
 do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs) ->
@@ -579,6 +598,14 @@ do_delete(A, Seq) ->
             ok
     end.
 
+%% @doc The frame of the held entry Seq, as it was admitted.
+-spec frame(pos_integer()) -> {ok, term()} | gone.
+frame(Seq) ->
+    try {ok, ets:lookup_element(?TABLE, Seq, 3)}
+    catch
+        error:badarg -> gone
+    end.
+
 %% @doc The session and peer stamped on the entry Seq, without its frame: what a give-up
 %% of it says about where it came from. `gone' when the entry no longer exists.
 -spec origin(pos_integer()) -> {ok, origin()} | gone.
@@ -607,7 +634,7 @@ mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
 %% @doc mark_owed/2 for a give-up that comes from Origin (see origin()). A row of ANOTHER
 %% session than Origin's (both known and different) is not the give-up's to raise, whichever side
 %% makes it: this call leaves the row as it is. From the upstream process the entry belonged to an
-%% older session and the newer one resent it by reconnecting; from the agent's own session (an
+%% older session, and the newer session's row is what asks for the agent's copy; from the agent's own session (an
 %% admission refusal) the session may be one a newer session has superseded and that still
 %% streams, so it is not necessarily the live one (COD-04). The marker, yuzu_gw_guardian, reads
 %% the registry for both and may then replace the row or keep it, replace_row/4 and adopt_row/3. A
@@ -684,10 +711,9 @@ replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(H
 %% report is another session's, COD-R3-01). The row's hold
 %% is no longer acknowledged (an `owed' or `asked' row's `hold_acked' goes back to false): the
 %% acknowledgement was the old session's, so the session that takes the row is sent a hold on entry
-%% (yuzu_gw_guardian_signal:hold_on_entry/2). Without it the
-%% returning owner's stale-session clause would delete a live session's row that an older session's
-%% late give-up had renamed, or an older session's row that the live session's give-up had left,
-%% with nothing owed.
+%% (yuzu_gw_guardian_signal:hold_on_entry/2). Naming no
+%% session, the row is nobody's stale one: whichever session comes back holds it on entry, where a
+%% row still naming a session would first be taken over (rebind/4).
 -spec adopt_row(owed_row(), integer(), binary()) ->
     {ok, raised | returned, owed_row()} | no_custody | stale.
 adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
@@ -704,6 +730,42 @@ adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
             catch
                 error:badarg -> stale
             end
+    end.
+
+%% @doc Give the row as it was read to the session Session (at Peer), which now holds the agent
+%% (#11101): an agent with no acknowledgement since it started resends nothing by itself after a
+%% reconnect, so a row that still owes a replay (`owed' or `asked') is kept, is the new session's,
+%% and is asked again. Its hold id and acknowledgement were the old session's and are cleared (a late
+%% `held' from that session matches no row; the new session is sent a hold of its own), and a round that was out goes back to `owed': AskFloor `true' when its replay
+%% may have been written, so it is not asked again before the agent's replay floor has passed since
+%% that ask, `false' when it was not. A `settled' or `no_custody' row owes nothing (a `no_custody'
+%% proof is the old session's build) and is `deleted'. `stale' when the row changed or went since
+%% the read.
+-spec rebind(owed_row(), term(), term(), boolean()) -> {ok, owed_row()} | deleted | stale.
+rebind(#{state := State} = Row, Session, Peer, AskFloor) when State =:= owed; State =:= asked ->
+    Back = case Row of
+               #{state := asked, ask_ms := AskMs, not_before_ms := Was} ->
+                   NotBefore = case AskFloor of
+                                   true  -> max(Was, AskMs + yuzu_gw_guardian_constants:replay_floor_ms());
+                                   false -> Was
+                               end,
+                   Row#{state := owed, ask_id := undefined, ask_ms := undefined,
+                        ask_gen := undefined, not_before_ms := NotBefore};
+               _Owed ->
+                   Row
+           end,
+    New = Back#{session := Session, peer := Peer, hold_id := yuzu_gw_guardian_signal:new_id(),
+                hold_acked := false},
+    try cas_owed(map_row(Row), map_row(New)) of
+        true  -> {ok, New};
+        false -> stale
+    catch
+        error:badarg -> stale
+    end;
+rebind(Row, _Session, _Peer, _AskFloor) ->
+    case delete_owed(Row) of
+        true  -> deleted;
+        false -> stale
     end.
 
 %% A new row, `owed' and ready now, for the session and peer of Origin; a hold sent now by its
@@ -771,7 +833,7 @@ backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
 
 %% @doc The agent is asked to replay, with id AskId, as of NowMs: an `owed' row becomes
 %% `asked' (its tail is now counted), takes the id, AskMs NowMs and AskGen = Gen, and its
-%% hold is no longer acknowledged (an agent that sent its copy again may unfreeze). The time
+%% hold is no longer acknowledged (the agent's replay round ends its hold). The time
 %% is also the round's (LastRoundMs, the start of the 20 minute episode). `gone' when there
 %% is no row, `skip' for a row that is not `owed' (someone else moved it first). The row as it
 %% stands after the swap comes back, so a caller that must undo its decision deletes exactly
@@ -879,8 +941,8 @@ no_custody(AgentId, SignalId, Session) when is_binary(SignalId) ->
 %% The row that keeps no custody is the proving session's (COD-R01). A row that named no session
 %% (adopt_row/3 made it) is taken for Session in the same swap, when Session is known: left
 %% sessionless it matches every session's give-up (same_session/2), so a later session that never
-%% answered would be told its reports are lost, and no session's end would delete it (only a row
-%% that names the ending session goes). Bound, it ends with Session (drop_row_of_session) or by
+%% answered would be told its reports are lost, until a session registers and drops it (rebind/4).
+%% Bound, it also ends with Session (yuzu_gw_agent:release_owed_row/2), or by
 %% the absence reaper, and another session's give-up is decided by the registry like any other
 %% row's. A row that names a session keeps it; a proof from a session with no id binds nothing.
 to_no_custody(#{state := no_custody}, _Session) ->
@@ -1348,8 +1410,8 @@ peerless_count() ->
 
 %% @doc One peer's share of the hold: `#{entries, bytes}', or `off' when the bound is off
 %% (divisor 1, or no table). Entries are max(768, cap div Divisor) and bytes are the byte budget
-%% div Divisor, never below two replay tails (768 entries, 1.5 MiB), so a peer can always have two
-%% replays at once.
+%% div Divisor, never below two replay tails (768 entries, 1.5 MiB). Replays are marked frames
+%% and are admitted under half of it, so at that floor a peer has room for one replay tail.
 -spec peer_limits() -> off | #{entries := pos_integer(), bytes := pos_integer()}.
 peer_limits() ->
     try {ets:lookup(?TABLE, meta), ets:lookup(?TABLE, peer_cfg)} of
@@ -1387,7 +1449,7 @@ peer_counter(Key, Pos) ->
 %% the bound is off or the peer has no bucket: nothing was taken), or `refused' with every counter
 %% as it was. Raised first and checked after, like the agent's, so concurrent admissions cannot
 %% pass the bound together.
-peer_reserve(Max, MaxBytes, Peer, Bytes) ->
+peer_reserve(Max, MaxBytes, Peer, Bytes, Share) ->
     case peer_divisor() of
         1 ->
             {ok, none};
@@ -1401,7 +1463,7 @@ peer_reserve(Max, MaxBytes, Peer, Bytes) ->
                     PeerKey = {peer, Key},
                     [N, B] = ets:update_counter(?TABLE, PeerKey, [{2, 1}, {3, Bytes}],
                                                 {PeerKey, 0, 0}),
-                    case N > Entries orelse B > Cap of
+                    case N > Entries div Share orelse B > Cap div Share of
                         true  -> peer_unreserve(Key, Bytes), refused;
                         false -> {ok, Key}
                     end

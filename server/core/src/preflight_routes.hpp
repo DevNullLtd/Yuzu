@@ -36,7 +36,7 @@
 /// Machine-health facts (OS/arch/reboot/disk/app-version), NOT behavioural PII →
 /// the dispatch audit (`preflight.run` / `preflight.run.delete`) is set-and-proceed.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "device_routes.hpp"   // DeviceRow
 #include "dex_routes.hpp"      // DexRoutes::AuditFn

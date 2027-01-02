@@ -196,7 +196,8 @@ std::string put_body(int interval = 86400) {
     return R"({"interval_s":)" + std::to_string(interval) +
            R"(,"window":null,"timezone":"","priority":0,"expected_version":"none",)"
            R"("plugins":{"installed_apps":true,"middleware":true,"msi_packages":true,)"
-           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true}})";
+           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true},)"
+           R"("watched_services":[]})";
 }
 
 } // namespace
@@ -1339,7 +1340,7 @@ TEST_CASE("orphan owner: a settings PUT whose group is deleted before the write 
     }
     SECTION("a refused PUT (a write that did not land) runs no cleanup") {
         const sca::Stores stores{&r.settings, &r.groups, nullptr, &r.owner};
-        const auto reply = sca::put(stores, gid, R"({"interval_s":1})", "tester", authority, audit);
+        const auto reply = sca::put(stores, gid, R"({"interval_s":1,"watched_services":[]})", "tester", authority, audit);
         CHECK(reply.kind == sca::Reply::Kind::BadRequest);
         CHECK(r.counter("put_recheck", "ok") == 0.0);
     }

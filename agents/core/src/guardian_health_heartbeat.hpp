@@ -111,6 +111,9 @@ inline constexpr char kGuardianRetainedTombstonesTag[] = "yuzu.guardian_retained
 /// GuardianSparkRuntime::disarm_retained(): a CURRENT count (not cumulative) of Disarm claims
 /// refused or failed and not yet completed, including one being redriven (#10874).
 inline constexpr char kGuardianDisarmsRetainedTag[] = "yuzu.guardian_disarms_retained";
+/// GuardianEngine::arm_retries(): re-arm attempts the agent made for rules whose arm expired
+/// behind congestion, cumulative (#10874).
+inline constexpr char kGuardianArmRetriesTag[] = "yuzu.guardian_arm_retries";
 /// GuardianSparkRuntime::arms_expired_behind_retained_disarm(): cumulative (#10874).
 inline constexpr char kGuardianArmsExpiredBehindRetainedDisarmTag[] =
     "yuzu.guardian_arms_expired_behind_retained_disarm";
@@ -166,6 +169,16 @@ inline constexpr char kGuardianDisarmPendingAgeTag[] = "yuzu.guardian_disarm_pen
 /// deadline, a CURRENT count. Sparse (0 omits); structurally absent while prefer_spark_ is false.
 inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes_stalled";
 
+/// #11101, the agent's copy of sent reports (guardian_resend_tail.hpp), all sparse and rolled up as
+/// a fleet SUM. evicted: cumulative reports the copy lost to its size cap or its 7 day age,
+/// or too large to keep. replay_stuck: cumulative reports sent eight times more while acks arrived, dropped or kept.
+/// unacked: the CURRENT number of reports held. The two loss counts move only once an ack has been
+/// received on the connection, except that an age drop counts once any ack has been received since
+/// the process started.
+inline constexpr char kGuardianEvictedTag[] = "yuzu.guardian_evicted";
+inline constexpr char kGuardianReplayStuckTag[] = "yuzu.guardian_replay_stuck";
+inline constexpr char kGuardianUnackedTag[] = "yuzu.guardian_unacked";
+
 /// M1 health-stream telemetry (F5: widened from a single scalar to a stats struct, mirroring
 /// GuardianJournalStats in guardian_journal_heartbeat.hpp, now that there are three sibling
 /// counters instead of one; #4783 commit 4 added the legacy-sink loss-visibility pair; a
@@ -194,9 +207,13 @@ struct GuardianHealthStats {
     std::uint64_t claims_dropped_at_stop{0};          ///< #5404 P1
     std::uint64_t ack_maint_exceptions{0};            ///< #5404 P2
     std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
+    std::uint64_t evicted{0};                 ///< #11101: agent-owned (the report copy)
+    std::uint64_t replay_stuck{0};                    ///< #11101: agent-owned (the report copy)
+    std::uint64_t unacked{0};                         ///< #11101: agent-owned, a current count
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
     std::uint64_t valve_forced_reapplies{0};          ///< #10475: engine-owned, filled by the engine
+    std::uint64_t arm_retries{0};                     ///< #10874: engine-owned, filled by the engine
 };
 
 /// Populate `tags` with the (sparse) Guardian health telemetry. `TagMap` is any map with a
@@ -256,12 +273,20 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianAckMaintExceptionsTag] = std::to_string(s.ack_maint_exceptions);
     if (s.fix_writes_stalled != 0)
         tags[kGuardianFixWritesStalledTag] = std::to_string(s.fix_writes_stalled);
+    if (s.evicted != 0)
+        tags[kGuardianEvictedTag] = std::to_string(s.evicted);
+    if (s.replay_stuck != 0)
+        tags[kGuardianReplayStuckTag] = std::to_string(s.replay_stuck);
+    if (s.unacked != 0)
+        tags[kGuardianUnackedTag] = std::to_string(s.unacked);
     if (s.rules_skipped != 0)
         tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
     if (s.rules_rebuilt_unhealthy != 0)
         tags[kGuardianRulesRebuiltUnhealthyTag] = std::to_string(s.rules_rebuilt_unhealthy);
     if (s.valve_forced_reapplies != 0)
         tags[kGuardianValveForcedReappliesTag] = std::to_string(s.valve_forced_reapplies);
+    if (s.arm_retries != 0)
+        tags[kGuardianArmRetriesTag] = std::to_string(s.arm_retries);
 }
 
 /// #5404 (P1), #4472 and #5403: read the twelve GuardianSparkRuntime claim-lifecycle values into

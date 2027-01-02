@@ -31,7 +31,29 @@
 ///     only ambiguous or an assumed effect. A rule whose range holds a status outside that list and
 ///     whose outcome is not ambiguous is refused. A "rejected" verdict on a success status needs a
 ///     pointer into the body to justify it: not the empty root pointer, unless the rule also
-///     compares a literal.
+///     compares a literal. An `eq` or `in` condition on a pointer justifies it too; a `ne`, an
+///     ordered comparison or a count does not.
+///   - a response condition (OutcomeRule::when) compares a pointer or a count with literals its
+///     operator takes, and one definition reads at most kMaxConditionListsPerDefinition lists, so
+///     its lists at their longest stay within the visit budget of one response. A job's four
+///     condition sets are read from one poll answer together with the poll's own rules, so those
+///     lists count together too (validate_definitions).
+///   - a job (RequestDefinition::job) says that a mutation only starts a job at the vendor: where
+///     the job's reference sits in the answer, which read of the same set asks about the job
+///     (`poll`), how often and for how long, and what its answer must hold to read as succeeded,
+///     partly done, failed or still running. Only a mutation of class None or ReceiverDedup may
+///     carry one, with at least one `job_started` rule. A `job_started` rule is allowed on no other
+///     definition and only on 200 to 202. In such a definition a `delivered` rule whose statuses
+///     meet those of a `job_started` rule, and a `rejected` rule whose statuses meet 200 to 299,
+///     each pin a value the vendor sent (a literal that is not null, or an `eq` or `in` condition
+///     on a pointer with a value that is not null), so a status or a member that is merely present
+///     never reads a started job as done or as refused. Two limits: the check cannot tell whether a
+///     start answer also holds the value a rule names, and a `delivered` rule on a success status
+///     that no `job_started` rule names is not checked. The pack author answers for both. The poll
+///     is a GET read with no variables and no `matches` that holds the job reference placeholder
+///     (JobRef) once, as a whole path segment or a whole query value, and nowhere else: never a
+///     header, never the body.
+///     validate_definitions checks that `poll` names such a read. The server does not poll.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
 ///     mutation of one of those two classes whose key is carried in the body: as a whole path
@@ -109,7 +131,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadPlaceholder,         ///< a template names no declared variable or is not a placeholder
     BodyTemplateFault,      ///< the body template is too large, too deep or not clean
     RuleRange,              ///< a status range outside 100-599 or with lo above hi
-    RuleOutcomeNotAllowed,  ///< this outcome is not allowed on this status range or effect
+    RuleOutcomeNotAllowed,  ///< this outcome is not allowed on this status range, effect or
+                            ///< definition (`job_started` needs a job)
     TooManyRules,           ///< more than kMaxRulesPerDefinition
     NotProcessedNotAllowed, ///< a not-processed status that is not allowed, or on a read
     TooManyNotProcessed,    ///< more than kMaxNotProcessed
@@ -126,8 +149,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
     RepeatSafeOnRead,      ///< repeat_safe on a read
     LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
-    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
-                               ///< and no literal
+    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer (or the root one
+                               ///< and no literal) and no `eq` or `in` condition on a pointer
     RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
                                ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
@@ -139,6 +162,10 @@ enum class DefinitionFaultCode : std::uint8_t {
     ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
     KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
     ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
+    ConditionFault,            ///< a response condition is not one the registry allows, a rule or a
+                               ///< job set has too many or too few, or too many lists are read
+    JobFault,                  ///< the `job` block is wrong or stands where it may not
+    JobRefFault,               ///< a job reference not in its one place
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
@@ -229,6 +256,12 @@ enum class DefinitionFaultCode : std::uint8_t {
         return "key_filter_fault";
     case C::ProbeReferenceFault:
         return "probe_reference_fault";
+    case C::ConditionFault:
+        return "condition_fault";
+    case C::JobFault:
+        return "job_fault";
+    case C::JobRefFault:
+        return "job_ref_fault";
     case C::Unimplemented:
         return "unimplemented";
     case C::kCount:
@@ -271,7 +304,11 @@ struct WireKeyRef {};
 struct KeyFilter {
     std::string field;
 };
-using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter>;
+/// The job reference of a started job, read from the start answer and put in the one path segment
+/// or query value of the poll read that holds it, through that position's encoder. Only a poll read
+/// holds one (see the file comment).
+struct JobRef {};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter, JobRef>;
 
 /// One variable a definition declares. The model has no optional variables. `max_len` bounds a
 /// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
@@ -300,24 +337,47 @@ struct HeaderTemplate {
 /// What a rule's pointer value is compared with: JSON null, a string, an integer or a bool.
 using RuleLiteral = std::variant<std::monostate, std::string, std::int64_t, bool>;
 
+/// The elements of the list at `list` whose value at `field` (read from the element) equals
+/// `equals`.
+struct ElementMatch {
+    PackPointer list;
+    PackPointer field;
+    RuleLiteral equals;
+};
+
+/// One response condition: the value at a pointer, or the number of matching elements of a list,
+/// compared with a literal. Exactly one of `pointer` and `count` is set. `values` holds one
+/// literal, or for InSet 1 to kMaxConditionSetLiterals of one type. What each comparison means, and
+/// when one cannot be answered, is in outbound_conditions.hpp.
+struct Condition {
+    std::optional<PackPointer> pointer;
+    std::optional<ElementMatch> count;
+    ConditionOp op = ConditionOp::Equal;
+    std::vector<RuleLiteral> values;
+};
+
 /// One ordered rule: a status range (inclusive), optionally a pointer into the JSON body (and a
-/// literal the value there must equal), and the outcome when it matches.
+/// literal the value there must equal), the outcome when it matches, and optionally conditions that
+/// must all hold as well.
 struct OutcomeRule {
     std::uint16_t status_lo;
     std::uint16_t status_hi;
     std::optional<PackPointer> pointer;
     std::optional<RuleLiteral> literal;
     RuleOutcome outcome;
+    std::vector<Condition> when{};
 };
 
-/// One value to read from a response: a JSON pointer, or a response header kept as opaque text.
+/// One value to read from a response: a JSON pointer, a response header kept as opaque text, or a
+/// JSON pointer into the first element of a list that matches.
 /// At most one spec per definition is the reference to the vendor's record.
 struct ExtractionSpec {
     std::string name;
     ExtractionSource source = ExtractionSource::JsonPointer;
-    std::optional<PackPointer> pointer; ///< JsonPointer source only
+    std::optional<PackPointer> pointer; ///< JsonPointer: in the body; FirstElement: in the element
     std::string header;                 ///< ResponseHeader source only
     bool is_reference = false;
+    std::optional<ElementMatch> first; ///< FirstElement source only
 };
 
 /// Class ReceiverDedup: the vendor deduplicates on a key we send. The carrier says where.
@@ -367,6 +427,25 @@ struct ProbeMatch {
     std::optional<PackPointer> reference_pointer;
 };
 
+/// What a mutation says about a job it only starts. `reference` is where the job's reference sits
+/// in the start answer (not the root). `poll` is the id of a read of the same set that asks about
+/// the job. `interval` is the wait between two asks and `max_wait` the longest total wait. A poll
+/// answer is read with the four condition sets: `succeeded`, `failed` and `running` hold 1 to
+/// kMaxConditionsPerRule conditions, `partial` 0 to that many. `failed_has_no_effect` is the pack
+/// author's statement that a failed job changed nothing at the vendor. Which set holds, and what
+/// follows, is in outbound_outcome_rules.hpp.
+struct JobDecl {
+    PackPointer reference;
+    std::string poll;
+    std::chrono::seconds interval{};
+    std::chrono::seconds max_wait{};
+    bool failed_has_no_effect = false;
+    std::vector<Condition> succeeded;
+    std::vector<Condition> failed;
+    std::vector<Condition> running;
+    std::vector<Condition> partial;
+};
+
 // --- the definition ---------------------------------------------------------------------------
 
 struct RequestDefinition {
@@ -377,7 +456,7 @@ struct RequestDefinition {
     bool repeat_safe = false;
     HttpMethod method = HttpMethod::Get;
     /// One part per path segment, below the connection's path prefix. A Constant, a VariableRef
-    /// or a WireKeyRef, never a mix inside one segment.
+    /// or a WireKeyRef, never a mix inside one segment. A job poll also allows a JobRef.
     std::vector<TemplatePart> path_segments;
     std::vector<QueryParam> query;
     std::vector<HeaderTemplate> headers;
@@ -391,6 +470,8 @@ struct RequestDefinition {
     std::optional<GuaranteeDecl> guarantee; ///< mutations only
     /// A probe read only: a GET with no variables, named by a class ProbeReconcile mutation.
     std::optional<ProbeMatch> matches;
+    /// A mutation of class None or ReceiverDedup that only starts a job.
+    std::optional<JobDecl> job;
 };
 
 /// Where and why a definition was refused. `definition_id` is the id when it is a valid
@@ -414,13 +495,21 @@ struct DefinitionFault {
 /// header may not use any reserved name, `X-Api-Key` included.
 [[nodiscard]] bool connection_header_allowed(std::string_view name) noexcept;
 
+/// Is `def` a job poll: does a path segment or a query value of it hold a JobRef? Says nothing
+/// about whether it is valid.
+[[nodiscard]] bool is_job_poll(const RequestDefinition& def) noexcept;
+
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
 /// More than kMaxDefinitionsPerPack members is `TooManyEntries` before any member is looked at.
 /// Otherwise each member in order: valid (validate_definition), then its id not already seen
 /// (`DuplicateId`, reported on the first member whose id repeats an earlier one). A fault of one
-/// member carries its index.
+/// member carries its index. Then, for each member with a `job`: its `poll` must name a member that
+/// is_job_poll (`JobFault` at "job.poll"), and the lists that poll's rules read, with the lists of
+/// the job's four condition sets, must not exceed kMaxConditionListsPerDefinition (`ConditionFault`
+/// at "job"). For a class ProbeReconcile member, its `probe` must name a read with `matches`
+/// (`ProbeReferenceFault`).
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 
@@ -433,8 +522,9 @@ validate_definitions(std::span<const RequestDefinition> defs);
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
 /// one except 401 and 429 (the validator refuses those two there). A change to this list raises
-/// kOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all 1xx
-/// and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
+/// kOutboundRegistryVersion and, because it judges differently what an accepted version allows,
+/// kMinOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all
+/// 1xx and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
 inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
     400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
 

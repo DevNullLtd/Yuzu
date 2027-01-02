@@ -24,6 +24,7 @@
 
 #include "outbound_destination_guard.hpp"
 #include "outbound_registry.hpp"
+#include "outbound_tls.hpp"
 
 namespace yuzu::server::outbound {
 
@@ -124,6 +125,8 @@ struct ConnectionSpec {
     /// one quota group (outbound_quota_groups.hpp). Data an administrator states, never derived.
     std::string quota_group;
     OAuthSettings oauth; ///< oauth2_client_credentials only, otherwise empty
+    /// The TLS trust settings; empty: the operating system's trust store, any key, TLS 1.2 and up.
+    std::optional<TlsSettings> tls;
     bool operator==(const ConnectionSpec&) const = default;
 };
 
@@ -176,6 +179,8 @@ enum class ConnectionError : std::uint8_t {
     TooManyDefinitions,
     AuthHeaderClash, ///< the key header is also a header of an allowed definition
     BadQuotaGroup,   ///< not empty and not `[a-z][a-z0-9_]{0,63}`
+    BadTls,          ///< TLS settings that validate_tls refuses
+    TlsRequired,     ///< a replace that says nothing about the TLS settings the connection has
     SlugTaken,
     SlugImmutable,
     TooManyConnections,
@@ -199,6 +204,9 @@ enum class ConnectionError : std::uint8_t {
     TestTooSoon,      ///< credential test, and one of this connection ran within the last minute or
                       ///< is running
     TestBusy,         ///< credential test, and the server already runs as many as it allows
+    BadClientKey,     ///< a write, and the key file or the certificate cannot be used on this server
+    ClientKeyUnavailable,     ///< credential test, and the client key file cannot be used
+    ClientCertificateExpired, ///< credential test, and our client certificate is out of date
     kCount,
 };
 
@@ -253,6 +261,10 @@ struct UpdateResult {
         return "auth_header_clash";
     case E::BadQuotaGroup:
         return "bad_quota_group";
+    case E::BadTls:
+        return "bad_tls";
+    case E::TlsRequired:
+        return "tls_required";
     case E::SlugTaken:
         return "slug_taken";
     case E::SlugImmutable:
@@ -285,6 +297,12 @@ struct UpdateResult {
         return "test_too_soon";
     case E::TestBusy:
         return "test_busy";
+    case E::BadClientKey:
+        return "bad_client_key";
+    case E::ClientKeyUnavailable:
+        return "client_key_unavailable";
+    case E::ClientCertificateExpired:
+        return "client_certificate_expired";
     case E::kCount:
         break;
     }
@@ -296,6 +314,13 @@ struct UpdateResult {
 /// anything up in DNS.
 [[nodiscard]] std::optional<ConnectionError>
 validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
+
+/// validate_connection for a spec read from the store: the same rules, except that the certificates
+/// of a client chain are not judged for key type and size, client use, order or signature
+/// (validate_stored_tls). A stored chain that the write rules refuse is a connection: its requests
+/// are held when the client identity cannot be loaded, never ended. Writes use validate_connection.
+[[nodiscard]] std::optional<ConnectionError>
+validate_stored_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
 /// scheme needs one. A credential whose header value would be over kMaxHeaderValueBytes is refused.
@@ -315,6 +340,12 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 
+/// The TLS settings for the token endpoint of `spec`. The connection's own settings, client
+/// certificate included, when the token host and port are the connection's; otherwise only its
+/// version floor (nullopt when that is the default), because the CA bundle, the pins and the
+/// client certificate describe the connection's host and no other.
+[[nodiscard]] std::optional<TlsSettings> token_endpoint_tls(const ConnectionSpec& spec);
+
 /// The extra form fields as one canonical fragment, `a=b&c=d`, every name and value
 /// percent-encoded (space is `%20`), in order; "" for none. This is how the store holds them.
 [[nodiscard]] std::string oauth_extra_encode(const std::vector<OAuthField>& extra);
@@ -325,7 +356,9 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
 
 /// A string that is equal for two snapshots of a connection exactly when these are equal: id,
 /// revision, host, port, path prefix, token host, token port, token path and scheme name (the
-/// destination fields the sealed credential is bound to, plus the row's id and revision). Each is
+/// destination fields the sealed credential is bound to, plus the row's id and revision), and the
+/// TLS settings (the CA bundle, the pins, the version floor, the client certificate and the key
+/// name). Each is
 /// written as its length, a colon and its bytes, so no two different sets of fields give the same
 /// string. Holds no secret.
 [[nodiscard]] std::string oauth_fingerprint(const Connection& connection);

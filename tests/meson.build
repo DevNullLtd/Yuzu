@@ -368,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_heartbeat.cpp', # rung 9c PR-3
     'unit/test_guardian_baseline_heartbeat.cpp', # #5605
     'unit/test_guardian_health_heartbeat.cpp',
+    'unit/test_guardian_resend_tail.cpp', # #11101: the agent's copy of sent reports
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
@@ -519,6 +520,7 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
+    'unit/test_certificates_login_keychain.cpp',  # certificates.login_keychain: the pure keychain page mapping (certificates_keychain_page.hpp)
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -770,6 +772,7 @@ agent_test_exe = executable(
     'unit/test_msi_installer_records.cpp',   # SAM-46: pure Installer-records builder over a real SYSTEM capture fixture (packed GUID codec, path gate, caps, row-level reasons), runs on every OS
     'unit/test_msi_database_read.cpp',   # SAM-46: agent-core bounded MSI Property-table read (single-flight slot on every OS; real-API cases Windows-only)
     'unit/test_install_row_attributes.cpp',   # SAM-46: shared install-row attribute field (canonical form, closed key table), portable
+    'unit/test_iso_date.cpp',                  # install_date text form (agents/shared/iso_date.hpp), pure
     'unit/test_installed_apps_macos_enrich.cpp', # Wave 4 PR4.3a gate-1 fix: SecStaticCode signed/unsigned
                                                 # discrimination (macOS-only; a no-op TU elsewhere)
     'unit/test_installed_apps_macos_receipts.cpp', # round-3 sync-speed fix: pure receipt-plist byte
@@ -1619,10 +1622,10 @@ endif
 # SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
 # (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
 # a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
-# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
-# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# otherwise take). It holds the five cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the Windows store page and the row rule), and the cases that
 # read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
-# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# tests/unit/test_certificates_discover.cpp): 23 cases. A new case that reads an object of 16 MiB, or that
 # reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
 # per-leg figures, with their case counts and the commit they were measured at, belong in
 # docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
@@ -2237,6 +2240,10 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
+      'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
+      'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
+      'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
@@ -2454,17 +2461,23 @@ if build_server
       'unit/server/test_analytics_sink_destination.cpp', # #8277: ClickHouse sink destination guard (parse table, vetted refusal, pin, over-cap, redirect, log hygiene)
       'unit/server/test_directory_sync_tenant.cpp', # #8277: Entra tenant id shape check (pure)
       'unit/server/test_outbound_destination_guard.cpp', # (#4816): pure webhook/offload destination-address guard (refused tier, resolve-once pin)
+      'unit/server/test_server_own_addresses.cpp', # own-address comparison (embedded forms, declared prefixes) and the own-address reader
       'unit/server/test_outbound_encoders.cpp', # outbound REST engine (PR 1.1a): position-specific encoders + path canonicalisation (pure, no PG)
       'unit/server/test_outbound_strict_json.cpp', # outbound REST engine (PR 1.1a): strict JSON parser cases (pure, no PG)
       'unit/server/test_outbound_registry.cpp', # outbound REST engine (PR 1.1b): closed registry vocabulary, names, contract rows, reserved headers (pure, no PG)
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
       'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
+      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
+      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names and refusals (pure, no PG)
+      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, [pg] for the real-gate cases
+      'unit/server/test_mcp_tools_outbound_packs.cpp', # outbound REST engine: list/get_outbound_pack MCP tools (no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
@@ -2498,6 +2511,8 @@ if build_server
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
+      'unit/server/test_outbound_submit_batch.cpp', # outbound REST engine: batch shape and runner over fakes; repeat, order and caps on PG
+      'unit/server/test_outbound_submit_batch_ticket.cpp', # outbound REST engine: batch ticket subject and gate checks (pure, no PG)
       'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
@@ -5949,6 +5964,15 @@ test('outbound REST engine pack content lexical gate (PR 1.11)',
   timeout: 60,
 )
 
+# The shipped outbound packs' digest list: every content/packs file is listed with its name, version
+# and SHA-256. The comparison with the base branch runs in docs-lint. Carries its own self-tests.
+test('outbound REST engine pack digest list',
+  _python3_test,
+  args: [files('test_outbound_pack_digests.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # Outbound REST engine (PR 2.1): the quota engine stays pure of I/O, clock and threads, calls nothing
 # out under its one lock, names no vendor rate-limit header (the sender included), keeps its three
 # counters label-safe and documented, and holds the table bounds and the 72 hour cap. Lexical;
@@ -5969,6 +5993,15 @@ test('agent tag key custody lexical gate',
   _python3_test,
   args: [files('test_tag_key_custody_lexical.py')],
   suite: 'agent',
+  timeout: 30,
+)
+
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: ['server', 'docs'],
   timeout: 30,
 )
 
@@ -6360,6 +6393,15 @@ test('status-tag class table completeness lexical gate (ADR-0073 D1)',
 test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #11101: the agent's copy of sent Guardian reports is wired into AgentImpl send, signal, stream
+# and teardown paths that have no gRPC seam. Carries its own in-memory mutation self-test.
+test('agent guardian report resend wiring lexical gate (#11101)',
+  _python3_test,
+  args: [files('test_agent_guardian_resend_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
@@ -7482,11 +7524,11 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# The six certificate actions (discover, login_keychain, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
 # ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
 # and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
 # place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
-# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# and actions() lists exactly the six. The self-test plants each forbidden spelling, each second definition and each
 # second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,

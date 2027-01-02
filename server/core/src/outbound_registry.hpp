@@ -10,7 +10,8 @@
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
 /// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
-/// an implementation (and a contract row where the enum has a kRows table). Other files include
+/// an implementation (and a contract row where the enum has a kRows table) and makes the pack
+/// parser refuse it in a pack that states a lower version (outbound_pack.cpp). Other files include
 /// this one; none defines another spelling of an enumerator or another copy of a bound listed
 /// below.
 ///
@@ -28,7 +29,8 @@
 /// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
 /// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
 /// `AuthScheme`; the Retry-After reader acts on `ThrottleSource` and `ResetForm`; the evaluator
-/// acts on `RuleOutcome` and `ExtractionSource`.
+/// acts on `RuleOutcome` and `ExtractionSource`, and the condition evaluator
+/// (outbound_conditions.hpp) on `ConditionOp`.
 
 #include <array>
 #include <chrono>
@@ -49,8 +51,22 @@ namespace yuzu::server::outbound {
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
 /// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
 /// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
-/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 6;
+/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow. Version 7 includes
+/// response conditions: `ConditionOp`, the extraction source `FirstElement` and the condition
+/// bounds that follow kMaxExtractionsPerDefinition. Version 8 includes jobs: the rule outcome
+/// `job_started` and the job bounds that follow kMaxProbeSettleDelay.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 8;
+/// The lowest registry version a pack may state. A pack that states a version from this one up to
+/// kOutboundRegistryVersion is read, and may use only what its own version has. This holds while a
+/// new version only adds: a change that refuses, renders or judges differently something an
+/// accepted version allows must raise this constant to the version that makes the change.
+inline constexpr std::uint32_t kMinOutboundRegistryVersion = 6;
+static_assert(kMinOutboundRegistryVersion <= kOutboundRegistryVersion);
+/// The registry version that has response conditions. A pack that states a lower one may use none.
+inline constexpr std::uint32_t kConditionsRegistryVersion = 7;
+/// The registry version that has jobs: the `job` block, the job reference placeholder and the rule
+/// outcome `job_started`. A pack that states a lower one may use none.
+inline constexpr std::uint32_t kJobsRegistryVersion = 8;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -77,8 +93,8 @@ enum class BodyEncoding : std::uint8_t { Json, kCount };
 ///   ReceiverDedup: the vendor deduplicates on a key we send (the wire key).
 ///   None: nothing; an uncertain send waits for an operator.
 ///   ProbeReconcile: the vendor has no dedup key, but the mutation carries the wire key in its
-///   body and the pack names a read (the check) that finds the record by it. The sender sends no
-///   check: an uncertain send waits for an operator, as for None.
+///   body and the pack names a read (the check) that finds the record by it. After an uncertain
+///   send the sender sends that check, and the check's finding decides what follows.
 enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, ProbeReconcile, kCount };
 
 /// What a probe-and-reconcile request does when its check finds no record.
@@ -106,6 +122,8 @@ enum class SameKeyDifferentPayload : std::uint8_t {
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
 ///   EffectAssumed: a redirect-class response on a mutation: assume the effect happened.
+///   JobStarted: the mutation started a job at the vendor and the job is not done. The reply holds
+///   the job's reference. The server does not poll: the request waits for an operator.
 enum class RuleOutcome : std::uint8_t {
     Delivered,
     Rejected,
@@ -113,11 +131,25 @@ enum class RuleOutcome : std::uint8_t {
     Throttled,
     Ambiguous,
     EffectAssumed,
+    JobStarted,
     kCount
 };
 
-/// Where a value is read from in a response.
-enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, kCount };
+/// Where a value is read from in a response. FirstElement reads it from the first element of a
+/// list whose field equals a literal.
+enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, FirstElement, kCount };
+
+/// How a response condition compares. The four ordered ones take an integer; InSet takes a set.
+enum class ConditionOp : std::uint8_t {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    InSet,
+    kCount
+};
 
 /// Where a vendor's request to slow down is read from.
 enum class ThrottleSource : std::uint8_t { RetryAfter, kCount };
@@ -192,11 +224,14 @@ template <class E, std::size_t N> struct NameTable {
         v);
 }
 [[nodiscard]] constexpr std::string_view name(RuleOutcome v) noexcept {
-    return NameTable<RuleOutcome, 6>{
-        {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"}}(v);
+    return NameTable<RuleOutcome, 7>{{"delivered", "rejected", "auth_failed", "throttled",
+                                      "ambiguous", "effect_assumed", "job_started"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ExtractionSource v) noexcept {
-    return NameTable<ExtractionSource, 2>{{"json_pointer", "response_header"}}(v);
+    return NameTable<ExtractionSource, 3>{{"json_pointer", "response_header", "first_element"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ConditionOp v) noexcept {
+    return NameTable<ConditionOp, 7>{{"eq", "ne", "lt", "le", "gt", "ge", "in"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ThrottleSource v) noexcept {
     return NameTable<ThrottleSource, 1>{{"retry_after"}}(v);
@@ -268,6 +303,18 @@ inline constexpr std::size_t kMaxVariablesPerDefinition = 32;
 /// Most status codes in a definition's list of "the vendor did not process this" statuses.
 inline constexpr std::size_t kMaxNotProcessed = 16;
 inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
+/// Most conditions in one rule's `when` and in each of a job's four condition sets, and most
+/// literals in one `in` set.
+inline constexpr std::size_t kMaxConditionsPerRule = 4;
+inline constexpr std::size_t kMaxConditionSetLiterals = 32;
+/// Longest response list a condition or a first-element extraction reads, in elements.
+inline constexpr std::size_t kMaxConditionListElements = 1000;
+/// Most list elements visited for one response, by all its conditions and extractions together.
+inline constexpr std::size_t kMaxConditionVisits = 10'000;
+/// Most lists one definition may read: with more, its longest lists could pass the visit budget.
+/// For a job, its four condition sets and the rules of its poll are counted together.
+inline constexpr std::size_t kMaxConditionListsPerDefinition =
+    kMaxConditionVisits / kMaxConditionListElements;
 /// Most path segments, query parameters or headers in one definition.
 inline constexpr std::size_t kMaxTemplateEntries = 32;
 /// Longest rendered request target (path, then "?" and the query when there is one), in bytes.
@@ -287,6 +334,17 @@ inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 /// Shortest and longest wait between an uncertain send and the check that looks for its record.
 inline constexpr std::chrono::seconds kMinProbeSettleDelay{1};
 inline constexpr std::chrono::seconds kMaxProbeSettleDelay{3600};
+/// Shortest and longest wait between two asks about a job, and shortest and longest total wait for
+/// a job to end. The server checks and keeps these and does not act on them. A change that makes it
+/// act on a job's interval, its time limit or `failed_has_no_effect` changes what a version 8 pack
+/// does, so the minimum version rule (kMinOutboundRegistryVersion) judges it.
+inline constexpr std::chrono::seconds kMinJobInterval{10};
+inline constexpr std::chrono::seconds kMaxJobInterval{3600};
+inline constexpr std::chrono::seconds kMinJobMaxWait{60};
+inline constexpr std::chrono::seconds kMaxJobMaxWait{7LL * 24 * 3600};
+/// Longest job reference, in bytes. The unit tests pin it equal to the store's cap on an external
+/// reference (kMaxExternalRefBytes); this header cannot include that one.
+inline constexpr std::size_t kMaxJobReferenceBytes = 256;
 
 // Pack bounds (outbound_pack.hpp).
 /// Largest pack document, in bytes.
@@ -366,6 +424,23 @@ namespace detail {
         return false;
     for (const auto b : secret) {
         if (b < 0x21 || b > 0x7E)
+            return false;
+    }
+    return true;
+}
+
+/// A job reference a vendor may name and the engine may put in one path segment or one query value:
+/// 1 to kMaxJobReferenceBytes bytes, each visible ASCII (0x21 to 0x7E), none of `/`, `\`, `%`, `?`
+/// and `#`, not `.`, and no `..` anywhere in it, so that every reference accepted here encodes in a
+/// path segment and in a query value. A reference with one of those bytes is refused, never
+/// encoded.
+[[nodiscard]] constexpr bool is_job_reference(std::string_view ref) noexcept {
+    if (ref.empty() || ref.size() > kMaxJobReferenceBytes || ref == "." ||
+        ref.find("..") != std::string_view::npos)
+        return false;
+    for (const char c : ref) {
+        const auto b = static_cast<unsigned char>(c);
+        if (b < 0x21 || b > 0x7E || c == '/' || c == '\\' || c == '%' || c == '?' || c == '#')
             return false;
     }
     return true;
