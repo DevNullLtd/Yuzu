@@ -708,7 +708,7 @@ implementation is.
 | network_diag | connections | linux | supported | 1 | /proc/net/tcp[6] | - |
 | network_diag | connections | macos | supported | 1 | libproc | a socket shared by more than one process (SO_REUSEPORT, prefork) surfaces under one arbitrarily-chosen owning PID, not one row per owner |
 | network_diag | connections | windows | supported | 1 | GetExtendedTcpTable | - |
-| os_info | os_name | linux | supported | 1 | /etc/os-release | - |
+| os_info | os_name | linux | supported | 1 | /etc/os-release, else /usr/lib/os-release | - |
 | os_info | os_name | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
 | os_info | os_name | windows | supported | 1 | bounded registry read: CurrentVersion ProductName + build-number correction | - |
 | os_info | os_version | linux | supported | 1 | uname(2) | - |
@@ -723,7 +723,7 @@ implementation is.
 | os_info | uptime | linux | supported | 1 | /proc/uptime | - |
 | os_info | uptime | macos | supported | 1 | sysctl(2) KERN_BOOTTIME | - |
 | os_info | uptime | windows | supported | 1 | GetTickCount64 | - |
-| os_info | os_display_version | linux | supported | 1 | /etc/os-release VERSION_ID | - |
+| os_info | os_display_version | linux | supported | 1 | /etc/os-release VERSION_ID, else /usr/lib/os-release | - |
 | os_info | os_display_version | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
 | os_info | os_display_version | windows | supported | 1 | bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | - |
 | os_info | timezone | linux | supported | 1 | readlink /etc/localtime, else /etc/timezone | the name is the operating system's own |
@@ -735,6 +735,9 @@ implementation is.
 | os_info | install_date | linux | constrained | 1 | statx(2) birth time of / | root filesystem creation time, not an installer record: an image-deployed host reports when the image filesystem was made and a container when its root layer was made; no value where the filesystem keeps no birth time |
 | os_info | install_date | macos | constrained | 1 | stat(2) birth time of /var/db/.AppleSetupDone | when Setup Assistant last completed (first setup or the last erase); an OS update does not move it |
 | os_info | install_date | windows | supported | 1 | bounded registry read: CurrentVersion InstallDate | Windows rewrites the value at each feature update |
+| os_info | support_end | linux | supported | 1 | /etc/os-release SUPPORT_END, else /usr/lib/os-release | a date only where the distribution declares one |
+| os_info | support_end | macos | unsupported | - | - | - |
+| os_info | support_end | windows | unsupported | - | - | - |
 | peripherals | usb | linux | supported | 1 | /sys/bus/usb/devices sysfs attribute reads | - |
 | peripherals | usb | macos | supported | 1 | IOKit IOServiceMatching(IOUSBHostDevice) | - |
 | peripherals | usb | windows | supported | 1 | SetupAPI SetupDiGetClassDevsW(USB enumerator) + SPDRP_HARDWAREID/COMPATIBLEIDS | - |

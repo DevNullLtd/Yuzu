@@ -1346,6 +1346,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
         {"os_info.last_boot", "Time of the last boot as unix seconds; it moves only on a restart or when the system clock is stepped"},
         {"os_info.install_date", "Operating system install date as unix seconds (Windows InstallDate; the birth time of the root filesystem on Linux; when Setup Assistant last completed on macOS)"},
+        {"os_info.support_end", "End-of-support date the OS itself declares (os-release SUPPORT_END, Linux only)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
@@ -3779,9 +3780,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int plugin_reject_unknown = 0;
     int plugin_reject_malformed = 0;
     int plugin_reject_over_cap = 0;
-    // #5332: agents whose daily sync of a source is skipping, one series per source. Only
-    // `protection` sets a skip reason in this build, so `installed_software` publishes 0. The tag
-    // keys are std::string because get_view below takes const std::string&.
+    // #5332: agents whose daily sync of a source is skipping, one series for each of the two
+    // sources in `kSyncSkip`. `protection` and `os_support` set a skip reason; `installed_software`
+    // sets none, so it publishes 0, and `os_support` has no series. The tag keys are std::string
+    // because get_view below takes const std::string&.
     struct SyncSkipSource {
         std::string source;
         std::string key;
